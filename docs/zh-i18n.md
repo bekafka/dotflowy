@@ -47,6 +47,40 @@ HOST_LOCALE=zh-CN
 - 邮件、MCP 工具描述、服务端错误文案不在覆盖层范围内（那些走服务端渲染，需要改 worker，
   与本方案「零上游 diff」的目标冲突）。
 
+## 补词典的流程
+
+词典不是手抄截图，而是从源码与真实页面两边对账：
+
+```bash
+bun tools/i18n-candidates.ts > /tmp/candidates.json   # 扫 src/ worker/ 里还没收录的英文
+# 把 /tmp/candidates.json 的 missing 列表翻译成 { "原文": "译文" }，存成 /tmp/i18n-out-<组>.json
+bun tools/i18n-merge.ts /tmp/i18n-out-<组>.json        # 只接受候选清单里的键，防拼写错
+```
+
+`tools/i18n-merge.ts` 会打印 `{added, replaced, passthrough, unknown, total}`；`unknown` 必须为 0，
+否则是键写错了（归一化后仍对不上）。翻译完成后用真实浏览器收口：
+
+```bash
+# 扫：每页未翻译的文本与属性，含手风琴、slash 菜单、admin 页
+BASE=http://127.0.0.1:8901 EMAIL=… PASSWORD=… ADMIN=1 CHROME=/usr/bin/chromium bun tools/i18n-scan.mjs
+# 看：截图（slash 菜单 / 设置页 / 登录页），文本扫描判断不了的排版问题
+BASE=http://127.0.0.1:8901 EMAIL=… PASSWORD=… CHROME=/usr/bin/chromium SHOT=/tmp/shots bun tools/i18n-shots.mjs
+```
+
+两个脚本都要求 `executablePath` 指向机器上真实存在的 chromium（仓库锁的版本号常与已装版本不符），
+并且不要用 `waitUntil:"networkidle"`——`/api/sync` 是长连接，永远不会 idle。
+
+写扫描脚本时注意：`page.evaluate` 里的函数会被序列化，模块级常量在页面里不存在，必须在函数内部
+重新声明。
+
+## 当前覆盖（2026-12-02）
+
+- 词典 938 条短语 + 9 条正则；登录页、设置页、每日笔记、demo、slash 菜单、admin 五个页面
+  扫描后的残留只剩：品牌名 `Dotflowy`、用户邮箱、node 用量计数里的 `of`，以及日期文本
+  （`December 2026`、`Wednesday, December 2, 2026`、`Nov 30–Dec 6`——应用用英文 `Intl`
+  渲染，属内容区，故意不翻）。
+- 法务页（`/privacy`、`/terms`）按上面的边界保持英文。
+
 ## 已知小毛病
 
 - 首屏有一次极短的英文闪现（overlay 是 `defer` 脚本，React 挂载后才替换）。

@@ -43,7 +43,9 @@
 
   function lookup(core) {
     if (!core || !HAS_WORD.test(core) || CJK.test(core)) return null;
-    if (core.length > 160) return null;
+    // Long paragraphs are legal dictionary keys (settings copy runs past 200
+    // characters); only skip runaway text such as serialized blobs.
+    if (core.length > 400) return null;
     stats.seen++;
     var key = normalize(core);
     if (phrases[key] !== undefined) return phrases[key];
