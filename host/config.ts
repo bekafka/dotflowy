@@ -14,6 +14,8 @@ export interface HostConfig {
   port: number;
   tls?: { certFile: string; keyFile: string };
   clientDir: string;
+  /** Plan-B localization: overlay directory + the lang attribute to advertise. */
+  locale?: { dir: string; lang: string };
   /** Environment variables handed to the Worker as plain strings. */
   vars: Record<string, string>;
 }
@@ -112,6 +114,12 @@ export function loadConfig(
     }
   }
 
+  // HOST_LOCALE turns the DOM overlay on (e.g. HOST_LOCALE=zh-CN). The
+  // dictionary lives outside `src/` on purpose: upstream stays untouched.
+  const locale = env.HOST_LOCALE
+    ? { dir: abs(env.HOST_LOCALE_DIR ?? "zh", root), lang: env.HOST_LOCALE }
+    : undefined;
+
   return {
     root,
     dataDir,
@@ -119,6 +127,7 @@ export function loadConfig(
     port,
     tls,
     clientDir: abs(env.CLIENT_DIR ?? "dist/client", root),
+    locale,
     vars,
   };
 }

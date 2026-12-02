@@ -49,6 +49,7 @@ PORT=8787
 TLS_CERT=certs/cert.pem
 TLS_KEY=certs/key.pem
 FEEDBACK_REPLY_MODE=disabled                   # 没有邮件通道
+HOST_LOCALE=zh-CN                             # 可选：开启中文界面，见 docs/zh-i18n.md
 ```
 
 `BETTER_AUTH_URL` 是**对外地址**。指向 `localhost`/`127.0.0.1` 时，宿主会自动把它改成实际 `PORT`（否则 OAuth 发现会指错端口，CLI 拒绝登录）；指向真实域名时原样使用，反代场景不受影响。

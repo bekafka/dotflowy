@@ -11,6 +11,7 @@ import { join, relative, sep } from "node:path";
 import { UserOutlineDO } from "../worker/outline-do";
 import { ShardDO } from "../worker/retained-shard";
 import { createAssets } from "./assets";
+import { createI18n } from "./i18n";
 import type { HostConfig } from "./config";
 import { D1DatabaseShim } from "./d1";
 import { createNamespace } from "./durable";
@@ -162,7 +163,10 @@ export function createEnv(config: HostConfig): HostBindings {
   const env: Record<string, unknown> = {
     ...config.vars,
     DB: new D1DatabaseShim(database),
-    ASSETS: createAssets(config.clientDir),
+    ASSETS: createAssets(
+      config.clientDir,
+      config.locale ? createI18n(config.locale.dir, config.locale.lang) : null,
+    ),
     USER_OUTLINE: createNamespace(
       UserOutlineDO as unknown as new (ctx: never, env: never) => unknown,
       "UserOutlineDO",

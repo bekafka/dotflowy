@@ -4,8 +4,9 @@
  * (`not_found_handling: "single-page-application"`).
  */
 
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
+import type { HostI18n } from "./i18n";
 
 const CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -34,7 +35,10 @@ const CONTENT_TYPES: Record<string, string> = {
   ".mp4": "video/mp4",
 };
 
-export function createAssets(clientDir: string): {
+export function createAssets(
+  clientDir: string,
+  i18n?: HostI18n | null,
+): {
   fetch(request: Request): Promise<Response>;
 } {
   const root = resolve(clientDir);
@@ -60,6 +64,13 @@ export function createAssets(clientDir: string): {
 
   function serve(file: string): Response {
     const type = CONTENT_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream";
+    // The shell is the only place the overlay can attach: it is served from
+    // disk on every navigation, so injection needs no client rebuild.
+    if (i18n && type.startsWith("text/html")) {
+      return new Response(i18n.inject(readFileSync(file, "utf8")), {
+        headers: { "content-type": type, "cache-control": "no-cache" },
+      });
+    }
     return new Response(Bun.file(file), {
       headers: { "content-type": type },
     });
@@ -68,6 +79,8 @@ export function createAssets(clientDir: string): {
   return {
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
+      const localized = i18n?.fetch(url.pathname);
+      if (localized) return localized;
       const direct = fileFor(url.pathname);
       if (direct) return serve(direct);
 
