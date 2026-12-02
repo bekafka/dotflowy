@@ -107,12 +107,40 @@ systemctl status dotflowy --no-pager
 | 看日志 | `tail -f /var/log/apps/Dotflowy.log` |
 | 手动跑一次备份 | `kill -USR2 $(systemctl show -p MainPID --value dotflowy)` |
 | 看备份文件 | `ls -l data/backups/backups/*/` |
-| 健康检查 | `curl -sk https://127.0.0.1:8787/api/auth-config` |
+| 健康检查 | `curl -sk http://127.0.0.1:8787/health`（详见下一节） |
 | 内存 | `ps -o rss= -p $(systemctl show -p MainPID --value dotflowy)` |
+
+### 3.1 `/health` 运维页
+
+宿主进程自己的端点，**不经过 Worker**：RSS、磁盘剩余、备份新鲜度、DO 文件体积这些事实 Worker 看不到。
+
+```sh
+curl -s http://127.0.0.1:8787/health        # 深色中文页面，15 秒自动刷新
+curl -s http://127.0.0.1:8787/health.json  # 同样的数据，给脚本和探针用
+curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8787/health.json?strict=1'  # 200 ok / 503 有问题
+```
+
+页面里有：进程（pid、RSS、堆）、应用（用户数、会话数、节点数、changelog 行数、当前 seq）、每个用户 DO 文件体积、备份（份数、最近一份时间、总字节）、存储（app.db / dos / wal）、磁盘总量与剩余、SSE/WebSocket 连接数、下一次定时任务时间，以及三项检查：
+
+| 检查 | 判定 | 失败时 `status` |
+| --- | --- | --- |
+| `database` | 能读 `SELECT count(*)` | `warn` |
+| `backup` | 没有任何备份且已有用户，或最近一份超过 48 小时 | `warn` |
+| `disk` | 数据目录所在卷剩余 < 1 GB | `warn` |
+
+数据有 15 秒缓存（页面自动刷新不会反复扫库）。要看最新一次，等 15 秒或重启进程。
+
+**`status` 是 `warn` 时默认仍回 200。** 这是故意的：`Restart=always` 的 systemd 和一个只看状态码的探针，会因为「备份旧了」把正在正常服务的进程重启掉。要 HTTP 信号就加 `?strict=1`，非 ok 时回 503。
+
+**想只给内网/自己看**：在 `.env.local` 里加 `HEALTH_TOKEN=<随机串>`，之后必须 `?token=<随机串>` 或 `-H 'x-health-token: <随机串>'`，否则 404（不是 401：不告诉外面这里有个端点）。
 
 **每日备份**：`scheduled()` 每天 UTC 09:00（北京时间 17:00）跑一次，给每个用户写一份 `data/backups/backups/<doName>/<日期>.json`。它是**整份大纲**的 JSON（`{version, exportedAt, seq, nodes, kv}`），不压缩。
 
 数据目录同一时刻只允许一个进程写（`data/host.lock`）。第二个进程会直接退出：`selfhost: ... is already in use by pid N`。看到这个错误说明有旧进程没停干净。
+
+### 3.2 静态资源压缩
+
+`.js/.css/.html/.json/.svg/.map` 在进程内预压（brotli q4 + gzip 6），按 `accept-encoding` 发；首屏 eager JS 从 2.29 MB 降到 772 KB（−67%）。带 `Range` 头的请求不压缩（字体、视频续传靠它）。`index.html` 仍然 `no-cache`，`/assets/*` 的 `immutable` 长缓存不受影响。细节与实测见 `docs/selfhost-perf.md`。
 
 ---
 

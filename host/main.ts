@@ -12,6 +12,7 @@ import { join } from "node:path";
 import worker from "../worker/index";
 import { loadConfig } from "./config";
 import { createEnv, installDevGlobals } from "./env";
+import { createHealth } from "./health";
 import { acquireDataDirLock } from "./lock";
 import { runMigrations } from "./migrate";
 import { startScheduler } from "./scheduler";
@@ -25,7 +26,7 @@ const root = config.root;
 // Refuse a second writer on the same data dir: seq is a read-modify-write and
 // the mutex only serializes within one process. See host/lock.ts.
 const releaseLock = acquireDataDirLock(config.dataDir);
-const { env, database } = createEnv(config);
+const { env, database, namespaces } = createEnv(config);
 
 runMigrations(database, join(root, "migrations"));
 installDevGlobals();
@@ -44,6 +45,35 @@ interface WsData {
   client: HostSocket;
 }
 
+// Declared before the server so /health can report the cron schedule; assigned
+// right after Bun.serve (the scheduler needs the Worker, not the server).
+let scheduler: ReturnType<typeof startScheduler> | undefined;
+const health = createHealth({
+  root,
+  dataDir: config.dataDir,
+  port: config.port,
+  tls: Boolean(config.tls),
+  database,
+  nextRunAt: () => scheduler?.nextRunAt(),
+  lastRunAt: () => scheduler?.lastRunAt() ?? null,
+});
+
+// SQLite reuses a WAL file instead of shrinking it, so one burst of edits leaves
+// a `-wal` several times the size of the database (seen: 881 KB beside 276 KB)
+// and it stays that way until a TRUNCATE checkpoint. Fifteen minutes is well
+// inside "nobody will notice the 1 ms pause".
+const CHECKPOINT_MS = 15 * 60 * 1000;
+function checkpoint(): void {
+  try {
+    database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch (err) {
+    console.error("[checkpoint] app.db failed:", err);
+  }
+  for (const namespace of namespaces) namespace.checkpointAll();
+}
+const checkpointer = setInterval(checkpoint, CHECKPOINT_MS);
+checkpointer.unref?.();
+
 const server = Bun.serve({
   port: config.port,
   hostname: config.hostname,
@@ -58,8 +88,13 @@ const server = Bun.serve({
   async fetch(request: Request, srv): Promise<Response | undefined> {
     const started = performance.now();
     const logRequests = process.env.HOST_LOG_REQUESTS === "1";
+    const url = new URL(request.url);
+    // Operational page, before the Worker: it reports host facts (RSS, disk,
+    // backups on disk) that the Worker cannot see. See host/health.ts.
+    const healthResponse = health.route(request, url);
+    if (healthResponse) return healthResponse;
     if (logRequests)
-      console.log(`[req] ${request.method} ${new URL(request.url).pathname}`);
+      console.log(`[req] ${request.method} ${url.pathname}`);
     try {
       const response = await worker.fetch(request, env as never, executionContext() as never);
       // A Durable Object answers a /api/sync upgrade with 101 + the client end
@@ -75,7 +110,7 @@ const server = Bun.serve({
       }
       if (logRequests)
         console.log(
-          `[res] ${response.status} ${new URL(request.url).pathname} ${(performance.now() - started).toFixed(0)}ms`,
+          `[res] ${response.status} ${url.pathname} ${(performance.now() - started).toFixed(0)}ms`,
         );
       return response;
     } catch (err) {
@@ -84,6 +119,11 @@ const server = Bun.serve({
     }
   },
   websocket: {
+    // Bun negotiates permessage-deflate when the client offers it (verified on
+    // bun 1.4.4: the 101 carries `permessage-deflate; client_no_context_takeover`).
+    // Not in bun-types yet.
+    // @ts-expect-error -- perMessageDeflate is a Bun runtime option
+    perMessageDeflate: true,
     open(ws) {
       const client = (ws.data as WsData).client;
       // DO -> TCP. Throwing here means the Worker's end is already gone.
@@ -123,12 +163,13 @@ const server = Bun.serve({
 
 // Cloudflare's cron trigger, re-created locally: scheduled() is the only
 // writer of backups, so it has to run somewhere.
-const scheduler = startScheduler(worker as never, env, {
+const schedulerHandle = startScheduler(worker as never, env, {
   cron: process.env.HOST_CRON,
   runOnStart: process.env.HOST_RUN_SCHEDULED_ON_START === "1",
   intervalMs: Number(process.env.HOST_CRON_INTERVAL_MS) || undefined,
   ctx: executionContext(),
 });
+scheduler = schedulerHandle;
 
 console.log(
   `[dotflowy] listening on ${config.tls ? "https" : "http"}://${config.hostname === "0.0.0.0" ? "localhost" : config.hostname}:${server.port}`,
@@ -148,6 +189,7 @@ function shutdown(): void {
   console.log("[dotflowy] shutting down");
   try {
     scheduler.stop();
+    clearInterval(checkpointer);
     server.stop(true);
   } finally {
     releaseLock();

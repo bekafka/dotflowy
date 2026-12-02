@@ -14,7 +14,7 @@ import { createAssets } from "./assets";
 import { createI18n } from "./i18n";
 import type { HostConfig } from "./config";
 import { D1DatabaseShim } from "./d1";
-import { createNamespace } from "./durable";
+import { createNamespace, type DoNamespace } from "./durable";
 import { installWebSocketGlobals } from "./websocket";
 
 /** File-backed R2: enough of the API for backups and admin snapshot restore. */
@@ -150,7 +150,11 @@ export interface HostBindings {
   database: Database;
 }
 
-export function createEnv(config: HostConfig): HostBindings {
+export function createEnv(config: HostConfig): {
+  env: HostBindings;
+  database: Database;
+  namespaces: DoNamespace[];
+} {
   mkdirSync(config.dataDir, { recursive: true });
   mkdirSync(join(config.dataDir, "dos"), { recursive: true });
   mkdirSync(join(config.dataDir, "backups"), { recursive: true });
@@ -160,6 +164,20 @@ export function createEnv(config: HostConfig): HostBindings {
   database.exec("PRAGMA busy_timeout = 5000");
   database.exec("PRAGMA foreign_keys = ON");
 
+  const outlineNamespace = createNamespace(
+    UserOutlineDO as unknown as new (ctx: never, env: never) => unknown,
+    "UserOutlineDO",
+    {
+      env: { SENTRY_DSN: config.vars.SENTRY_DSN },
+      dir: join(config.dataDir, "dos"),
+    },
+  );
+  const shardNamespace = createNamespace(
+    ShardDO as unknown as new (ctx: never, env: never) => unknown,
+    "ShardDO",
+    { env: {}, dir: join(config.dataDir, "dos") },
+  );
+
   const env: Record<string, unknown> = {
     ...config.vars,
     DB: new D1DatabaseShim(database),
@@ -167,26 +185,19 @@ export function createEnv(config: HostConfig): HostBindings {
       config.clientDir,
       config.locale ? createI18n(config.locale.dir, config.locale.lang) : null,
     ),
-    USER_OUTLINE: createNamespace(
-      UserOutlineDO as unknown as new (ctx: never, env: never) => unknown,
-      "UserOutlineDO",
-      {
-        env: { SENTRY_DSN: config.vars.SENTRY_DSN },
-        dir: join(config.dataDir, "dos"),
-      },
-    ),
-    SHARD: createNamespace(
-      ShardDO as unknown as new (ctx: never, env: never) => unknown,
-      "ShardDO",
-      { env: {}, dir: join(config.dataDir, "dos") },
-    ),
+    USER_OUTLINE: outlineNamespace,
+    SHARD: shardNamespace,
     BACKUPS: new R2BucketShim(join(config.dataDir, "backups")),
     UNFURL_LIMIT: new RateLimitShim(30, 60),
     WAITLIST_LIMIT: new RateLimitShim(10, 60),
     CAPTURE_LIMIT: new RateLimitShim(60, 60),
   };
 
-  return { env, database };
+  return {
+    env,
+    database,
+    namespaces: [outlineNamespace, shardNamespace],
+  };
 }
 
 export function installDevGlobals(): void {

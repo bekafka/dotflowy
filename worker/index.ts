@@ -327,6 +327,10 @@ class ClientUpgradeRequired extends Data.TaggedError(
  *   seeded — the import will retry on the next load rather than silently losing
  *   the owner's pre-DO data.
  */
+/** DO ids whose legacy D1 import already ran in this process. See the probe
+ *  in ensureSeededE. */
+const seededDos = new Set<string>();
+
 function ensureSeededE(
   stub: DurableObjectStub<UserOutlineDO>,
   env: Env,
@@ -373,8 +377,17 @@ function ensureSeededE(
   });
 
   return Effect.gen(function* () {
+    // One extra DO round trip per GET for the owner, to ask a question whose
+    // answer only ever flips false→true during this process's lifetime (the DO
+    // can only un-seed by being wiped, which drops this process's instance).
+    const doKey = String(stub.id);
+    if (seededDos.has(doKey)) return;
+
     const seeded = yield* Effect.promise(() => stub.isSeeded());
-    if (seeded) return;
+    if (seeded) {
+      seededDos.add(doKey);
+      return;
+    }
 
     const data = yield* queryLegacyData.pipe(
       // Absorb the expected no-tables case: produce empty seed data so the
@@ -401,6 +414,7 @@ function ensureSeededE(
         })),
       }),
     );
+    seededDos.add(doKey);
   });
 }
 
@@ -913,6 +927,44 @@ function agentTextWrites(
 }
 
 /**
+ * Better Auth rebuilt per request costs ~7 ms (adapter detection, plugin
+ * wiring, Kysely dialect). It only depends on `env` and the request origin, so
+ * the instance is cached; the per-request `ExecutionContext` is forwarded
+ * instead of captured, because `createAuth` reads it lazily inside
+ * `waitUntil(send)` closures. The origin is part of the key: cookie scope,
+ * bounce URLs and the OAuth metadata are all minted from it.
+ */
+const authCache = new Map<string, ReturnType<typeof createAuth>>();
+const AUTH_CACHE_MAX = 4;
+let activeExecutionCtx: ExecutionContext | undefined;
+const forwardingCtx = {
+  waitUntil(promise: Promise<unknown>) {
+    activeExecutionCtx?.waitUntil(promise);
+  },
+  passThroughOnException() {
+    activeExecutionCtx?.passThroughOnException();
+  },
+  // SAFETY: only the two members above are read by worker/auth.ts, and both
+  // exist on a real ExecutionContext; the cast supplies the rest of the shape.
+} as unknown as ExecutionContext;
+
+function authFor(
+  env: Env,
+  origin: string,
+  executionCtx: ExecutionContext,
+): ReturnType<typeof createAuth> {
+  activeExecutionCtx = executionCtx;
+  const secret = env.BETTER_AUTH_SECRET ?? "";
+  const key = `${origin}\u0000${secret}`;
+  const cached = authCache.get(key);
+  if (cached) return cached;
+  const auth = createAuth(env, origin, forwardingCtx);
+  if (authCache.size >= AUTH_CACHE_MAX) authCache.clear();
+  authCache.set(key, auth);
+  return auth;
+}
+
+/**
  * Routes an authenticated /api/* request. Returns an Effect whose typed error
  * channel carries only the *expected* validation failures — callers can
  * exhaustively handle them with `Effect.catchTag`. Unexpected failures (DO
@@ -938,7 +990,7 @@ function handleApiRequest(
   return Effect.gen(function* () {
     // executionCtx lets auth ride transactional-email sends on waitUntil
     // (worker/auth.ts sendResetPassword) instead of blocking the response.
-    const auth = createAuth(env, url.origin, executionCtx);
+    const auth = authFor(env, url.origin, executionCtx);
 
     // Better Auth owns everything under /api/auth/* (sign-up/in/out, session,
     // and — via the mcp plugin — the OAuth authorize/token/register endpoints).

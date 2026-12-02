@@ -94,6 +94,15 @@ export function validateLockedWrite(
   allowLockChanges = false,
 ): LockViolation | null {
   if (ops.length === 0) return null;
+  // Fast path: with no direct lock on the board and no write that sets one, no
+  // lock rule can be violated — the check below could only return null. This
+  // runs on every write, and building `after` (a full clone) plus two tree
+  // indexes measured 4 ms at 1k nodes, 27 ms at 5k, 50 ms at 10k.
+  if (
+    !before.some((node) => node.locked) &&
+    !ops.some((op) => op.op !== "delete" && op.value.locked)
+  )
+    return null;
   const after = applyOps(before, ops);
   const beforeById = new Map(before.map((node) => [node.id, node]));
   const afterById = new Map(after.map((node) => [node.id, node]));

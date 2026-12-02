@@ -20,6 +20,14 @@ PORT=${PORT:-$((20000 + ($$ % 20000)))}
 BASE="http://127.0.0.1:$PORT"
 ART=${ART:-/tmp/p2-$$}
 mkdir -p "$ART"
+# Hermetic: each server launch below pins the data dir, TLS and the locale
+# overlay, so this run cannot inherit a checkout's `.env.local` or `certs/`.
+# Without that, a machine holding real certs starts the server on https while
+# this script curls http, and every probe fails with 000 for the wrong reason.
+# (Applied per launch, not exported: `bun --env-file` does not override an
+# inherited variable, so an export here would also defeat tools/parity.sh's
+# own self.env.)
+PIN=(DATA_DIR=data TLS_CERT=/nonexistent TLS_KEY=/nonexistent HOST_LOCALE=)
 FAILED=0
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 bad() { echo "FAIL: $*"; FAILED=1; }
@@ -35,7 +43,7 @@ kill_strays() {
 
 start_server() {
   HOST_LOG_REQUESTS=0 PORT="$PORT" HOST_TRACE_TRANSACTIONS="${TRACE:-1}" \
-    nohup bun --env-file=.env.local build/server.js >> "$ART/server.log" 2>&1 &
+    env "${PIN[@]}" nohup bun --env-file=.env.local build/server.js >> "$ART/server.log" 2>&1 &
   echo $! > "$ART/server.pid"
   for _ in $(seq 1 60); do
     sleep 0.2
@@ -113,9 +121,11 @@ echo "sign-in $CODE / nodes $NODES"
 [ "$CODE" = 200 ] && [ "$NODES" = 200 ] || bad "restart path broken"
 
 step "9 single-writer lock"
-PORT=$((PORT + 1)) bun --env-file=.env.local build/server.js > "$ART/second.log" 2>&1
-grep -q 'already in use' "$ART/second.log" && echo "PASS (second process refused)" \
-  || { echo "FAIL (second process started)"; FAILED=1; }
+OUT=$(PORT=$((PORT + 1)) env "${PIN[@]}" bun --env-file=.env.local build/server.js 2>&1 || true)
+case "$OUT" in
+  *"already in use"*) echo "PASS (second process refused)" ;;
+  *) echo "$OUT" | tail -3; echo "FAIL (second process started)"; FAILED=1 ;;
+esac
 
 step "10 parity against the workerd reference"
 kill "$(cat "$ART/server.pid")" 2>/dev/null

@@ -16,6 +16,11 @@ PORT=${PORT:-$((30000 + ($$ % 20000)))}
 BASE="http://127.0.0.1:$PORT"
 ART=${ART:-/tmp/p3-$$}
 mkdir -p "$ART"
+# Hermetic: see tools/verify-p2.sh — pin the data dir, TLS and locale so a
+# checkout's `.env.local` / `certs/` cannot turn this into an https run.
+# `env "${PIN[@]}"` at each launch; `bun --env-file` never overrides an
+# inherited variable, so exporting these here would leak into tools/parity.sh.
+PIN=(DATA_DIR=data TLS_CERT=/nonexistent TLS_KEY=/nonexistent HOST_LOCALE=)
 FAILED=0
 step() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 bad() { echo "FAIL: $*"; FAILED=1; }
@@ -31,7 +36,7 @@ kill_strays() {
 
 start_server() {
   HOST_LOG_REQUESTS=0 PORT="$PORT" \
-    nohup bun --env-file=.env.local build/server.js >> "$ART/server.log" 2>&1 &
+    env "${PIN[@]}" nohup bun --env-file=.env.local build/server.js >> "$ART/server.log" 2>&1 &
   echo $! > "$ART/server.pid"
   for _ in $(seq 1 60); do
     sleep 0.2
@@ -81,9 +86,8 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/auth/sign-in/em
 [ "$CODE" = 200 ] && echo "PASS sign-in after restart" || bad "sign-in after restart: $CODE"
 
 step "6 single writer still enforced"
-DATA_DIR=$(grep -E '^DATA_DIR=' .env.local | cut -d= -f2- | tr -d '"')
 DATA_DIR=${DATA_DIR:-data}
-OUT=$(PORT=$((PORT + 1)) HOST_LOG_REQUESTS=0 bun --env-file=.env.local build/server.js 2>&1 || true)
+OUT=$(PORT=$((PORT + 1)) HOST_LOG_REQUESTS=0 env "${PIN[@]}" bun --env-file=.env.local build/server.js 2>&1 || true)
 case "$OUT" in
   *"already in use"*) echo "PASS second writer refused" ;;
   *) echo "$OUT" | tail -3; bad "second writer was not refused" ;;

@@ -17,6 +17,13 @@ import { HostSocket } from "./websocket";
 
 type Bindable = string | number | bigint | boolean | null | Uint8Array;
 
+/** Live WebSocket count across every DO in this process — what the health page
+ *  reports as "connections", since there is no `wrangler tail` here. */
+let liveSockets = 0;
+export function liveSocketCount(): number {
+  return liveSockets;
+}
+
 function bindable(value: unknown): Bindable {
   if (value === undefined || value === null) return null;
   if (typeof value === "boolean") return value ? 1 : 0;
@@ -299,6 +306,8 @@ interface Instance {
    * subsequent method, not just the constructor's.
    */
   gate: { tail: Promise<unknown> };
+  /** TRUNCATE-checkpoint this object's WAL. See DoNamespace.checkpointAll. */
+  checkpoint(): void;
 }
 
 export interface NamespaceOptions {
@@ -323,8 +332,7 @@ export class DoNamespace {
     private readonly options: NamespaceOptions,
   ) {}
 
-  private getOrCreate(name: string): Instance {
-    const existing = this.instances.get(name);
+  private getOrCreate(name: string): Instance {    const existing = this.instances.get(name);
     if (existing) return existing;
 
     const dir = join(this.options.dir, this.className);
@@ -356,6 +364,7 @@ export class DoNamespace {
       this.instances.delete(name);
       for (const socket of sockets) socket.close(1001, "object wiped");
       sockets.clear();
+      liveSockets = 0;
       db.close();
     });
     const id: DurableObjectId = {
@@ -388,6 +397,7 @@ export class DoNamespace {
         ws.accept();
         ws.tags = tags ?? [];
         sockets.add(ws);
+        liveSockets += 1;
         ws.onMessage = (data) => {
           dispatch(async () => {
             try {
@@ -399,7 +409,7 @@ export class DoNamespace {
           });
         };
         ws.onClose = (code, reason) => {
-          sockets.delete(ws);
+          if (sockets.delete(ws)) liveSockets -= 1;
           dispatch(async () => {
             try {
               await objRef?.webSocketClose?.(ws as never, code as never, reason as never);
@@ -419,13 +429,25 @@ export class DoNamespace {
     // constructor have already extended gate.tail by the time we store it.
     const obj = new this.ctor(ctx, this.options.env as never) as Instance["obj"];
     objRef = obj as Record<string, (...args: never[]) => unknown>;
-    instance = { obj, mutex: new Mutex(), gate };
+    instance = {
+      obj,
+      mutex: new Mutex(),
+      gate,
+      checkpoint() {
+        try {
+          // Only safe when no write is in flight; the caller runs on the idle
+          // timer, and SQLITE_BUSY here would just mean "next time".
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        } catch (err) {
+          console.error(`[do] checkpoint failed for ${name}:`, err);
+        }
+      },
+    };
     this.instances.set(name, instance);
     return instance;
   }
 
-  private stubFor(name: string): unknown {
-    const instance = this.getOrCreate(name);
+  private stubFor(name: string): unknown {    const instance = this.getOrCreate(name);
     const namespace = this;
     const id: DurableObjectId = {
       name,
@@ -483,6 +505,14 @@ export class DoNamespace {
 
   getByName(name: string): unknown {
     return this.stubFor(name);
+  }
+
+  /** TRUNCATE-checkpoint every object this process has open. SQLite reuses the
+   *  WAL file instead of shrinking it, so an object that took a burst of writes
+   *  keeps a multi-MB `-wal` beside a hundred-KB database until something forces
+   *  a checkpoint. host/main.ts calls this on a timer. */
+  checkpointAll(): void {
+    for (const instance of this.instances.values()) instance.checkpoint();
   }
 
   /** Test-only escape hatch: direct access to the instance object. */

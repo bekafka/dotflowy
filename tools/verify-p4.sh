@@ -29,7 +29,7 @@ kill_strays() {
 
 # start_server [extra env assignments...]
 start_server() {
-  env PORT="$PORT" DATA_DIR="$DATA" HOST_LOG_REQUESTS=0 \
+  env PORT="$PORT" DATA_DIR="$DATA" HOST_LOG_REQUESTS=0 HOST_LOCALE= \
     TLS_CERT="$ART/no-tls.pem" TLS_KEY="$ART/no-tls.pem" "$@" \
     nohup bun --env-file=.env.local build/server.js >> "$ART/server.log" 2>&1 &
   echo $! > "$ART/server.pid"
@@ -181,6 +181,23 @@ case "$OUT" in
   *"already in use"*) pass "second writer refused" ;;
   *) echo "$OUT" | tail -3; bad "second writer was not refused" ;;
 esac
+
+step "13 /health: JSON facts, token gate, strict signalling"
+BODY=$(curl -s "$BASE/health.json")
+for key in users sessions nodes changes seq objects storage disk websockets cron checks status; do
+  printf '%s' "$BODY" | grep -q "\"$key\"" && pass "/health.json has $key" || bad "/health.json is missing $key"
+done
+HTML=$(curl -s -o /dev/null -w '%{http_code} %{content_type}' "$BASE/health")
+case "$HTML" in
+  200\ text/html*) pass "/health renders html" ;;
+  *) bad "/health answered $HTML" ;;
+esac
+# Default answer must stay 200 even when a check fails: Restart=always would
+# otherwise kill a service that is still serving. ?strict=1 is the prober knob.
+PLAIN=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health.json")
+STRICT=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health.json?strict=1")
+[ "$PLAIN" = 200 ] && pass "plain health 200 (strict $STRICT)" || bad "plain health $PLAIN"
+case "$STRICT" in 200|503) pass "strict health 200|503" ;; *) bad "strict health $STRICT" ;; esac
 
 stop_server
 echo

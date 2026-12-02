@@ -51,16 +51,24 @@ export function startScheduler(
   target: CronTarget,
   env: unknown,
   options: SchedulerOptions,
-): { stop(): void; runNow(): Promise<void> } {
+): {
+  stop(): void;
+  runNow(): Promise<void>;
+  /** When the next backup sweep is due (ms epoch); undefined in interval mode. */
+  nextRunAt(): number | undefined;
+  lastRunAt(): number | null;
+} {
   const log = options.log ?? ((message: string) => console.log(message));
   const cron = options.cron ?? "0 9 * * *";
   const hourUtc = cronHourUtc(cron);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
+  let lastRun: number | null = null;
 
   async function run(): Promise<void> {
     if (stopped) return;
     const startedAt = Date.now();
+    lastRun = startedAt;
     try {
       await target.scheduled(
         { scheduledTime: startedAt, cron },
@@ -107,5 +115,8 @@ export function startScheduler(
       if (timer) clearTimeout(timer as ReturnType<typeof setTimeout>);
     },
     runNow: run,
+    nextRunAt: () =>
+      options.intervalMs ? undefined : nextRunAt(Date.now(), hourUtc),
+    lastRunAt: () => lastRun,
   };
 }
