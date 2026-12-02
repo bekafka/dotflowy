@@ -1,0 +1,22 @@
+[Unit]
+Description=Dotflowy (self-hosted, single Bun process)
+Documentation=file:/vol1/@team/我的项目/Dotflowy-fork/dotflowy/docs/deploy.md
+After=network-online.target
+Wants=network-online.target
+# /vol1 is a separate btrfs volume mounted by fnOS; the checkout lives there.
+RequiresMountsFor=/vol1/@team/我的项目/Dotflowy-fork/dotflowy
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/vol1/@team/我的项目/Dotflowy-fork/dotflowy
+ExecStart=/usr/local/bin/bun --env-file=.env.local build/server.js
+Restart=always
+RestartSec=3
+# 81 MB steady state; the cap is a backstop, not a target.
+MemoryMax=256M
+StandardOutput=append:/var/log/apps/Dotflowy.log
+StandardError=append:/var/log/apps/Dotflowy.log
+
+[Install]
+WantedBy=multi-user.target

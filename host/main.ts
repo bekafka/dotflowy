@@ -7,17 +7,21 @@
  * host/build.ts rewrites to host/cf-workers.ts.
  */
 
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 
 import worker from "../worker/index";
 import { loadConfig } from "./config";
 import { createEnv, installDevGlobals } from "./env";
 import { acquireDataDirLock } from "./lock";
 import { runMigrations } from "./migrate";
+import { startScheduler } from "./scheduler";
 import type { HostSocket } from "./websocket";
 
-const root = resolve(import.meta.dir, "..");
-const config = loadConfig(root);
+// The checkout root, not the bundle's directory: `bun build/server.js` runs
+// from the root, while `bun host/main.ts` runs from the root too — and a
+// standalone deployment can copy server.js anywhere (DOTFLOWY_ROOT overrides).
+const config = loadConfig();
+const root = config.root;
 // Refuse a second writer on the same data dir: seq is a read-modify-write and
 // the mutex only serializes within one process. See host/lock.ts.
 const releaseLock = acquireDataDirLock(config.dataDir);
@@ -117,17 +121,33 @@ const server = Bun.serve({
   },
 });
 
+// Cloudflare's cron trigger, re-created locally: scheduled() is the only
+// writer of backups, so it has to run somewhere.
+const scheduler = startScheduler(worker as never, env, {
+  cron: process.env.HOST_CRON,
+  runOnStart: process.env.HOST_RUN_SCHEDULED_ON_START === "1",
+  intervalMs: Number(process.env.HOST_CRON_INTERVAL_MS) || undefined,
+  ctx: executionContext(),
+});
+
 console.log(
   `[dotflowy] listening on ${config.tls ? "https" : "http"}://${config.hostname === "0.0.0.0" ? "localhost" : config.hostname}:${server.port}`,
 );
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+// Manual cron run without a restart: `kill -USR2 <pid>` (documented in
+// docs/deploy.md). The daily timer keeps its own schedule.
+process.on("SIGUSR2", () => {
+  console.log("[cron] SIGUSR2: running scheduled() now");
+  void scheduler.runNow();
+});
 let shuttingDown = false;
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log("[dotflowy] shutting down");
   try {
+    scheduler.stop();
     server.stop(true);
   } finally {
     releaseLock();

@@ -46,8 +46,10 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
    `Set`, so restarting the process drops live sockets (clients reconnect and
    resume from their `since` cursor) and an idle socket costs one small object
    instead of costing nothing. Attachments are kept in memory, not in SQLite.
-3. **No alarms.** `alarm()` is never scheduled and `scheduled()` (the Worker's
-   cron handler) is never invoked — retention/purge/backup jobs do not run.
+3. **No alarms; `scheduled()` runs on a host timer.** `host/scheduler.ts` calls the
+   Worker's `scheduled()` daily at 09:00 UTC (the app's only cron) and on
+   `SIGUSR2`, which is what writes backups. DO `alarm()` is still never
+   scheduled — harmless today, because no `setAlarm` exists in `worker/`.
 4. **No point-in-time restore.** `storage.getCurrentBookmark()` and
    `getBookmarkForTime()` throw (as they do in Cloudflare's local dev runtime,
    which has no page history either). The admin PITR route therefore reports it
@@ -57,8 +59,9 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
    one user, wrong under bursty multi-user load.
 6. **`caches.default` is a no-op** (`match` → undefined). Unfurl caching is
    lost, so every link preview refetches.
-7. **R2 shim is minimal** (`put/get/head/delete/list`, no ranged reads, no
-   multipart). Backups work only in the shapes `worker/backup.ts` uses.
+7. **R2 shim is file-backed** (`put/get/head/delete/list` under
+   `data/backups/`, keys map 1:1 to paths; no ranged reads, no multipart). Enough
+   for `worker/backup.ts` (`backups/<doName>/<date>.json`, plain JSON).
 8. **D1 has no `createSession`/`withSession`** — D1's transaction API is
    intentionally missing. Code that needs an interactive transaction must use
    `batch()`; better-auth's node:sqlite branch is never taken.
@@ -68,8 +71,9 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
    RETURNING`) needs the heuristic extended.
 10. **`waitUntil` is fire-and-forget** and not flushed on shutdown; shutdown
     can drop a pending email/telemetry task.
-11. **No TLS by default.** Set `TLS_CERT`/`TLS_KEY` to serve HTTPS directly;
-    otherwise terminate TLS in front.
+11. **TLS is built in when certs are present.** `TLS_CERT`/`TLS_KEY` pointing at
+    two existing *files* serves HTTPS directly (no caddy); otherwise the server
+    speaks plain HTTP and expects a proxy in front.
 12. **`.env.local` replaces `wrangler.jsonc` vars** — including the author's
     `SENTRY_DSN`, `TURNSTILE_SITE_KEY`, `ADMIN_USER_IDS` and `SIGNUP_OPEN`.
     Nothing is inherited on purpose.

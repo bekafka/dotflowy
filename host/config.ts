@@ -3,10 +3,12 @@
  * (`.env.local` is auto-loaded by Bun) before a single request is served.
  */
 
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
 export interface HostConfig {
+  /** Where `migrations/`, `dist/client` and (by default) `data/` live. */
+  root: string;
   dataDir: string;
   hostname: string;
   port: number;
@@ -41,6 +43,14 @@ const VARS = [
   "RECONNECT_NOTICE_TOKEN",
 ] as const;
 
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function abs(path: string, base: string): string {
   return isAbsolute(path) ? path : resolve(base, path);
 }
@@ -68,10 +78,11 @@ export function loadConfig(
 
   const port = Number(env.PORT ?? 8787);
 
+  // isFile, not just exists: a *directory* named like a cert would otherwise
+  // reach Bun.serve, which fails with an opaque `EISDIR: illegal operation on a
+  // directory, read`.
   const tls =
-    existsSync(certFile) && existsSync(keyFile)
-      ? { certFile, keyFile }
-      : undefined;
+    isFile(certFile) && isFile(keyFile) ? { certFile, keyFile } : undefined;
 
   // BETTER_AUTH_URL is the *public* origin. A checkout's .env.local pins the
   // port it was set up on; when someone moves the server with PORT=..., OAuth
@@ -102,6 +113,7 @@ export function loadConfig(
   }
 
   return {
+    root,
     dataDir,
     hostname: env.HOST ?? "0.0.0.0",
     port,

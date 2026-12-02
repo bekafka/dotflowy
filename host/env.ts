@@ -115,8 +115,11 @@ class R2ObjectBodyShim {
 class RateLimitShim {
   private readonly buckets = new Map<string, { start: number; count: number }>();
 
+  // Not `limit`: a parameter property of that name would shadow the `limit()`
+  // method on the prototype with a number, and the Worker calls
+  // `env.WAITLIST_LIMIT.limit({ key })` expecting a function.
   constructor(
-    private readonly limit: number,
+    private readonly max: number,
     private readonly periodSeconds: number,
   ) {}
 
@@ -129,7 +132,7 @@ class RateLimitShim {
       return { success: true };
     }
     bucket.count++;
-    return { success: bucket.count <= this.limit };
+    return { success: bucket.count <= this.max };
   }
 }
 
