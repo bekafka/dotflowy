@@ -315,7 +315,7 @@
     "Focus on this page...": "专注此页面…",
     "Focus session": "专注会话",
     "Focus session...": "专注会话…",
-    "Focus sessions": "专注时段",
+    "Focus sessions": "专注会话",
     "Focus sessions options": "专注会话选项",
     "Focus sound": "专注音效",
     "Focus sound volume": "专注音效音量",
@@ -345,8 +345,8 @@
     "Go to Today": "跳到今天",
     "Got it": "知道了",
     "Green": "绿色",
-    "Has children": "含子节点",
-    "Has link": "含链接",
+    "Has children": "有子项",
+    "Has link": "有链接",
     "Have an invite?": "有邀请码？",
     "Help": "帮助",
     "Hide this bullet": "隐藏此条目",
@@ -440,7 +440,7 @@
     "Mirror under...": "镜像到……",
     "Mode": "模式",
     "Mode:": "模式：",
-    "Monday": "星期一",
+    "Monday": "周一",
     "More": "更多",
     "More actions (⌘⇧.)": "更多操作（⌘⇧.）",
     "More room for your thoughts, and support for what comes next.": "给你的想法更多空间，也支持你继续前行。",
@@ -590,7 +590,7 @@
     "Protected Daily scaffold": "受保护的每日笔记骨架",
     "Protected node": "受保护的节点",
     "Purple": "紫色",
-    "Query shortcuts": "查询快捷键",
+    "Query shortcuts": "筛选快捷方式",
     "Question": "疑问",
     "Questions": "疑问",
     "Quick add": "快速添加",
@@ -779,7 +779,7 @@
     "Subscribe to Dotflowy": "订阅 Dotflowy",
     "Subscribing to Pro is optional. Checkout carries your remaining gift time forward, then your chosen plan renews unless you cancel.": "订阅专业版是可选的。结账时会把剩余的赠送时长顺延，之后按你选的套餐续费，除非你取消。",
     "Suggestions": "建议",
-    "Sunday": "星期日",
+    "Sunday": "周日",
     "Support": "支持",
     "Support Dotflowy early and lock in three years. Limited to 50 seats.": "早期支持 Dotflowy 并锁定三年，限 50 个名额。",
     "Switch account": "切换账号",
@@ -938,7 +938,39 @@
     "$48/yr ($4/mo billed yearly)": "每年 48 美元（折合每月 4 美元，按年付费）",
     "Wrap in ==highlight==": "用 ==高亮== 包裹",
     "Wrap in ||spoiler|| (hidden from humans, redacted from AI)": "用 ||剧透|| 包裹（对人不显示，发给 AI 时会被隐去）",
-    "of": "/"
+    "of": "/",
+    "Dotflowy": "Dotflowy",
+    "Claude-ish": "克劳德风",
+    "Catppuccin": "卡布奇诺",
+    "Twitter-ish": "推特风",
+    "Modern Minimal": "现代极简",
+    "Leaf": "叶子",
+    "Current theme": "当前主题",
+    "Preview. Keep it with Pro or Founding.": "预览版。需要专业版或创始会员。",
+    "Pick your own colors": "自定义你的配色",
+    "Current mode": "当前模式",
+    "Current text size": "当前字号",
+    "Current Empty days setting": "当前空白日设置",
+    "Choose how the Day stream presents Empty days": "选择日期流里如何呈现空白日",
+    "Current Week start": "当前的周起始日",
+    "Change your Daily calendar and reorganize its weeks": "修改每日笔记的日历，并重排它的周",
+    "Use default text": "使用默认字号",
+    "Use large text": "使用大字号",
+    "Switch to dark mode": "切换到深色模式",
+    "Switch to system mode": "切换到跟随系统",
+    "on": "开启",
+    "off": "关闭",
+    "Membership": "会员",
+    "Any": "任意",
+    "Remove filter": "清除筛选",
+    "Not a to-do": "非待办",
+    "Not completed": "未完成",
+    "Include tag…": "包含标签…",
+    "Exclude tag…": "排除标签…",
+    "Highlighted": "已高亮",
+    "Not highlighted": "未高亮",
+    "No links": "没有链接",
+    "No children": "没有子项"
   },
   "patterns": [
     {
@@ -976,6 +1008,46 @@
     {
       "pattern": "^([\\d,]+) of ([\\d,]+)$",
       "replace": "$1 / $2"
+    },
+    {
+      "pattern": "^Theme: (.+)$",
+      "replace": "主题：{1}"
+    },
+    {
+      "pattern": "^Mode: (.+)$",
+      "replace": "模式：{1}"
+    },
+    {
+      "pattern": "^Text size: (.+)$",
+      "replace": "字号：{1}"
+    },
+    {
+      "pattern": "^Empty days: (.+)$",
+      "replace": "空白日：{1}"
+    },
+    {
+      "pattern": "^Week starts on: (.+)$",
+      "replace": "每周开始于：{1}"
+    },
+    {
+      "pattern": "^Turn (on|off) (.+)$",
+      "replace": "{1}{2}"
+    },
+    {
+      "pattern": "^Switch to the (.+) theme$",
+      "replace": "切换到{1}主题"
+    },
+    {
+      "pattern": "^Switch to (.+) mode$",
+      "replace": "切换到{1}模式"
+    },
+    {
+      "pattern": "^Use (.+) text$",
+      "replace": "使用{1}字号"
+    },
+    {
+      "pattern": "^(.+) member$",
+      "replace": "{1}会员"
     }
   ]
 }

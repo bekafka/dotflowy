@@ -34,6 +34,10 @@ HOST_LOCALE=zh-CN
 
 - 键是**界面上看到的原文**，可以直接从截图里抄；加载时会归一化（`…` → `...`、连续空白压成一个、去首尾空格），所以 `Import…` 和 `Import...` 等价。
 - 先精确匹配，再忽略大小写，最后按顺序试正则。
+- 正则的替换串里可以用 `{1}` 表示「把第 1 个捕获组当成短语再翻译一次」（查不到就原样填回），
+  `$1` 则填原始文本。命令面板里全是模板拼出来的标签（`Theme: ${label}`、`Turn ${on|off} ${name}`、
+  `Empty days: ${mode}`），靠这个就不用把每个组合都写死：一条
+  `{"pattern":"^Turn (on|off) (.+)$","replace":"{1}{2}"}` 配 `on`/`off` 和各个功能名的短语即可。
 - 支持 `<title>`，以及 `placeholder/title/alt/aria-label/aria-description/aria-placeholder` 这些属性。
 - 改完 `dict.json` 直接刷新页面即可生效（宿主按 mtime 重读，不用重启进程、不用重新构建）。
 
@@ -75,7 +79,7 @@ BASE=http://127.0.0.1:8901 EMAIL=… PASSWORD=… CHROME=/usr/bin/chromium SHOT=
 
 ## 当前覆盖（2026-12-02）
 
-- 词典 938 条短语 + 9 条正则；登录页、设置页、每日笔记、demo、slash 菜单、admin 五个页面
+- 词典 970 条短语 + 19 条正则；登录页、设置页、每日笔记、demo、slash 菜单、admin 五个页面
   扫描后的残留只剩：品牌名 `Dotflowy`、用户邮箱、node 用量计数里的 `of`，以及日期文本
   （`December 2026`、`Wednesday, December 2, 2026`、`Nov 30–Dec 6`——应用用英文 `Intl`
   渲染，属内容区，故意不翻）。

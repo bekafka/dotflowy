@@ -52,10 +52,25 @@
     if (lower[key.toLowerCase()] !== undefined) return lower[key.toLowerCase()];
     for (var i = 0; i < patterns.length; i++) {
       var m = patterns[i].re.exec(key);
-      if (m) return key.replace(patterns[i].re, patterns[i].replace);
+      if (m) return expand(patterns[i].replace, m);
     }
     stats.misses++;
     return null;
+  }
+
+  // `{1}` inserts a capture group translated as a phrase of its own, so one
+  // pattern can cover a whole family ("Theme: ${label}" → "主题：{1}") without
+  // repeating every label. `$1` still inserts the raw capture.
+  function expand(template, m) {
+    return template.replace(/\{(\d)\}|\$(\d)/g, function (token, braced, dollar) {
+      var raw = m[Number(braced || dollar)];
+      if (raw === undefined) return token;
+      if (!braced) return raw;
+      var key = normalize(raw);
+      if (phrases[key] !== undefined) return phrases[key];
+      if (lower[key.toLowerCase()] !== undefined) return lower[key.toLowerCase()];
+      return raw;
+    });
   }
 
   function translateText(raw) {
