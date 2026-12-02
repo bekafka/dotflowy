@@ -55,6 +55,15 @@ FEEDBACK_REPLY_MODE=disabled                   # 没有邮件通道
 
 `INVITE_CODES` 为空且 `SIGNUP_OPEN` 不是 `true` 时，注册是关着的——第一个账号会被拒。
 
+两种开门方式（当前这台机器用的是第二种）：
+
+| 配置 | 谁能注册 | 适合 |
+|---|---|---|
+| `INVITE_CODES=xxx`、`SIGNUP_OPEN=` 空 | 拿到邀请码的人（或单独发过邀请的邮箱） | 私用，偶尔开一次 |
+| `SIGNUP_OPEN=true`、`INVITE_CODES=` 空 | 能访问这个地址的任何人都能建账号 | 内网多人，注意下面的验证门 |
+
+`requireEmailVerification` 是写死的（`worker/auth.ts:205`，改它就得改上游代码），而自托管没有邮件通道，所以**开放注册来的新账号在自己登录前都需要你跑一次 `verify-email.ts`**；只有管理员能在 `ADMIN_EMAILS`/`ADMIN_USER_IDS` 里放行备份接口，非管理员访问 `/api/admin/*` 得到的是 404 而不是 403。
+
 ### 2.2 证书
 
 仓库里带来的是给 `192.168.2.22`、`dotflowy.local`、`127.0.0.1` 签的**自签**证书（825 天）。浏览器会警告，点「继续」即可；手机/桌面客户端需要单独信任一次。
@@ -64,14 +73,14 @@ FEEDBACK_REPLY_MODE=disabled                   # 没有邮件通道
 ### 2.3 第一个账号
 
 ```sh
-# 1) 用邀请码注册（网页或 curl 都行）
+# 1) 注册（开放注册时不需要 inviteCode；关着的时候用邀请码）
 curl -sk -X POST $BASE/api/auth/sign-up/email -H 'content-type: application/json' \
-  --data '{"email":"you@example.com","password":"<至少 8 位>","name":"Me","inviteCode":"<INVITE_CODES>"}'
+  --data '{"email":"you@example.com","password":"<至少 8 位>","name":"Me"}'
 
 # 2) 没有邮件通道，直接标记已验证（等价于点邮件里的链接）
 bun tools/verify-email.ts $DATA_DIR/app.db you@example.com
 
-# 3) 登录，然后把 INVITE_CODES 清空并重启
+# 3) 登录；要让这个号管备份接口，就在 .env.local 里写 ADMIN_EMAILS=you@example.com 再重启
 ```
 
 ### 2.4 开机自启
