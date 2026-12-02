@@ -97,6 +97,30 @@ systemctl status dotflowy --no-pager
 
 旧部署没有任何守护进程（caddy + wrangler 是 `setsid nohup` 起来的），所以这里没有可复用的 supervisor 配置，systemd 是这台机器上唯一的正规做法。
 
+### 2.5 发新版本（构建机 → 生产）
+
+构建必须在有 `node_modules` 的机器上做（这台 NAS 不装依赖、不编译），所以流程是「构建机出产物 → 搬过来 → 解包 → 重启」：
+
+```sh
+# 1) 构建机（仓库根目录）
+bun host/build.ts                       # -> build/server.js (+ .map)
+bun run build                           # -> dist/client（vite）
+cp dist/client/_shell.html dist/client/index.html   # bun run build 不产出 index.html，只有 build:cf 会
+
+# 2) 打包：**在仓库根目录**打，路径带 build/ 与 dist/ 前缀
+tar czf deploy.tgz build/server.js build/server.js.map dist/client
+
+# 3) 生产（仓库根目录）：先留一份能回滚的产物
+mkdir -p /vol1/1000/dotflowy/rollback
+tar czf /vol1/1000/dotflowy/rollback/pre-$(date +%Y%m%d-%H%M).tgz build/server.js dist/client
+rm -rf dist/client build/server.js build/server.js.map
+tar xzf deploy.tgz
+systemctl restart dotflowy
+curl -sk https://127.0.0.1:8787/health.json | head -5
+```
+
+**踩过的坑**：如果在 `dist/` 里执行 `tar czf x.tgz client`，包里的顶层目录是 `client/`，解开后变成 `./client`，而配置文件指向 `dist/client` —— 服务能起、`/api/*` 全正常、但 `/` 和所有深层链接 **404**（`ASSETS.fetch` 找不到 `index.html`）。`tree` 一下确认 `dist/client/index.html` 真的在，别只看进程起来了。
+
 ---
 
 ## 3. 日常运维

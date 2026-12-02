@@ -172,15 +172,16 @@ export function createHealth(options: HealthOptions) {
     let backupFiles = 0;
     let backupBytes = 0;
     try {
-      for (const entry of readdirSync(backupsDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        for (const file of readdirSync(join(backupsDir, entry.name))) {
-          if (!file.endsWith(".json")) continue;
-          backupFiles += 1;
-          backupBytes += statSync(join(backupsDir, entry.name, file)).size;
-          const date = file.slice(0, -5);
-          if (latest === null || date > latest) latest = date;
-        }
+      // Walk the whole tree: the R2 shim stores keys verbatim, and a key is
+      // `backups/<doName>/<date>.json`, so files land two directories down
+      // (`data/backups/backups/<doName>/<date>.json`).
+      const entries = readdirSync(backupsDir, { recursive: true }) as string[];
+      for (const rel of entries) {
+        if (typeof rel !== "string" || !rel.endsWith(".json")) continue;
+        backupFiles += 1;
+        backupBytes += statSync(join(backupsDir, rel)).size;
+        const date = rel.slice(rel.lastIndexOf("/") + 1, -5);
+        if (latest === null || date > latest) latest = date;
       }
     } catch {
       // no backups yet

@@ -199,6 +199,14 @@ STRICT=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health.json?strict=1")
 [ "$PLAIN" = 200 ] && pass "plain health 200 (strict $STRICT)" || bad "plain health $PLAIN"
 case "$STRICT" in 200|503) pass "strict health 200|503" ;; *) bad "strict health $STRICT" ;; esac
 
+# Step 7 wrote a backup and there is a user, so the backup check must be green
+# and count the file. (This is the assertion that once caught /health walking
+# one directory level while the R2 shim writes two: data/backups/backups/<do>/.)
+SEEN=$(printf '%s' "$BODY" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(`${d.backups.count} ${d.checks.find((c) => c.name === "backup").ok}`)')
+COUNT=${SEEN% *}; BACKUP_OK=${SEEN#* }
+[ "$COUNT" -ge 1 ] && pass "health counts $COUNT backup(s)" || bad "health counts $COUNT backup(s), expected >= 1"
+[ "$BACKUP_OK" = true ] && pass "health backup check green" || bad "health backup check red"
+
 stop_server
 echo
 if [ "$FAILED" = 0 ]; then echo "P4 VERIFY: ALL PASS (artifacts in $ART)"; else echo "P4 VERIFY: FAILURES PRESENT (see $ART)"; fi
