@@ -14,6 +14,7 @@ import { createAssets } from "./assets";
 import type { HostConfig } from "./config";
 import { D1DatabaseShim } from "./d1";
 import { createNamespace } from "./durable";
+import { installWebSocketGlobals } from "./websocket";
 
 /** File-backed R2: enough of the API for backups and admin snapshot restore. */
 class R2BucketShim {
@@ -185,4 +186,5 @@ export function installDevGlobals(): void {
   // worker/unfurl.ts reads caches.default inside the request path, so a plain
   // global assignment before serving is enough.
   (globalThis as { caches?: unknown }).caches = { default: devCache };
+  installWebSocketGlobals();
 }

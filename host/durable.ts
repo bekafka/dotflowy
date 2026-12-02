@@ -3,8 +3,9 @@
  * mailbox per instance, and a Proxy stub so the Worker's RPC calls
  * (`stub.getNodes()`, `stub.applyOps(...)`) keep working unchanged.
  *
- * Deliberate limits (P1): one process, no cross-process naming, no hibernatable
- * WebSockets yet, no point-in-time restore. See docs/selfhost-p1-gaps.md.
+ * Deliberate limits: one process, no cross-process naming, WebSockets are
+ * in-process (no hibernation), no point-in-time restore. See
+ * docs/selfhost-p1-gaps.md.
  */
 
 import { Database } from "bun:sqlite";
@@ -12,6 +13,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { DurableObject, type DurableObjectId, type DurableObjectState } from "./cf-workers";
+import { HostSocket } from "./websocket";
 
 type Bindable = string | number | bigint | boolean | null | Uint8Array;
 
@@ -335,9 +337,25 @@ export class DoNamespace {
 
     const gate = { tail: Promise.resolve() as Promise<unknown> };
     let instance: Instance | undefined;
+    // Hibernation-API socket set. Unlike workerd this lives in memory, so a
+    // restart drops live sockets — clients reconnect and resume from `since`.
+    const sockets = new Set<HostSocket>();
+    let objRef: Record<string, (...args: never[]) => unknown> | undefined;
+    // Sockets are "events" too: serialize them with HTTP calls on the same
+    // object, exactly like workerd's input gates do.
+    const dispatch = (fn: () => unknown): void => {
+      const inst = instance;
+      if (!inst) return;
+      void inst.gate.tail
+        .then(() => inst.mutex.run(fn as () => void))
+        .catch((err) => console.error("[ws]", err));
+    };
     const storage = new DoStorage(db, () => {
-      // wipe(): forget the instance so the next call re-runs migrations.
+      // wipe(): forget the instance so the next call re-runs migrations, and
+      // drop its sockets (workerd discards the object, sockets included).
       this.instances.delete(name);
+      for (const socket of sockets) socket.close(1001, "object wiped");
+      sockets.clear();
       db.close();
     });
     const id: DurableObjectId = {
@@ -366,17 +384,41 @@ export class DoNamespace {
           }`,
         );
       },
-      acceptWebSocket(): void {
-        throw new Error("selfhost: DO WebSockets are not implemented yet (P3)");
+      acceptWebSocket(ws: HostSocket, tags?: string[]): void {
+        ws.accept();
+        ws.tags = tags ?? [];
+        sockets.add(ws);
+        ws.onMessage = (data) => {
+          dispatch(async () => {
+            try {
+              await objRef?.webSocketMessage?.(ws as never, data as never);
+            } catch (err) {
+              console.error("[ws] message handler failed", err);
+              await objRef?.webSocketError?.(ws as never);
+            }
+          });
+        };
+        ws.onClose = (code, reason) => {
+          sockets.delete(ws);
+          dispatch(async () => {
+            try {
+              await objRef?.webSocketClose?.(ws as never, code as never, reason as never);
+            } catch {
+              // the object may already be gone
+            }
+          });
+        };
       },
-      getWebSockets(): WebSocket[] {
-        return [];
+      getWebSockets(tag?: string): HostSocket[] {
+        const open = [...sockets].filter((s) => !s.closed);
+        return tag === undefined ? open : open.filter((s) => s.tags.includes(tag));
       },
     } as unknown as DurableObjectState;
 
     // Construction is synchronous: `blockConcurrencyWhile` calls inside the
     // constructor have already extended gate.tail by the time we store it.
     const obj = new this.ctor(ctx, this.options.env as never) as Instance["obj"];
+    objRef = obj as Record<string, (...args: never[]) => unknown>;
     instance = { obj, mutex: new Mutex(), gate };
     this.instances.set(name, instance);
     return instance;

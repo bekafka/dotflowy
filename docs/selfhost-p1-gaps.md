@@ -41,8 +41,11 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
 1. **Single process, in-memory namespace map.** No cross-process naming, no
    eviction, no idle hibernation. Restarting the process re-opens every DO
    lazily on next request.
-2. **No WebSockets.** `ctx.acceptWebSocket()` throws. Live sync (`/api/sync`,
-   the P3 gate) does not work.
+2. **WebSockets without hibernation.** `ctx.acceptWebSocket()` works and
+   `/api/sync` streams live changes, but the socket registry is an in-memory
+   `Set`, so restarting the process drops live sockets (clients reconnect and
+   resume from their `since` cursor) and an idle socket costs one small object
+   instead of costing nothing. Attachments are kept in memory, not in SQLite.
 3. **No alarms.** `alarm()` is never scheduled and `scheduled()` (the Worker's
    cron handler) is never invoked — retention/purge/backup jobs do not run.
 4. **No point-in-time restore.** `storage.getCurrentBookmark()` and

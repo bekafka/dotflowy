@@ -14,6 +14,7 @@ import { loadConfig } from "./config";
 import { createEnv, installDevGlobals } from "./env";
 import { acquireDataDirLock } from "./lock";
 import { runMigrations } from "./migrate";
+import type { HostSocket } from "./websocket";
 
 const root = resolve(import.meta.dir, "..");
 const config = loadConfig(root);
@@ -35,6 +36,10 @@ function executionContext(): { waitUntil(p: Promise<unknown>): void; passThrough
   };
 }
 
+interface WsData {
+  client: HostSocket;
+}
+
 const server = Bun.serve({
   port: config.port,
   hostname: config.hostname,
@@ -46,13 +51,24 @@ const server = Bun.serve({
         },
       }
     : {}),
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, srv): Promise<Response | undefined> {
     const started = performance.now();
     const logRequests = process.env.HOST_LOG_REQUESTS === "1";
     if (logRequests)
       console.log(`[req] ${request.method} ${new URL(request.url).pathname}`);
     try {
       const response = await worker.fetch(request, env as never, executionContext() as never);
+      // A Durable Object answers a /api/sync upgrade with 101 + the client end
+      // of a WebSocketPair. Bun cannot send that object over the wire, so hand
+      // the connection to the runtime and pump bytes in host/websocket.ts.
+      const socket = (response as Response & { webSocket?: HostSocket }).webSocket;
+      if (response.status === 101 && socket) {
+        if (!srv.upgrade(request, { data: { client: socket } })) {
+          console.error("[ws] bun refused the upgrade");
+          return new Response("expected a WebSocket upgrade", { status: 426 });
+        }
+        return undefined;
+      }
       if (logRequests)
         console.log(
           `[res] ${response.status} ${new URL(request.url).pathname} ${(performance.now() - started).toFixed(0)}ms`,
@@ -62,6 +78,38 @@ const server = Bun.serve({
       console.error("[unhandled]", err);
       return new Response("Internal Server Error", { status: 500 });
     }
+  },
+  websocket: {
+    open(ws) {
+      const client = (ws.data as WsData).client;
+      // DO -> TCP. Throwing here means the Worker's end is already gone.
+      client.onMessage = (data) => {
+        try {
+          ws.send(data);
+        } catch {
+          // socket closed under us; `close` will follow
+        }
+      };
+      client.onClose = (code, reason) => {
+        try {
+          ws.close(code, reason);
+        } catch {
+          // already closed by the runtime
+        }
+      };
+    },
+    message(ws, message) {
+      const client = (ws.data as WsData).client;
+      // TCP -> DO. Text stays text: the Worker's hello parser rejects binary.
+      try {
+        client.send(message as string | ArrayBuffer);
+      } catch {
+        // closing; drop the frame
+      }
+    },
+    close(ws, code, reason) {
+      (ws.data as WsData).client.hostClosed(code, reason);
+    },
   },
   error(err: Error): Response {
     console.error("[serve]", err);
