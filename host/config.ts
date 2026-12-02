@@ -45,7 +45,13 @@ function abs(path: string, base: string): string {
   return isAbsolute(path) ? path : resolve(base, path);
 }
 
-export function loadConfig(root = resolve(import.meta.dir, "..")): HostConfig {
+/** The checkout root. `import.meta.dir` is the *bundle's* directory once
+ *  `bun host/build.ts` has run, so the default is the working directory the
+ *  host is started from (scripts always cd to the repo root), with an explicit
+ *  override for anything that needs to differ. */
+export function loadConfig(
+  root = process.env.DOTFLOWY_ROOT ?? process.cwd(),
+): HostConfig {
   const env = process.env;
   const dataDir = abs(env.DATA_DIR ?? "data", root);
   const certFile = abs(env.TLS_CERT ?? "certs/cert.pem", root);
@@ -54,7 +60,10 @@ export function loadConfig(root = resolve(import.meta.dir, "..")): HostConfig {
   const vars: Record<string, string> = {};
   for (const key of VARS) {
     const value = env[key];
-    if (value !== undefined && value !== "") vars[key] = value;
+    // Empty values are passed through: Cloudflare hands the Worker "" for a
+    // var set to an empty string, and the app distinguishes that from absent
+    // (e.g. /api/auth-config reports turnstileSiteKey: "" vs null).
+    if (value !== undefined) vars[key] = value;
   }
 
   const tls =

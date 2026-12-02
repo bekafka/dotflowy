@@ -68,6 +68,10 @@ C=$(code -b "$JAR" "$BASE/api/nodes"); echo "$C $(head -c 200 "$OUT")"; check "$
 grep -q p1probe "$OUT" && { echo "FAIL (node still present)"; FAILED=1; } || echo "PASS (node gone)"
 
 say "result"
+if [ -n "${CREDS_FILE:-}" ]; then
+  printf '%s\n%s\n' "$EMAIL" "$PASS" > "$CREDS_FILE"
+  echo "credentials written to $CREDS_FILE"
+fi
 [ "$FAILED" = 0 ] && echo "ALL PASS" || echo "FAILURES PRESENT"
 rm -f "$JAR" "$OUT"
 exit "$FAILED"

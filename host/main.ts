@@ -12,10 +12,14 @@ import { join, resolve } from "node:path";
 import worker from "../worker/index";
 import { loadConfig } from "./config";
 import { createEnv, installDevGlobals } from "./env";
+import { acquireDataDirLock } from "./lock";
 import { runMigrations } from "./migrate";
 
 const root = resolve(import.meta.dir, "..");
 const config = loadConfig(root);
+// Refuse a second writer on the same data dir: seq is a read-modify-write and
+// the mutex only serializes within one process. See host/lock.ts.
+const releaseLock = acquireDataDirLock(config.dataDir);
 const { env, database } = createEnv(config);
 
 runMigrations(database, join(root, "migrations"));
@@ -68,6 +72,21 @@ const server = Bun.serve({
 console.log(
   `[dotflowy] listening on ${config.tls ? "https" : "http"}://${config.hostname === "0.0.0.0" ? "localhost" : config.hostname}:${server.port}`,
 );
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+let shuttingDown = false;
+function shutdown(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log("[dotflowy] shutting down");
+  try {
+    server.stop(true);
+  } finally {
+    releaseLock();
+    process.exit(0);
+  }
+}
+
 console.log(
   `[dotflowy] data=${config.dataDir} assets=${config.clientDir} tls=${config.tls ? "on" : "off"} signup=${config.vars.SIGNUP_OPEN === "true" ? "open" : config.vars.INVITE_CODES ? "invite" : "closed"}`,
 );

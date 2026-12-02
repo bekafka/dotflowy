@@ -114,6 +114,31 @@ class SqlCursor<T> implements Iterable<T> {
   }
 }
 
+/**
+ * Coverage evidence for P2: every `transactionSync` site should be reached by a
+ * real write at least once. With HOST_TRACE_TRANSACTIONS=1 the first hit of each
+ * distinct call site is logged once, so the verification run can diff the log
+ * against `grep -n transactionSync worker/*.ts`.
+ */
+const TRACE_TRANSACTIONS = process.env.HOST_TRACE_TRANSACTIONS === "1";
+const tracedSites = new Set<string>();
+
+function traceTransactionSite(): void {
+  const stack = new Error("txn").stack ?? "";
+  const frames = stack
+    .split("\n")
+    .map((line) => /((?:worker|src)\/[\w./-]+\.[jt]s):(\d+):\d+/.exec(line))
+    .filter((match) => match !== null);
+  // The first match is this file's own caller chain (host/durable.ts is
+  // excluded by the pattern), so the frame here is the Worker call site the
+  // bundle's inline source map points at.
+  const frame = frames[0];
+  const site = frame ? `${frame[1]}:${frame[2]}` : "unknown";
+  if (tracedSites.has(site)) return;
+  tracedSites.add(site);
+  console.log(`[txn] first transactionSync at ${site}`);
+}
+
 /** ctx.storage: sql + transactionSync + the account-deletion/backup helpers. */
 class DoStorage {
   readonly sql: {
@@ -126,7 +151,13 @@ class DoStorage {
 
   private depth = 0;
 
-  constructor(private readonly db: Database) {
+  constructor(
+    private readonly db: Database,
+    /** Called after deleteAll so the namespace can drop this instance and let
+     *  the next request re-construct it (workerd discards the object on wipe;
+     *  keeping ours alive would leave the DO pointing at dropped tables). */
+    private readonly onWipe?: () => void,
+  ) {
     this.sql = {
       exec: <T>(query: string, ...bindings: unknown[]) =>
         new SqlCursor<T>(db, query, bindings.map(bindable)).warm(),
@@ -137,14 +168,52 @@ class DoStorage {
   }
 
   transactionSync<T>(callback: () => T): T {
-    // Re-entrant: an outer transaction already owns the connection.
-    if (this.depth > 0) return callback();
+    // Re-entrant, like workerd: a nested transactionSync joins the outer one
+    // (it does not open a savepoint), so a throw rolls the whole unit back.
+    if (this.depth > 0) return this.runTransactionBody(callback);
+
+    if (TRACE_TRANSACTIONS) traceTransactionSite();
+
+    // Manual BEGIN/COMMIT instead of bun's db.transaction(): it lets us decide
+    // to ROLLBACK after the callback has returned (see the thenable check).
+    this.db.exec("BEGIN IMMEDIATE");
     this.depth++;
     try {
-      return this.db.transaction(callback)();
+      const result = this.runTransactionBody(callback);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // The transaction may already be gone (e.g. sqlite auto-rollback).
+      }
+      throw err;
     } finally {
       this.depth--;
     }
+  }
+
+  /**
+   * workerd's transactionSync callbacks are synchronous by contract: an `async`
+   * callback returns a promise, i.e. the body is still running when the
+   * transaction closes, and any later write lands outside it. Refuse instead of
+   * committing half a unit.
+   */
+  private runTransactionBody<T>(callback: () => T): T {
+    const result = callback();
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      typeof (result as { then?: unknown }).then === "function"
+    ) {
+      throw new Error(
+        "selfhost: a transactionSync callback returned a promise — " +
+          "await inside a synchronous transaction is refused (the writes made " +
+          "after the await would land outside the transaction)",
+      );
+    }
+    return result;
   }
 
   async deleteAll(): Promise<void> {
@@ -154,23 +223,31 @@ class DoStorage {
          AND name NOT LIKE 'sqlite_%'`,
       )
       .all() as { name: string }[];
-    const drop = this.db.transaction(() => {
+    // Reuses transactionSync so it nests correctly if a wipe ever runs inside
+    // an open transaction, and so a failed drop rolls back as a unit.
+    this.transactionSync(() => {
       for (const { name } of tables) {
         this.db.exec(`DROP TABLE IF EXISTS "${name.replaceAll('"', '""')}"`);
       }
     });
-    drop();
+    this.onWipe?.();
   }
 
-  // Bookmarks back the admin point-in-time restore. P1 has no WAL history to
-  // rewind, so reads return a stable token and the restore path fails loudly
-  // instead of silently discarding data.
+  // Bookmarks back the admin point-in-time restore. This host keeps no page
+  // history to rewind, so reads throw exactly like Cloudflare's local dev
+  // runtime does; callers already treat that as "PITR unavailable" (the
+  // snapshot restore path catches it and reports previousBookmark: null).
+  // Returning a fake token here would make a restore look possible.
   async getCurrentBookmark(): Promise<string> {
-    return "p1-bookmark";
+    throw new Error(
+      "selfhost: point-in-time restore is not available on this host (no page history; tracked in docs/selfhost-p1-gaps.md)",
+    );
   }
 
   async getBookmarkForTime(_timestamp: number | Date): Promise<string> {
-    return "p1-bookmark";
+    throw new Error(
+      "selfhost: point-in-time restore is not available on this host (no page history; tracked in docs/selfhost-p1-gaps.md)",
+    );
   }
 
   async onNextSessionRestoreBookmark(_bookmark: string): Promise<string> {
@@ -213,7 +290,13 @@ class Mutex {
 interface Instance {
   obj: Record<string | symbol, unknown>;
   mutex: Mutex;
-  ready: Promise<unknown>;
+  /**
+   * `ctx.blockConcurrencyWhile` chain. Kept as a mutable box (not a promise
+   * captured once) because the Worker calls it again later — during
+   * `restoreToTime` and `restoreSnapshot` — and those calls must gate every
+   * subsequent method, not just the constructor's.
+   */
+  gate: { tail: Promise<unknown> };
 }
 
 export interface NamespaceOptions {
@@ -250,8 +333,13 @@ export class DoNamespace {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA busy_timeout = 5000");
 
-    let queue: Promise<unknown> = Promise.resolve();
-    const storage = new DoStorage(db);
+    const gate = { tail: Promise.resolve() as Promise<unknown> };
+    let instance: Instance | undefined;
+    const storage = new DoStorage(db, () => {
+      // wipe(): forget the instance so the next call re-runs migrations.
+      this.instances.delete(name);
+      db.close();
+    });
     const id: DurableObjectId = {
       name,
       toString: () => name,
@@ -262,8 +350,12 @@ export class DoNamespace {
       id,
       storage,
       blockConcurrencyWhile<T>(fn: () => Promise<T>): Promise<T> {
-        queue = queue.then(fn);
-        return queue as Promise<T>;
+        const next = gate.tail.then(fn, fn);
+        gate.tail = next.then(
+          () => undefined,
+          () => undefined,
+        );
+        return next;
       },
       waitUntil(): void {},
       passThroughOnException(): void {},
@@ -283,9 +375,9 @@ export class DoNamespace {
     } as unknown as DurableObjectState;
 
     // Construction is synchronous: `blockConcurrencyWhile` calls inside the
-    // constructor have already extended `queue` by the time we capture it.
+    // constructor have already extended gate.tail by the time we store it.
     const obj = new this.ctor(ctx, this.options.env as never) as Instance["obj"];
-    const instance: Instance = { obj, mutex: new Mutex(), ready: queue };
+    instance = { obj, mutex: new Mutex(), gate };
     this.instances.set(name, instance);
     return instance;
   }
@@ -310,7 +402,7 @@ export class DoNamespace {
             return () => `[DurableObjectStub ${namespace.className}/${name}]`;
           if (typeof prop !== "string") return undefined;
           return (...args: unknown[]) =>
-            instance.ready.then(() =>
+            instance.gate.tail.then(() =>
               instance.mutex.run(() => {
                 const fn = instance.obj[prop];
                 if (typeof fn !== "function")

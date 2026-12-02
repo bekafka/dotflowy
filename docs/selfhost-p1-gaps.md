@@ -45,8 +45,11 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
    the P3 gate) does not work.
 3. **No alarms.** `alarm()` is never scheduled and `scheduled()` (the Worker's
    cron handler) is never invoked — retention/purge/backup jobs do not run.
-4. **No point-in-time restore.** `storage.getCurrentBookmark()` returns a
-   constant; the admin restore path throws instead of silently discarding data.
+4. **No point-in-time restore.** `storage.getCurrentBookmark()` and
+   `getBookmarkForTime()` throw (as they do in Cloudflare's local dev runtime,
+   which has no page history either). The admin PITR route therefore reports it
+   as unavailable; snapshot replace (`restoreSnapshot`) is unaffected and
+   reporting `previousBookmark: null`.
 5. **Rate limits are fixed windows, not Cloudflare's token buckets.** Fine for
    one user, wrong under bursty multi-user load.
 6. **`caches.default` is a no-op** (`match` → undefined). Unfurl caching is
