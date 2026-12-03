@@ -15,6 +15,16 @@
  * 6px. Shifting `.row-body` left by exactly that puts the checkbox's box where
  * the dot's box was and leaves the text on the same column as a plain bullet's.
  *
+ * The delay is not decoration. Hovering anywhere on a todo starts a
+ * `--todo-reveal-delay` grace window during which the row stays compact: the
+ * box is still under the pointer, so it can be ticked. When the window closes
+ * the row slides right and the box moves out from under the pointer while the
+ * dot takes its place -- so a click that lands a moment too late zooms into the
+ * node instead of ticking it. That is the whole point of the wait: both
+ * targets are reachable without moving the pointer, on a timer. Hovering the
+ * box itself adds a wiggle, which is the notice that the window is running;
+ * it does not extend the window (an extension would deadlock the click-through).
+ *
  * Injected rather than added to `src/styles.css`: it ships without a client
  * rebuild, it is one env var away from off (`HOST_TODO_GUTTER=0`), and upstream's
  * stylesheet stays untouched. Fine pointers only -- on touch there is no hover,
@@ -25,6 +35,37 @@ const CSS = String.raw`
 :root {
   /* .bullet is size-4 (1rem) and .outline-row's gap is 6px. */
   --todo-gutter: calc(1rem + 6px);
+  /* Long enough to aim and tick, short enough not to feel stuck. */
+  --todo-reveal-delay: 1.2s;
+}
+
+/*
+ * Rotating about the bottom edge reads as the box wobbling on its base, which
+ * is a nudge rather than a layout shift: nothing around it moves.
+ */
+@keyframes dotflowy-todo-shake {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  15% {
+    transform: rotate(-4deg);
+  }
+  30% {
+    transform: rotate(4deg);
+  }
+  45% {
+    transform: rotate(-3deg);
+  }
+  60% {
+    transform: rotate(3deg);
+  }
+  75% {
+    transform: rotate(-1.5deg);
+  }
+  90% {
+    transform: rotate(1deg);
+  }
 }
 
 /* No hover on touch: the dot is the zoom/drag target, so it must stay visible. */
@@ -39,37 +80,41 @@ const CSS = String.raw`
     transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
   }
 
+  /* The wobble is the countdown, not a hover effect that holds the row still. */
+  .outline-row:has(> .row-body > .checkbox) > .row-body > .checkbox:hover {
+    animation: dotflowy-todo-shake 0.5s ease-in-out 2;
+    transform-origin: 50% 100%;
+  }
+
   /*
-   * The reveal is delayed: a pointer crossing a dozen rows on the way to
-   * something else must not make a dozen text columns jitter. 450ms is past a
-   * pass-through and short enough that stopping on a row feels intentional.
-   *
-   * Two exclusions, both about not moving the row out from under the pointer:
-   * a hovered checkbox (aiming at the box must never slide the box away and
-   * leave the dot under the click -- that would zoom the node instead of ticking
-   * it) and a focused node-text (editing keeps the row compact).
+   * The reveal fires after the grace window regardless of where in the row the
+   * pointer is -- including on the box, which is what turns "hovered too long"
+   * into a click on the dot. Editing is the one exception: a focused node-text
+   * keeps the row compact so the caret does not slide away mid-keystroke.
    */
-  .outline-row:has(> .row-body > .checkbox):hover:not(:has(> .row-body > .checkbox:hover)):not(
-      :has(.node-text:focus)
-    )
-    > .bullet {
+  .outline-row:has(> .row-body > .checkbox):hover:not(:has(.node-text:focus)) > .bullet {
     opacity: 1;
-    transition: opacity 0.16s ease 0.45s;
+    transition: opacity 0.16s ease var(--todo-reveal-delay);
   }
 
-  .outline-row:has(> .row-body > .checkbox):hover:not(:has(> .row-body > .checkbox:hover)):not(
-      :has(.node-text:focus)
-    )
-    > .row-body {
+  .outline-row:has(> .row-body > .checkbox):hover:not(:has(.node-text:focus)) > .row-body {
     transform: none;
-    transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1) 0.45s;
+    transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1) var(--todo-reveal-delay);
   }
 
-  /* important, because the reveal's :not() guards outrank these selectors. */
+  /*
+   * Reduced motion keeps the timing (the grace window is behaviour) but drops
+   * the movement: the row jumps to its revealed position instead of sliding.
+   */
   @media (prefers-reduced-motion: reduce) {
-    .outline-row:has(> .row-body > .checkbox) > .bullet,
-    .outline-row:has(> .row-body > .checkbox) > .row-body {
-      transition: none !important;
+    .outline-row:has(> .row-body > .checkbox) > .row-body > .checkbox:hover {
+      animation: none !important;
+    }
+
+    .outline-row:has(> .row-body > .checkbox) > .row-body,
+    .outline-row:has(> .row-body > .checkbox):hover:not(:has(.node-text:focus)) > .bullet,
+    .outline-row:has(> .row-body > .checkbox):hover:not(:has(.node-text:focus)) > .row-body {
+      transition-duration: 0s !important;
     }
   }
 }
