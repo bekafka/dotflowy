@@ -49,7 +49,8 @@ PORT=8787
 TLS_CERT=certs/cert.pem
 TLS_KEY=certs/key.pem
 FEEDBACK_REPLY_MODE=disabled                   # 没有邮件通道
-HOST_LOCALE=zh-CN                             # 可选：开启中文界面，见 docs/zh-i18n.md
+HOST_LOCALE=zh-CN                              # 可选：开启中文界面，见 docs/zh-i18n.md
+HOST_TODO_GUTTER=0                             # 可选：关掉「勾选框顶替圆点」的界面注入
 ```
 
 `BETTER_AUTH_URL` 是**对外地址**。指向 `localhost`/`127.0.0.1` 时，宿主会自动把它改成实际 `PORT`（否则 OAuth 发现会指错端口，CLI 拒绝登录）；指向真实域名时原样使用，反代场景不受影响。
@@ -165,6 +166,17 @@ curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8787/health.json?stri
 ### 3.2 静态资源压缩
 
 `.js/.css/.html/.json/.svg/.map` 在进程内预压（brotli q4 + gzip 6），按 `accept-encoding` 发；首屏 eager JS 从 2.29 MB 降到 772 KB（−67%）。带 `Range` 头的请求不压缩（字体、视频续传靠它）。`index.html` 仍然 `no-cache`，`/assets/*` 的 `immutable` 长缓存不受影响。细节与实测见 `docs/selfhost-perf.md`。
+
+### 3.3 界面注入（勾选框顶替圆点）
+
+待办（todo）节点在列表里原本是「圆点 + 勾选框」两个图标；注入后勾选框直接站在圆点的位置，于是所有行左边缘对齐、正文列也对齐，鼠标停在行上 450ms 才让圆点淡入并把这一行向右推 22px（Workflowy 的 `checkmark > .name` 效果）。
+
+- 只对细指针（`hover: hover` 且 `pointer: fine`）生效；触摸设备上圆点是缩放/拖拽的唯一目标，必须常驻。
+- 光标停在勾选框上、或正在编辑该行文字时，行不会滑动——避免「点勾选框时它跑掉，结果点到圆点上缩进去」。
+- `prefers-reduced-motion` 下没有过渡。
+- 关掉：`HOST_TODO_GUTTER=0` 重启即可；不设默认开启。
+- 实现是 `host/todo-gutter.ts` 注入的一段 CSS，**不改前端产物**，改一次重启就生效；端点 `/__ui/todo-gutter.js`。
+- 回归：`tools/todo-gutter-probe.ts` 用 Chromium 实测复选框的 x 坐标是否落在圆点轴上、悬停位移是否 22px、编辑时是否保持紧凑（需要构建机上的 playwright + chromium）。
 
 ---
 

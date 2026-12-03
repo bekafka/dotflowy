@@ -16,6 +16,10 @@ export interface HostConfig {
   clientDir: string;
   /** Plan-B localization: overlay directory + the lang attribute to advertise. */
   locale?: { dir: string; lang: string };
+  /** Device-side bullet alignment overlay (default on; `HOST_DOT_ALIGN=0` off). */
+  dotAlign: boolean;
+  /** Todo checkbox in the bullet's slot (default on; `HOST_TODO_GUTTER=0` off). */
+  todoGutter: boolean;
   /** Environment variables handed to the Worker as plain strings. */
   vars: Record<string, string>;
 }
@@ -128,6 +132,11 @@ export function loadConfig(
     tls,
     clientDir: abs(env.CLIENT_DIR ?? "dist/client", root),
     locale,
+    // On unless explicitly disabled: the offset it corrects is invisible to us
+    // (Android/iOS font metrics) and measurable only on the device.
+    dotAlign: env.HOST_DOT_ALIGN !== "0",
+    // Presentation only, so it is on for everyone who has not opted out.
+    todoGutter: env.HOST_TODO_GUTTER !== "0",
     vars,
   };
 }

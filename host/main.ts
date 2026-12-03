@@ -12,7 +12,10 @@ import { join } from "node:path";
 
 import worker from "../worker/index";
 import { alignDebugHtml } from "./align-debug";
+import { alignPickerHtml } from "./align-picker";
 import { loadConfig } from "./config";
+import { DOT_ALIGN_JS } from "./dot-align";
+import { TODO_GUTTER_JS } from "./todo-gutter";
 import { createEnv, installDevGlobals } from "./env";
 import { createHealth } from "./health";
 import { acquireDataDirLock } from "./lock";
@@ -115,6 +118,21 @@ const server = Bun.serve({
     if (alignCss && url.pathname === "/__align")
       return new Response(alignDebugHtml(alignCss), {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    // Injected into every HTML response by host/assets.ts; served here so the
+    // calibration can ship without a client rebuild. See host/dot-align.ts.
+    if (alignCss && url.pathname === "/__align2")
+      return new Response(alignPickerHtml(), {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    if (config.dotAlign && url.pathname === "/__ui/dot-align.js")
+      return new Response(DOT_ALIGN_JS, {
+        headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" },
+      });
+    // Same channel, no client rebuild: see host/todo-gutter.ts.
+    if (config.todoGutter && url.pathname === "/__ui/todo-gutter.js")
+      return new Response(TODO_GUTTER_JS, {
+        headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" },
       });
     if (logRequests)
       console.log(`[req] ${request.method} ${url.pathname}`);

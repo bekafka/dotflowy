@@ -184,6 +184,12 @@ export function createEnv(config: HostConfig): {
     ASSETS: createAssets(
       config.clientDir,
       config.locale ? createI18n(config.locale.dir, config.locale.lang) : null,
+      {
+        scripts: [
+          ...(config.dotAlign ? ["/__ui/dot-align.js"] : []),
+          ...(config.todoGutter ? ["/__ui/todo-gutter.js"] : []),
+        ],
+      },
     ),
     USER_OUTLINE: outlineNamespace,
     SHARD: shardNamespace,

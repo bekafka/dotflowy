@@ -95,13 +95,30 @@ function encodedFor(file: string, stat: { mtimeMs: number; size: number }, raw: 
   return body;
 }
 
+/**
+ * Scripts the host attaches to every HTML response (no client rebuild). The
+ * language overlay is one such script; device-side alignment is another.
+ */
+export interface AssetOverlays {
+  /** Extra `<script src>` tags, in order, injected before `</head>`. */
+  scripts: readonly string[];
+}
+
+function injectScripts(html: string, scripts: readonly string[]): string {
+  if (!scripts.length) return html;
+  const tags = scripts.map((src) => `<script src="${src}" defer></script>`).join("");
+  return html.includes("</head>") ? html.replace("</head>", `${tags}</head>`) : tags + html;
+}
+
 export function createAssets(
   clientDir: string,
   i18n?: HostI18n | null,
+  overlays?: AssetOverlays | null,
 ): {
   fetch(request: Request): Promise<Response>;
 } {
   const root = resolve(clientDir);
+  const extraScripts = overlays?.scripts ?? [];
 
   function fileFor(pathname: string): string | null {
     let decoded: string;
@@ -143,11 +160,12 @@ export function createAssets(
       return new Response(Bun.file(file), { headers });
     }
 
-    const raw = isHtml && i18n
-      ? new TextEncoder().encode(i18n.inject(readFileSync(file, "utf8")))
-      : readFileSync(file);
-    // Injected HTML depends on the configured language, not just the file.
-    const cacheKey = isHtml ? `${file}|${i18n?.lang ?? ""}` : file;
+    const injected = isHtml
+      ? injectScripts(i18n ? i18n.inject(readFileSync(file, "utf8")) : readFileSync(file, "utf8"), extraScripts)
+      : null;
+    const raw = injected === null ? readFileSync(file) : new TextEncoder().encode(injected);
+    // Injected HTML depends on the configured language and overlay set, not just the file.
+    const cacheKey = isHtml ? `${file}|${i18n?.lang ?? ""}|${extraScripts.join(",")}` : file;
     const encoded = encodedFor(cacheKey, stat, raw);
     const br = /(^|,)\s*br\b/.test(accept);
     const gzip = /(^|,)\s*gzip\b/.test(accept);
