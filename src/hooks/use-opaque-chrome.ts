@@ -1,37 +1,18 @@
-import { useEffect, useState } from "react";
-
 /**
- * Whether narrow-screen chrome should unmount its glass for opaque controls
- * (ADR 0076): reduced motion or transparency, increased contrast, forced
- * colors, or no backdrop-filter support.
+ * Whether narrow-screen chrome should unmount its glass for opaque controls.
+ *
+ * Self-hosted fork decision: ALWAYS opaque. Upstream only falls back to the
+ * solid chrome for reduced motion / reduced transparency / increased contrast /
+ * forced colors / no backdrop-filter support (ADR 0076); the glass reads as
+ * noisy on the phone this deployment targets, so the two implementations in
+ * `MobileGlassHeader` / `MobileNavigation` / `MobileActionsBar` keep the solid
+ * branch permanently and the package glass never mounts.
+ *
+ * The hook stays (rather than the call sites being rewritten) because it is the
+ * single seam every one of the three bars already consults: flipping this one
+ * return restores upstream behaviour, and future forks can turn it into a
+ * setting without touching the components.
  */
 export function useOpaqueChrome(): boolean {
-  const [opaque, setOpaque] = useState(true);
-
-  useEffect(() => {
-    const preferences = [
-      "(prefers-reduced-motion: reduce)",
-      "(prefers-reduced-transparency: reduce)",
-      "(prefers-contrast: more)",
-      "(forced-colors: active)",
-    ].map((query) => window.matchMedia(query));
-    const update = () =>
-      setOpaque(
-        preferences.some((preference) => preference.matches) ||
-          !(
-            CSS.supports("backdrop-filter", "blur(1px)") ||
-            CSS.supports("-webkit-backdrop-filter", "blur(1px)")
-          ),
-      );
-    update();
-    preferences.forEach((preference) =>
-      preference.addEventListener("change", update),
-    );
-    return () =>
-      preferences.forEach((preference) =>
-        preference.removeEventListener("change", update),
-      );
-  }, []);
-
-  return opaque;
+  return true;
 }
