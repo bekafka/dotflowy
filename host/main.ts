@@ -7,9 +7,11 @@
  * host/build.ts rewrites to host/cf-workers.ts.
  */
 
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import worker from "../worker/index";
+import { alignDebugHtml } from "./align-debug";
 import { loadConfig } from "./config";
 import { createEnv, installDevGlobals } from "./env";
 import { createHealth } from "./health";
@@ -44,6 +46,20 @@ function executionContext(): { waitUntil(p: Promise<unknown>): void; passThrough
 interface WsData {
   client: HostSocket;
 }
+
+// `/__align` re-serves the built stylesheet so the probe measures the same CSS
+// the app ships. Vite hashes the name, so resolve it once at boot.
+function findBuiltCss(): string | null {
+  try {
+    const assets = readdirSync(join(config.clientDir, "assets"));
+    const css = assets.filter((name) => name.endsWith(".css"));
+    const index = css.find((name) => name.startsWith("index-")) ?? css[0];
+    return index ? `/assets/${index}` : null;
+  } catch {
+    return null;
+  }
+}
+const alignCss = process.env.HOST_ALIGN_DEBUG === "1" ? findBuiltCss() : null;
 
 // Declared before the server so /health can report the cron schedule; assigned
 // right after Bun.serve (the scheduler needs the Worker, not the server).
@@ -93,6 +109,13 @@ const server = Bun.serve({
     // backups on disk) that the Worker cannot see. See host/health.ts.
     const healthResponse = health.route(request, url);
     if (healthResponse) return healthResponse;
+    // Device-side alignment probe (HOST_ALIGN_DEBUG=1). Temporary: it exists to
+    // read the bullet's offset off the phone that shows it, which Chromium here
+    // does not reproduce.
+    if (alignCss && url.pathname === "/__align")
+      return new Response(alignDebugHtml(alignCss), {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
     if (logRequests)
       console.log(`[req] ${request.method} ${url.pathname}`);
     try {
