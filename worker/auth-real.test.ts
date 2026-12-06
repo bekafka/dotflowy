@@ -401,7 +401,7 @@ test("Google tokens are encrypted, ID tokens are not stored, and legacy cleanup 
     refreshTokenExpiresAt: null,
   });
 
-  const again = await session("open", await google("open", email));
+  const again = await session("closed", await google("closed", email));
   expect(again?.user.id).toBe(first!.user.id);
   await expectEncryptedTokens();
 });
