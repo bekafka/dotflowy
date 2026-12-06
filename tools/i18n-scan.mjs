@@ -115,7 +115,7 @@ if (await row.count()) {
 }
 
 if (process.env.ADMIN === "1") {
-  for (const path of ["/admin", "/admin/feedback", "/admin/pro-codes", "/admin/waitlist", "/admin/restore"]) {
+  for (const path of ["/admin", "/admin/feedback", "/admin/pro-codes", "/admin/restore"]) {
     await visit(`admin:${path}`, path);
   }
 }

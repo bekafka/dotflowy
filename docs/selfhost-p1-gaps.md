@@ -36,6 +36,11 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
 | `GET /` and `/assets/*.js` | 200, `text/html` / `text/javascript`, immutable cache header on hashed assets |
 | better-auth path | Kysely + D1 dialect only; `createSession`/`db` absent from the shim, no `node:sqlite` in the log |
 
+Historical note: that run used the invite-code gate (pre-v3.19.4). Invite codes
+were retired upstream in v3.19.4 (S6); a fresh data directory now reports
+`{"signupOpen":true}` only when `SIGNUP_OPEN=true` is set, and
+`POST /api/auth/sign-up/email` no longer takes `inviteCode`.
+
 ## Deliberate gaps (each one is a P2–P4 work item)
 
 1. **Single process, in-memory namespace map.** No cross-process naming, no

@@ -254,5 +254,5 @@ function shutdown(): void {
 }
 
 console.log(
-  `[dotflowy] data=${config.dataDir} assets=${config.clientDir} tls=${config.tls ? "on" : "off"} signup=${config.vars.SIGNUP_OPEN === "true" ? "open" : config.vars.INVITE_CODES ? "invite" : "closed"}`,
+  `[dotflowy] data=${config.dataDir} assets=${config.clientDir} tls=${config.tls ? "on" : "off"} signup=${config.vars.SIGNUP_OPEN === "true" ? "open" : "closed"}`,
 );

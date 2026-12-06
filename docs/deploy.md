@@ -42,7 +42,7 @@ bun host/build.ts              # worker + host -> build/server.js
 BETTER_AUTH_SECRET=<openssl rand -base64 32>
 BETTER_AUTH_URL=https://192.168.2.22:8787      # 必须 https，MCP 插件要求
 BETTER_AUTH_TRUSTED_ORIGINS=https://192.168.2.22:8787
-INVITE_CODES=<临时邀请码>                        # 建完第一个账号后可以清空
+SIGNUP_OPEN=true                              # 注册开关：建完第一个账号就删掉这行
 ADMIN_EMAILS=<你的邮箱>                         # 备份/恢复接口的管理员
 DATA_DIR=/vol1/1000/dotflowy/data
 PORT=8787
@@ -55,16 +55,9 @@ HOST_TODO_GUTTER=0                             # 可选：关掉「勾选框顶�
 
 `BETTER_AUTH_URL` 是**对外地址**。指向 `localhost`/`127.0.0.1` 时，宿主会自动把它改成实际 `PORT`（否则 OAuth 发现会指错端口，CLI 拒绝登录）；指向真实域名时原样使用，反代场景不受影响。
 
-`INVITE_CODES` 为空且 `SIGNUP_OPEN` 不是 `true` 时，注册是关着的——第一个账号会被拒。
+注册只有两种状态：`SIGNUP_OPEN=true` 时任何人能建账号，其它任何取值（不写、空、`1`、`TRUE`）都关门——第一个账号也会被拒。上游 v3.19.4 起邀请码机制（`INVITE_CODES`、`POST /api/admin/invite`、`POST /api/waitlist`）已经整体移除，旧配置里留着 `INVITE_CODES` 不会报错，但也不再起作用：**原来靠邀请码开门的部署升级后就是关闭注册**，要开门改设 `SIGNUP_OPEN=true`。
 
-两种开门方式（当前这台机器用的是第二种）：
-
-| 配置 | 谁能注册 | 适合 |
-|---|---|---|
-| `INVITE_CODES=xxx`、`SIGNUP_OPEN=` 空 | 拿到邀请码的人（或单独发过邀请的邮箱） | 私用，偶尔开一次 |
-| `SIGNUP_OPEN=true`、`INVITE_CODES=` 空 | 能访问这个地址的任何人都能建账号 | 内网多人，注意下面的验证门 |
-
-`requireEmailVerification` 是写死的（`worker/auth.ts:205`，改它就得改上游代码），而自托管没有邮件通道，所以**开放注册来的新账号在自己登录前都需要你跑一次 `verify-email.ts`**；只有管理员能在 `ADMIN_EMAILS`/`ADMIN_USER_IDS` 里放行备份接口，非管理员访问 `/api/admin/*` 得到的是 404 而不是 403。
+`requireEmailVerification` 是写死的（`worker/auth.ts:183`，改它就得改上游代码），而自托管没有邮件通道，所以**开放注册来的新账号在自己登录前都需要你跑一次 `verify-email.ts`**；只有管理员能在 `ADMIN_EMAILS`/`ADMIN_USER_IDS` 里放行备份接口，非管理员访问 `/api/admin/*` 得到的是 404 而不是 403。
 
 ### 2.2 证书
 
@@ -75,7 +68,7 @@ HOST_TODO_GUTTER=0                             # 可选：关掉「勾选框顶�
 ### 2.3 第一个账号
 
 ```sh
-# 1) 注册（开放注册时不需要 inviteCode；关着的时候用邀请码）
+# 1) 注册（需要 SIGNUP_OPEN=true；关着的时候只能先在 .env.local 里开）
 curl -sk -X POST $BASE/api/auth/sign-up/email -H 'content-type: application/json' \
   --data '{"email":"you@example.com","password":"<至少 8 位>","name":"Me"}'
 

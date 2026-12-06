@@ -28,9 +28,7 @@ mkdir -p "$ART"
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 bad() { echo "FAIL: $*"; FAILED=1; }
 
-INVITE=$(sed -n 's/^INVITE_CODES=//p' .dev.vars | head -1 | cut -d, -f1)
 SECRET=$(sed -n 's/^BETTER_AUTH_SECRET=//p' .dev.vars | head -1)
-INVITE=${INVITE:-smoke-test}
 
 wait_up() {
   for _ in $(seq 1 150); do
@@ -57,7 +55,7 @@ step "1 start reference (workerd) on $REF_BASE"
   --persist-to "$ART/refstate" > "$ART/ref-migrate.log" 2>&1 || bad "reference migrations failed"
 nohup ./node_modules/.bin/wrangler dev --config wrangler.runtime.jsonc --no-bundle \
   --port "$REF_PORT" --ip 127.0.0.1 --persist-to "$ART/refstate" \
-  --var "BETTER_AUTH_URL:$REF_BASE" > "$ART/ref.log" 2>&1 &
+  --var "BETTER_AUTH_URL:$REF_BASE" --var "SIGNUP_OPEN:true" > "$ART/ref.log" 2>&1 &
 echo $! > "$ART/ref.pid"
 wait_up "$REF_BASE" || bad "reference did not come up"
 
@@ -65,7 +63,7 @@ step "2 start self-hosted on $SELF_BASE"
 cat > "$ART/self.env" <<ENV
 BETTER_AUTH_SECRET=$SECRET
 BETTER_AUTH_URL=$SELF_BASE
-INVITE_CODES=$INVITE
+SIGNUP_OPEN=true
 PORT=$SELF_PORT
 DATA_DIR=$ART/selfdata
 TLS_CERT=$ART/no-tls.pem
@@ -79,10 +77,10 @@ echo $! > "$ART/self.pid"
 wait_up "$SELF_BASE" || bad "self-hosted server did not come up"
 
 step "3 signup on both"
-BASE="$REF_BASE" MODE=signup EMAIL="$EMAIL" PASSWORD="$PASSWORD" INVITE="$INVITE" \
+BASE="$REF_BASE" MODE=signup EMAIL="$EMAIL" PASSWORD="$PASSWORD" \
   bun tools/parity-scenario.ts > "$ART/ref-signup.json" 2> "$ART/ref-signup.err" \
   || bad "reference signup failed"
-BASE="$SELF_BASE" MODE=signup EMAIL="$EMAIL" PASSWORD="$PASSWORD" INVITE="$INVITE" \
+BASE="$SELF_BASE" MODE=signup EMAIL="$EMAIL" PASSWORD="$PASSWORD" \
   bun tools/parity-scenario.ts > "$ART/self-signup.json" 2> "$ART/self-signup.err" \
   || bad "self-hosted signup failed"
 grep -q '"status": 200' "$ART/ref-signup.json" || bad "reference signup returned non-200"

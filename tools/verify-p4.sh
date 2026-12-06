@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # P4 acceptance run: standalone bundle (no node_modules) -> deep links ->
-# rate limit -> cron backup + admin restore -> 10 restarts -> TLS -> memory.
+# retired routes -> cron backup + admin restore -> 10 restarts -> TLS -> memory.
 #
 # Usage (from the repo root, on the box that holds the checkout):
 #   bash tools/verify-p4.sh
@@ -29,7 +29,7 @@ kill_strays() {
 
 # start_server [extra env assignments...]
 start_server() {
-  env PORT="$PORT" DATA_DIR="$DATA" HOST_LOG_REQUESTS=0 HOST_LOCALE= \
+  env PORT="$PORT" DATA_DIR="$DATA" HOST_LOG_REQUESTS=0 HOST_LOCALE= SIGNUP_OPEN=true \
     TLS_CERT="$ART/no-tls.pem" TLS_KEY="$ART/no-tls.pem" "$@" \
     nohup bun --env-file=.env.local build/server.js >> "$ART/server.log" 2>&1 &
   echo $! > "$ART/server.pid"
@@ -57,7 +57,7 @@ cp -r migrations "$ART/standalone/"
 cp -r dist/client "$ART/standalone/client"
 (cd "$ART/standalone" && PORT=$((PORT + 3)) DATA_DIR="$ART/standalone/data" \
   BETTER_AUTH_URL="http://127.0.0.1:$((PORT + 3))" BETTER_AUTH_SECRET=standalone-secret-000000000000 \
-  INVITE_CODES=inv-standalone CLIENT_DIR=client TLS_CERT="$ART/no-tls.pem" TLS_KEY="$ART/no-tls.pem" \
+  SIGNUP_OPEN=true CLIENT_DIR=client TLS_CERT="$ART/no-tls.pem" TLS_KEY="$ART/no-tls.pem" \
   nohup bun server.js > "$ART/standalone.log" 2>&1 & echo $! > "$ART/standalone.pid")
 for _ in $(seq 1 40); do
   sleep 0.2
@@ -85,16 +85,14 @@ R=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/assets/nope-12345678.js")
 R=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/definitely-not-a-route")
 case "$R" in 401|404) pass "unknown /api route -> $R" ;; *) bad "unknown /api route -> $R" ;; esac
 
-step "5 rate limit: 11 waitlist posts from one IP"
-LAST=""
-for _ in $(seq 1 11); do
-  LAST=$(curl -s -w '\n%{http_code}' -X POST "$BASE/api/waitlist" \
-    -H 'CF-Connecting-IP: 203.0.113.9' -H 'content-type: application/json' --data '{}')
+step "5 retired routes: waitlist and admin invite are gone, signup is opt-in"
+for route in /api/waitlist /api/admin/invite /api/admin/waitlist; do
+  R=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE$route" \
+    -H 'content-type: application/json' --data '{}')
+  case "$R" in 401|404) pass "POST $route -> $R (retired)" ;; *) bad "POST $route -> $R (expected 401/404)" ;; esac
 done
-CODE=$(printf '%s' "$LAST" | tail -1)
-BODY=$(printf '%s' "$LAST" | head -1)
-[ "$CODE" = 429 ] && pass "11th waitlist post -> 429 $(printf '%s' "$BODY" | head -c 60)" \
-  || bad "11th waitlist post -> $CODE (expected 429)"
+R=$(curl -s "$BASE/api/auth-config")
+case "$R" in *'"signupOpen":true'*) pass "auth-config reports signupOpen=true (SIGNUP_OPEN)" ;; *) bad "auth-config: $R" ;; esac
 
 step "6 auth + a node worth backing up (tools/probe-p1.sh)"
 BASE="$BASE" DB="$DATA/app.db" CREDS_FILE="$ART/creds" bash tools/probe-p1.sh > "$ART/probe.log" 2>&1

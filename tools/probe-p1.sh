@@ -5,8 +5,9 @@
 #   bash tools/probe-p1.sh              # against http://127.0.0.1:$PORT
 #   BASE=https://host:8787 bash tools/probe-p1.sh
 #
-# Reads INVITE_CODES from .env.local and flips emailVerified in data/app.db
-# (the self-host shortcut for alpha invite signups — there is no mailer).
+# Reads SIGNUP_OPEN from .env.local (invite codes are retired) and flips
+# emailVerified in data/app.db (the self-host shortcut for a fresh signup —
+# there is no mailer).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PORT=$(grep -E '^PORT=' "$ROOT/.env.local" 2>/dev/null | cut -d= -f2 | tr -d '"' || true)
@@ -16,7 +17,7 @@ OUT=$(mktemp -t p1-body.XXXXXX)
 EMAIL="probe+$(date +%s)@example.com"
 PASS='Passw0rd!probe-long'
 DB=${DB:-$ROOT/data/app.db}
-CODE=$(grep -E '^INVITE_CODES=' "$ROOT/.env.local" 2>/dev/null | cut -d= -f2- | cut -d, -f1 | tr -d '"' || true)
+OPEN=$(grep -E '^SIGNUP_OPEN=' "$ROOT/.env.local" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
 FAILED=0
 say() { printf '\n== %s ==\n' "$*"; }
 code() { curl -s -o "$OUT" -w '%{http_code}' "$@"; }
@@ -24,10 +25,15 @@ check() { [ "$1" = "$2" ] && echo "PASS ($1)" || { echo "FAIL (got $1, want $2)"
 
 say "1 auth-config"
 C=$(code "$BASE/api/auth-config"); echo "$C $(head -c 200 "$OUT")"; check "$C" 200
+if [ "$OPEN" != "true" ]; then
+  echo "FAIL (.env.local needs SIGNUP_OPEN=true: signups are closed without it)"
+  rm -f "$JAR" "$OUT"
+  exit 1
+fi
 
-say "2 sign-up (invite code)"
+say "2 sign-up (open signup)"
 C=$(code -X POST "$BASE/api/auth/sign-up/email" -H 'content-type: application/json' \
-  --data "{\"email\":\"$EMAIL\",\"password\":\"$PASS\",\"name\":\"P1 Probe\",\"inviteCode\":\"$CODE\"}")
+  --data "{\"email\":\"$EMAIL\",\"password\":\"$PASS\",\"name\":\"P1 Probe\"}")
 echo "$C $(head -c 200 "$OUT")"; check "$C" 200
 
 say "3 mark email verified (self-host shortcut)"

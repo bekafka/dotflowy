@@ -4,7 +4,7 @@
  * output is what `tools/parity.sh` diffs to prove the self-hosted host and the
  * workerd reference answer identically.
  *
- *   BASE=http://localhost:8788 MODE=signup EMAIL=... PASSWORD=... INVITE=... \
+ *   BASE=http://localhost:8788 MODE=signup EMAIL=... PASSWORD=... \
  *     bun tools/parity-scenario.ts
  *
  * MODE=signup: account creation only (each runtime verifies the address in its
@@ -15,7 +15,6 @@ const BASE = process.env.BASE;
 const MODE = process.env.MODE ?? "main";
 const EMAIL = process.env.EMAIL;
 const PASSWORD = process.env.PASSWORD ?? "Passw0rd!parity-long";
-const INVITE = process.env.INVITE ?? "";
 
 if (!BASE || !EMAIL) {
   console.error("BASE and EMAIL are required");
@@ -89,7 +88,6 @@ if (MODE === "signup") {
     email: EMAIL,
     password: PASSWORD,
     name: "Parity Probe",
-    inviteCode: INVITE,
   });
 } else {
   await call("auth-config", "GET", "/api/auth-config");

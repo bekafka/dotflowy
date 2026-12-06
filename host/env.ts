@@ -24,7 +24,7 @@ class RateLimitShim {
 
   // Not `limit`: a parameter property of that name would shadow the `limit()`
   // method on the prototype with a number, and the Worker calls
-  // `env.WAITLIST_LIMIT.limit({ key })` expecting a function.
+  // `env.CAPTURE_LIMIT.limit({ key })` expecting a function.
   constructor(
     private readonly max: number,
     private readonly periodSeconds: number,
@@ -107,7 +107,6 @@ export function createEnv(config: HostConfig): {
     SHARD: shardNamespace,
     BACKUPS: backups,
     UNFURL_LIMIT: new RateLimitShim(30, 60),
-    WAITLIST_LIMIT: new RateLimitShim(10, 60),
     CAPTURE_LIMIT: new RateLimitShim(60, 60),
   };
 
