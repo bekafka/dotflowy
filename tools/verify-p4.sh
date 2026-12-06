@@ -48,6 +48,12 @@ stop_server() {
 step "1 build"
 kill_strays
 bun host/build.ts || exit 1
+# The server bundle does not build the client; a missing dist/client turns every
+# page load into 404 and buries the real failure under 40 cascade checks.
+if [ ! -f dist/client/_shell.html ]; then
+  bad "dist/client is missing — run 'bun run build' first (and copy _shell.html to index.html)"
+  exit 1
+fi
 
 step "2 standalone bundle: server.js + client/ + migrations/, no node_modules"
 rm -rf "$ART/standalone"
@@ -95,7 +101,7 @@ R=$(curl -s "$BASE/api/auth-config")
 case "$R" in *'"signupOpen":true'*) pass "auth-config reports signupOpen=true (SIGNUP_OPEN)" ;; *) bad "auth-config: $R" ;; esac
 
 step "6 auth + a node worth backing up (tools/probe-p1.sh)"
-BASE="$BASE" DB="$DATA/app.db" CREDS_FILE="$ART/creds" bash tools/probe-p1.sh > "$ART/probe.log" 2>&1
+BASE="$BASE" DB="$DATA/app.db" SIGNUP_OPEN=true CREDS_FILE="$ART/creds" bash tools/probe-p1.sh > "$ART/probe.log" 2>&1
 grep -E '^(PASS|FAIL|ALL PASS|FAILURES PRESENT)' "$ART/probe.log" || true
 grep -q '^ALL PASS' "$ART/probe.log" || bad "probe did not pass"
 EMAIL=$(sed -n '1p' "$ART/creds")

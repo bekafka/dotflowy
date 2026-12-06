@@ -1012,7 +1012,9 @@
     "At least 8 characters": "至少 8 位",
     "or with email": "或用邮箱",
     "New accounts are paused for now.": "暂时停止新账号注册。",
-    "Feedback inbox, Pro codes, and user restore": "反馈收件箱、Pro 兑换码与用户恢复"
+    "Feedback inbox, Pro codes, and user restore": "反馈收件箱、Pro 兑换码与用户恢复",
+    "New to Dotflowy?": "第一次用 Dotflowy？",
+    "Remembered it?": "想起来了？"
   },
   "patterns": [
     {
