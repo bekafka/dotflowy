@@ -992,7 +992,18 @@
     "Highlighted": "已高亮",
     "Not highlighted": "未高亮",
     "No links": "没有链接",
-    "No children": "没有子项"
+    "No children": "没有子项",
+    "Select": "选中",
+    "Select this bullet, then add more": "先选中这条，再继续添加",
+    "Select bullets": "选中多个条目",
+    "Selection": "选择",
+    "Tap bullets to add": "点按条目即可加入选择",
+    "Editing actions": "编辑操作",
+    "Copied as Markdown": "已复制为 Markdown",
+    "Couldn't copy to clipboard": "无法复制到剪贴板",
+    "Some selected nodes are protected and were kept.": "部分选中节点受保护，已保留。",
+    "These nodes are protected and can't be deleted.": "这些节点受保护，无法删除。",
+    "Unlock the protected subtree before deleting it.": "删除前请先解锁受保护的子树。"
   },
   "patterns": [
     {
