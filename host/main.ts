@@ -13,6 +13,7 @@ import { join } from "node:path";
 import worker from "../worker/index";
 import { alignDebugHtml } from "./align-debug";
 import { alignPickerHtml } from "./align-picker";
+import { purgeExpiredBackups } from "./backup-retention";
 import { loadConfig } from "./config";
 import { DOT_ALIGN_JS } from "./dot-align";
 import { TODO_GUTTER_JS } from "./todo-gutter";
@@ -203,14 +204,28 @@ const server = Bun.serve({
 });
 
 // Cloudflare's cron trigger, re-created locally: scheduled() is the only
-// writer of backups, so it has to run somewhere.
+// writer of backups, so it has to run somewhere. The same tick enforces the
+// 30-day backup window that a Cloudflare bucket lifecycle would otherwise
+// apply (host/backup-retention.ts); one pass at boot keeps an upgraded host
+// from waiting a day to shrink a directory that grew for months.
+async function retentionPass(): Promise<void> {
+  const result = await purgeExpiredBackups(config.dataDir, Date.now());
+  if (result.deleted > 0 || result.skipped > 0)
+    console.log(
+      `[backup-retention] deleted ${result.deleted}, kept ${result.kept}, skipped ${result.skipped} (cutoff ${result.cutoff})`,
+    );
+}
 const schedulerHandle = startScheduler(worker as never, env, {
   cron: process.env.HOST_CRON,
   runOnStart: process.env.HOST_RUN_SCHEDULED_ON_START === "1",
   intervalMs: Number(process.env.HOST_CRON_INTERVAL_MS) || undefined,
+  afterRun: () => retentionPass(),
   ctx: executionContext(),
 });
 scheduler = schedulerHandle;
+void retentionPass().catch((err) =>
+  console.error("[backup-retention] boot pass failed:", err),
+);
 
 console.log(
   `[dotflowy] listening on ${config.tls ? "https" : "http"}://${config.hostname === "0.0.0.0" ? "localhost" : config.hostname}:${server.port}`,

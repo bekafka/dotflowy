@@ -60,8 +60,12 @@ data/dos/<Class>/<id>.db   one sqlite file per Durable Object
 6. **`caches.default` is a no-op** (`match` → undefined). Unfurl caching is
    lost, so every link preview refetches.
 7. **R2 shim is file-backed** (`put/get/head/delete/list` under
-   `data/backups/`, keys map 1:1 to paths; no ranged reads, no multipart). Enough
-   for `worker/backup.ts` (`backups/<doName>/<date>.json`, plain JSON).
+   `data/backups/`, keys map 1:1 to paths; no ranged reads, no multipart;
+   `delete` takes one key or a page of keys, `list` ignores `cursor` and never
+   truncates — fine at one user per directory). Enough for `worker/backup.ts`
+   (`backups/<doName>/<date>.json`, plain JSON). The 30-day window those docs
+   attribute to an R2 lifecycle rule is enforced by `host/backup-retention.ts`
+   on the daily tick plus once at boot.
 8. **D1 has no `createSession`/`withSession`** — D1's transaction API is
    intentionally missing. Code that needs an interactive transaction must use
    `batch()`; better-auth's node:sqlite branch is never taken.

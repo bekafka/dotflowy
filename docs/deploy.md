@@ -131,7 +131,7 @@ curl -sk https://127.0.0.1:8787/health.json | head -5
 | 重启 | `systemctl restart dotflowy` |
 | 看日志 | `tail -f /var/log/apps/Dotflowy.log` |
 | 手动跑一次备份 | `kill -USR2 $(systemctl show -p MainPID --value dotflowy)` |
-| 看备份文件 | `ls -l data/backups/backups/*/` |
+| 看备份文件 | `ls -l data/backups/backups/*/`（只保留最近 30 天） |
 | 健康检查 | `curl -sk http://127.0.0.1:8787/health`（详见下一节） |
 | 内存 | `ps -o rss= -p $(systemctl show -p MainPID --value dotflowy)` |
 
@@ -160,6 +160,8 @@ curl -s -o /dev/null -w '%{http_code}\n' 'http://127.0.0.1:8787/health.json?stri
 **想只给内网/自己看**：在 `.env.local` 里加 `HEALTH_TOKEN=<随机串>`，之后必须 `?token=<随机串>` 或 `-H 'x-health-token: <随机串>'`，否则 404（不是 401：不告诉外面这里有个端点）。
 
 **每日备份**：`scheduled()` 每天 UTC 09:00（北京时间 17:00）跑一次，给每个用户写一份 `data/backups/backups/<doName>/<日期>.json`。它是**整份大纲**的 JSON（`{version, exportedAt, seq, nodes, kv}`），不压缩。
+
+**保留 30 天**：云端版本靠 R2 桶的生命周期规则删旧快照，Bun 宿主没有这个 API，所以由 `host/backup-retention.ts` 自己删——紧跟在每日任务后面跑一次（`HOST_CRON_INTERVAL_MS` 的压测模式同样如此），进程启动时再补跑一次（升级完不用等一天）。判断依据是**文件名里的日期**，不是 mtime：拷贝/恢复过的树 mtime 会被改写，三个月前的备份会被误当成新的。日志里出现 `[backup-retention] deleted N, kept M, skipped K` 就是它干的活；`skipped` 是指目录里不是 `<YYYY-MM-DD>.json` 形状的文件，一律不碰。
 
 数据目录同一时刻只允许一个进程写（`data/host.lock`）。第二个进程会直接退出：`selfhost: ... is already in use by pid N`。看到这个错误说明有旧进程没停干净。
 

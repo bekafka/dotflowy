@@ -43,6 +43,10 @@ export interface SchedulerOptions {
   runOnStart?: boolean;
   /** Force a run every N ms instead of the daily schedule (soak testing). */
   intervalMs?: number;
+  /** Runs after every sweep, success or failure — the daily sweep is also the
+   *  scheduling tick for work Cloudflare would do outside the Worker, like the
+   *  backup window (host/backup-retention.ts). */
+  afterRun?: () => Promise<void>;
   ctx: unknown;
   log?: (message: string) => void;
 }
@@ -79,6 +83,14 @@ export function startScheduler(
     } catch (err) {
       // A failed backup must not kill the timer: tomorrow still needs to run.
       console.error("[cron] scheduled() failed:", err);
+    }
+    // Best effort and never fatal: retention is not worth the daily timer.
+    if (options.afterRun) {
+      try {
+        await options.afterRun();
+      } catch (err) {
+        console.error("[cron] afterRun failed:", err);
+      }
     }
   }
 

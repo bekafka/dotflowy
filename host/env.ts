@@ -54,11 +54,17 @@ class R2BucketShim {
     return stat ? { key, size: stat.size } : null;
   }
 
-  async delete(key: string): Promise<void> {
-    const file = this.pathFor(key);
-    await Bun.file(file)
-      .delete()
-      .catch(() => {});
+  /** workerd's delete takes one key or many (worker/backup.ts
+   *  deleteOutlineBackups deletes a whole page at once). */
+  async delete(key: string | string[]): Promise<void> {
+    const keys = Array.isArray(key) ? key : [key];
+    await Promise.all(
+      keys.map((one) =>
+        Bun.file(this.pathFor(one))
+          .delete()
+          .catch(() => {}),
+      ),
+    );
   }
 
   async list(options?: { prefix?: string; cursor?: string }): Promise<{
@@ -164,11 +170,17 @@ export function createEnv(config: HostConfig): {
   database.exec("PRAGMA busy_timeout = 5000");
   database.exec("PRAGMA foreign_keys = ON");
 
+  // Shared, not re-created: a DO writes its daily snapshot through this same
+  // bucket (worker/outline-do.ts writeBackup) and wipes it on account deletion
+  // (deleteOutlineBackups), so it must point at the one directory the admin
+  // restore route reads and host/health.ts counts.
+  const backups = new R2BucketShim(join(config.dataDir, "backups"));
+
   const outlineNamespace = createNamespace(
     UserOutlineDO as unknown as new (ctx: never, env: never) => unknown,
     "UserOutlineDO",
     {
-      env: { SENTRY_DSN: config.vars.SENTRY_DSN },
+      env: { SENTRY_DSN: config.vars.SENTRY_DSN, BACKUPS: backups },
       dir: join(config.dataDir, "dos"),
     },
   );
@@ -193,7 +205,7 @@ export function createEnv(config: HostConfig): {
     ),
     USER_OUTLINE: outlineNamespace,
     SHARD: shardNamespace,
-    BACKUPS: new R2BucketShim(join(config.dataDir, "backups")),
+    BACKUPS: backups,
     UNFURL_LIMIT: new RateLimitShim(30, 60),
     WAITLIST_LIMIT: new RateLimitShim(10, 60),
     CAPTURE_LIMIT: new RateLimitShim(60, 60),
