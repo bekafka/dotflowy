@@ -17,7 +17,7 @@ OUT=$(mktemp -t p1-body.XXXXXX)
 EMAIL="probe+$(date +%s)@example.com"
 PASS='Passw0rd!probe-long'
 DB=${DB:-$ROOT/data/app.db}
-OPEN=$(grep -E '^SIGNUP_OPEN=' "$ROOT/.env.local" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)
+OPEN=${SIGNUP_OPEN:-$(grep -E '^SIGNUP_OPEN=' "$ROOT/.env.local" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)}
 FAILED=0
 say() { printf '\n== %s ==\n' "$*"; }
 code() { curl -s -o "$OUT" -w '%{http_code}' "$@"; }
@@ -26,7 +26,7 @@ check() { [ "$1" = "$2" ] && echo "PASS ($1)" || { echo "FAIL (got $1, want $2)"
 say "1 auth-config"
 C=$(code "$BASE/api/auth-config"); echo "$C $(head -c 200 "$OUT")"; check "$C" 200
 if [ "$OPEN" != "true" ]; then
-  echo "FAIL (.env.local needs SIGNUP_OPEN=true: signups are closed without it)"
+  echo "FAIL (this server needs SIGNUP_OPEN=true: signups are closed without it)"
   rm -f "$JAR" "$OUT"
   exit 1
 fi
