@@ -9,7 +9,8 @@
  *     mtime on an old key must still expire)
  *   - a file that is not `<date>.json` is left alone and counted as skipped
  *   - a user directory emptied by the purge is removed, a directory that still
- *     holds something is not
+ *     holds something is not, and a directory that was already empty (a deleted
+ *     account's leftovers) is swept too
  */
 
 import { mkdirSync, mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -90,6 +91,16 @@ check(
   "non-empty user directory kept",
   statSync(join(bucket, "default"), { throwIfNoEntry: false }) !== undefined,
   "default/ still there",
+);
+
+// An account deletion empties a user's directory but leaves it; the next daily
+// pass is what makes `ls data/backups/backups/` honest again.
+mkdirSync(join(bucket, "ghost"), { recursive: true });
+await purgeExpiredBackups(dataDir, NOW);
+check(
+  "pre-existing empty directory swept",
+  statSync(join(bucket, "ghost"), { throwIfNoEntry: false }) === undefined,
+  "ghost/ gone",
 );
 
 // Nothing to purge is not an error, and a missing directory is not either.

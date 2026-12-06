@@ -61,17 +61,19 @@ export async function purgeExpiredBackups(
   const result: RetentionResult = { deleted: 0, kept: 0, skipped: 0, cutoff };
 
   const files: string[] = [];
+  const dirs: string[] = [];
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else files.push(full);
+      if (entry.isDirectory()) {
+        dirs.push(full);
+        walk(full);
+      } else files.push(full);
     }
   };
   if (!statSync(root, { throwIfNoEntry: false })) return result;
   walk(root);
 
-  const touchedDirs = new Set<string>();
   for (const file of files) {
     const date = backupDate(relative(root, file).split(sep).join("/"));
     if (!date) {
@@ -85,16 +87,17 @@ export async function purgeExpiredBackups(
     try {
       unlinkSync(file);
       result.deleted += 1;
-      touchedDirs.add(join(file, ".."));
     } catch (err) {
       console.error(`[backup-retention] failed to delete ${file}:`, err);
       result.kept += 1;
     }
   }
 
-  // A user who deleted their account leaves an empty directory behind; drop it
-  // so `ls data/backups/backups/` stays a list of people who still exist.
-  for (const dir of touchedDirs) {
+  // A user who deleted their account leaves an empty directory behind (R2 has
+  // no directories, so the upstream purge never had to care). Drop every empty
+  // one, deepest first, so `ls data/backups/backups/` stays a list of people
+  // who still exist.
+  for (const dir of dirs.sort((a, b) => b.length - a.length)) {
     try {
       if (readdirSync(dir).length === 0) rmdirSync(dir);
     } catch {
