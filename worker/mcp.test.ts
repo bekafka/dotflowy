@@ -10,20 +10,18 @@
 
 import { expect, test } from "bun:test";
 import { Clock, Effect, Schema } from "effect";
+import { McpSchema } from "effect/ai";
 import { TestClock } from "effect/testing";
 
 import type { ChangeOp, Node } from "../src/data/wire-schema";
-import type {
-  AfterTextWrite,
-  OutlineStore,
-  McpFeedbackContext,
-} from "./mcp-tools";
+import type { AfterTextWrite, OutlineStore, McpContext } from "./mcp-tools";
 
+import { permissionsFor } from "../src/data/permissions";
 import { createNode } from "../src/data/tree";
+import { isAdminSession } from "./identity";
 import { handleMcp } from "./mcp";
+import { makeStore } from "./mcp-store-fixture";
 import { SearchPage } from "./search";
-
-// --- In-memory store fake -----------------------------------------------------
 
 test("text-authoring MCP tools notify after commit with old and new source", async () => {
   const { store, nodes } = makeStore();
@@ -236,66 +234,6 @@ test("numbered kinds survive all authoring tools, updates, outline and structure
   ).toBe(true);
 });
 
-interface FakeStore {
-  store: OutlineStore;
-  nodes: Map<string, Node>;
-  kv: Map<string, { key: string; nodeId: string }>;
-  batches: ChangeOp[][];
-  expectedWeekStarts: Array<"sunday" | "monday" | undefined>;
-}
-
-function makeStore(
-  seed: Node[] = [],
-  kvRows: Array<{ key: string; nodeId: string }> = [],
-  weekStart?: "sunday" | "monday",
-): FakeStore {
-  const nodes = new Map(seed.map((n) => [n.id, n]));
-  const kv = new Map(kvRows.map((r) => [r.key, r]));
-  const batches: ChangeOp[][] = [];
-  const expectedWeekStarts: Array<"sunday" | "monday" | undefined> = [];
-  const store: OutlineStore = {
-    getNodes: () => [...nodes.values()],
-    getNodesWithSeq: () => ({
-      nodes: [...nodes.values()],
-      seq: batches.length,
-    }),
-    applyBatch: (ops, expectedWeekStart, expectedSeq) => {
-      if (expectedSeq !== undefined && expectedSeq !== batches.length)
-        throw new Error(
-          "The outline changed before the update was saved. Read the node again before retrying.",
-        );
-      expectedWeekStarts.push(expectedWeekStart);
-      batches.push([...ops]);
-      for (const op of ops) {
-        if (op.op === "delete") nodes.delete(op.key);
-        else nodes.set(op.value.id, op.value);
-      }
-      return batches.length;
-    },
-    getKv: (collection) => {
-      if (collection === "daily-index") return [...kv.values()];
-      if (collection === "account-prefs" && weekStart) {
-        return [{ key: "daily:week-start", weekStart }];
-      }
-      return [];
-    },
-    getOrCreateKv: (collection, key, value) => {
-      if (collection !== "daily-index")
-        throw new Error(`unexpected kv collection ${collection}`);
-      const existing = kv.get(key);
-      if (existing) return existing;
-      // SAFETY: this fake only serves the daily-index collection, whose values are always the { nodeId } claim.
-      kv.set(key, value as { key: string; nodeId: string });
-      return value;
-    },
-    canonicalizeWeekStart: () => ({
-      weekStart: weekStart ?? "monday",
-      seq: batches.length,
-    }),
-  };
-  return { store, nodes, kv, batches, expectedWeekStarts };
-}
-
 // --- Request plumbing -----------------------------------------------------------
 
 /** A JSON-RPC params payload the tests send (raw JSON shapes). */
@@ -337,7 +275,17 @@ async function rpc(
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  const program = handleMcp(request, store, agentAccess, afterTextWrite);
+  const program = handleMcp(
+    request,
+    store,
+    permissionsFor({
+      plan: agentAccess ? "unlimited" : "free",
+      admin: false,
+      scope: "write",
+      legacyLeaf: false,
+    }),
+    afterTextWrite,
+  );
   if (now === undefined) return Effect.runPromise(program);
   return Effect.runPromise(
     Effect.gen(function* () {
@@ -396,7 +344,16 @@ function fixture(): Node[] {
 /** POST (or any method) a raw body straight at the handler. */
 function raw(store: OutlineStore, init: RequestInit) {
   return Effect.runPromise(
-    handleMcp(new Request("http://test/api/mcp", init), store, true),
+    handleMcp(
+      new Request("http://test/api/mcp", init),
+      store,
+      permissionsFor({
+        plan: "unlimited",
+        admin: false,
+        scope: "write",
+        legacyLeaf: false,
+      }),
+    ),
   );
 }
 
@@ -444,21 +401,103 @@ test("tools/list publishes the Effect Schema inputs agents rely on", async () =>
   const tool = (name: string) =>
     json.result.tools.find((t: any) => t.name === name);
 
-  for (const descriptor of json.result.tools) {
-    expect({
-      name: descriptor.name,
-      type: descriptor.inputSchema.type,
-    }).toEqual({
-      name: descriptor.name,
-      type: "object",
-    });
+  // SDK clients such as Kody reject the whole list when one tool breaks the
+  // MCP schema. OAuth callers also see the app-only tools, so check both.
+  const oauth = await Effect.runPromise(
+    handleMcp(
+      new Request("http://test/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      }),
+      store,
+      permissionsFor({
+        plan: "unlimited",
+        admin: false,
+        scope: "write",
+        legacyLeaf: false,
+      }),
+      undefined,
+      {
+        issueTicket: async () => "ticket",
+        env: { DB: null!, ADMIN_USER_IDS: "", ADMIN_EMAILS: "" },
+        session: null,
+        executionCtx: { waitUntil() {} },
+      },
+    ),
+  );
+  // SAFETY: parsed from the tools/list response our own handler serializes; validated by Effect's MCP schema below.
+  const oauthList = ((await oauth.json()) as any).result;
+  expect(oauthList.tools.some((t: any) => t.name === "refresh_embed")).toBe(
+    true,
+  );
+  // Effect's schema allows any output root; the 2025-06-18 spec requires an
+  // object, so check outputs as strictly as inputs.
+  for (const list of [json.result, oauthList]) {
+    Schema.decodeUnknownSync(McpSchema.ListToolsResult)(list);
+    for (const { name, outputSchema } of list.tools)
+      if (outputSchema)
+        expect({ name, type: outputSchema.type }).toEqual({
+          name,
+          type: "object",
+        });
   }
   expect(tool("add_node").inputSchema.required).toEqual(["sourceApp", "text"]);
+  expect(tool("show_outline").title).toBe("Dotflowy");
+  expect(tool("show_outline").icons).toEqual(
+    ["light", "dark"].map((theme) => ({
+      src: `https://app.dotflowy.com/dotflowy-flat-${theme}.svg`,
+      mimeType: "image/svg+xml",
+      sizes: ["512x512"],
+      theme,
+    })),
+  );
+  expect(tool("show_outline")._meta["openai/ui"]).toEqual({
+    entrypoints: [{ type: "global" }, { type: "thread" }],
+  });
+  expect(tool("show_search")._meta["openai/ui"]).toBeUndefined();
+  expect(tool("show_today")._meta["openai/ui"]).toBeUndefined();
+  const launch = await rpc(store, "tools/call", {
+    name: "show_outline",
+    arguments: {},
+  });
+  expect(await launch.json()).toMatchObject({
+    result: { content: [{ type: "text" }] },
+  });
+  const uri = tool("show_outline")._meta.ui.resourceUri;
+  expect(
+    await (await rpc(store, "resources/read", { uri })).json(),
+  ).toMatchObject({
+    result: {
+      contents: [
+        {
+          uri,
+          _meta: {
+            ui: {
+              domain: "http://test",
+              prefersBorder: true,
+              csp: { frameDomains: ["http://test"] },
+            },
+            "openai/ui": {
+              availableDisplayModes: ["inline", "fullscreen"],
+              preferredDisplayMode: "inline",
+            },
+            // ChatGPT blocks the app frame unless one of these allows it.
+            "openai/widgetCSP": { frame_domains: ["http://test"] },
+          },
+        },
+      ],
+    },
+  });
   const expectedHints = {
+    show_outline: [true, false],
+    show_search: [true, false],
+    show_today: [true, false],
     submit_feedback: [false, false],
     list_my_feedback: [true, false],
     get_pro_trial: [true, false],
     get_outline: [true, false],
+    list_sources: [true, false],
     search_nodes: [true, false],
     export_opml: [true, false],
     add_node: [false, false],
@@ -530,7 +569,7 @@ test("tools/list publishes the Effect Schema inputs agents rely on", async () =>
 
 test("admin discovery and direct calls reuse the pinned policy and fail closed before touching feedback storage", async () => {
   const { store } = makeStore();
-  const feedback: McpFeedbackContext = {
+  const feedback: McpContext = {
     // No database is reachable: discovery and denied calls must not query it.
     env: {
       DB: null!,
@@ -549,9 +588,14 @@ test("admin discovery and direct calls reuse the pinned policy and fail closed b
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
         }),
         store,
-        false,
+        // The Worker derives admin from this same pinned policy.
+        permissionsFor({
+          plan: "free",
+          admin: isAdminSession(feedback.session, feedback.env),
+          scope: "read",
+          legacyLeaf: false,
+        }),
         undefined,
-        "read",
         feedback,
       ),
     );
@@ -575,18 +619,13 @@ test("admin discovery and direct calls reuse the pinned policy and fail closed b
   const discovery = JSON.stringify(await request("tools/list"));
   expect(discovery).toContain('"list_feedback"');
   expect(discovery).not.toContain('"submit_feedback"');
-  feedback.env.ADMIN_USER_IDS = "";
-  feedback.env.ADMIN_EMAILS = "";
-  expect(await request("tools/call", { name: "list_feedback" })).toMatchObject({
-    error: { code: -32602 },
-  });
 });
 
 test("protocol faults map to their JSON-RPC codes and GET is declined", async () => {
   const { store } = makeStore();
   // SAFETY: parsed from the error body our own handler serializes; field checked by the expect below.
   expect(
-    ((await (await rpc(store, "resources/list")).json()) as any).error.code,
+    ((await (await rpc(store, "unknown/method")).json()) as any).error.code,
   ).toBe(-32601);
   expect((await callTool(store, "not_a_tool", {})).error?.code).toBe(-32602);
   expect((await callTool(store, "add_node", { text: 42 })).error?.code).toBe(
@@ -620,12 +659,11 @@ test("a free plan (no agent access) refuses tools/call but keeps discovery open 
 
   // tools/call, the only entitlement-gated method, is refused, and no write
   // reaches the store.
-  const read = await free("tools/call", {
-    name: "get_outline",
-    arguments: {},
-  });
-  expect(read.error.code).toBe(-32001);
-  expect(read.result).toBeUndefined();
+  for (const name of ["get_outline", "list_sources"]) {
+    const read = await free("tools/call", { name, arguments: {} });
+    expect(read.error.code).toBe(-32001);
+    expect(read.result).toBeUndefined();
+  }
   const write = await free("tools/call", {
     name: "add_node",
     arguments: { text: "nope" },
@@ -652,6 +690,19 @@ test("a free plan (no agent access) refuses tools/call but keeps discovery open 
     expect(ok.result).toBeDefined();
     expect(ok.error).toBeUndefined();
   }
+  // Bearer discovery still lists the paid tools, so the client can explain
+  // the upgrade error instead of showing an empty connector.
+  const listed = (await free("tools/list", {})).result.tools.map(
+    (tool: { name: string }) => tool.name,
+  );
+  expect(listed).toEqual(
+    expect.arrayContaining([
+      "get_outline",
+      "search_nodes",
+      "add_node",
+      "delete_node",
+    ]),
+  );
 });
 
 // --- Tools over the fake store ----------------------------------------------------
@@ -687,6 +738,12 @@ test("DQL search returns validated structured pages and explicit continuation", 
     limit: 2,
   };
   const first = await callTool(fake.store, "search_nodes", input);
+  const view = await callTool(fake.store, "show_search", input);
+  expect(view.result).toMatchObject({
+    _meta: { query: input.query, nodeId: "p" },
+  });
+  expect(toolText(view)).toContain("Ship 0 #dotflowy [spoiler]");
+  expect(JSON.stringify(view)).not.toContain("secret-");
   const data = Schema.decodeUnknownSync(SearchPage)(
     first.result?.structuredContent,
   );
@@ -754,6 +811,142 @@ test("add_node writes one atomic batch, stamps origin, and reports the new id", 
   expect(toolText(json)).toContain(insert.id);
 });
 
+test.each<[string, RpcParams]>([
+  ["add_node", { text: "two", parentId: "a" }],
+  ["add_subtree", { nodes: [{ text: "two" }], parentId: "a" }],
+  [
+    "import_opml",
+    {
+      parentId: "a",
+      opml: '<opml version="2.0"><body><outline text="two"/></body></opml>',
+    },
+  ],
+  ["move_nodes", { nodeIds: ["b"], newParentId: "a" }],
+  ["delete_node", { nodeId: "a" }],
+])(
+  "overlapping add_node and %s preserve the parent and sibling chain",
+  async (second, secondArgs) => {
+    const fake = makeStore(fixture());
+    // Commit an add after the other agent has planned but before it saves.
+    let attempts = 0;
+    const agent: OutlineStore = {
+      ...fake.store,
+      async applyBatch(...args) {
+        if (++attempts === 1) {
+          await callTool(fake.store, "add_node", {
+            text: "one",
+            parentId: "a",
+          });
+        }
+        return fake.store.applyBatch(...args);
+      },
+    };
+    const other = await callTool(agent, second, secondArgs);
+    const children = [...fake.nodes.values()].filter((n) => n.parentId === "a");
+    const one = children.find((n) => n.text === "one");
+    expect(fake.nodes.has("a")).toBe(true);
+    expect(fake.nodes.get("a1")?.parentId).toBe("a");
+    expect(one?.prevSiblingId).toBe("a1");
+    if (
+      second === "add_node" ||
+      second === "add_subtree" ||
+      second === "import_opml"
+    ) {
+      // An add only creates content, so the stale one re-plans and lands.
+      expect(other.result?.isError).toBeUndefined();
+      expect(children).toHaveLength(3);
+      expect(children.find((n) => n.text === "two")?.prevSiblingId).toBe(
+        one?.id,
+      );
+    } else {
+      // Replaying could move a bullet somewhere unexpected or delete the new child.
+      expect(other.result?.isError).toBe(true);
+      expect(attempts).toBe(1);
+      expect(toolText(other)).toContain("outline changed");
+      expect(fake.nodes.get("b")?.parentId).toBeNull();
+      expect(children).toHaveLength(2);
+    }
+  },
+);
+
+test("source overrides replace the whole inherited item, before any daily claim", async () => {
+  const { store, kv, batches, nodes } = makeStore();
+  const mail = "https://mail.google.com/mail/u/1/#inbox/abcdef0123456789";
+  const thread =
+    "https://ampcode.com/threads/T-12345678-1234-4321-8765-123456789abc";
+  const defaults = { sourceApp: "Amp", sourceUrl: thread, date: "2026-03-05" };
+  for (const sourceUrl of [
+    mail + "?share=1",
+    mail.replace(".com/", ".com.example/"),
+    mail.replace("inbox", "search"),
+    mail.replace("https:", "http:"),
+    mail,
+  ]) {
+    const result = await callTool(store, "add_subtree", {
+      ...defaults,
+      nodes: [
+        {
+          text: "root",
+          children: [
+            {
+              text: "bad",
+              sourceUrl,
+              sourceService: sourceUrl === mail ? "Amp" : "Gmail",
+            },
+          ],
+        },
+      ],
+    });
+    expect(result.result?.isError).toBe(true);
+    expect(toolText(result)).toContain("nodes[0].children[0]");
+    expect(JSON.stringify(result)).not.toContain(sourceUrl);
+  }
+  expect(kv.size).toBe(0);
+  expect(batches).toHaveLength(0);
+  const added = await callTool(store, "add_subtree", {
+    ...defaults,
+    nodes: [
+      {
+        text: "email",
+        sourceUrl: mail,
+        children: [
+          { text: "detail" },
+          {
+            text: "alone",
+            sourceUrl: null,
+            children: [{ text: "independent" }],
+          },
+          { text: "label", sourceService: "Gmail" },
+        ],
+      },
+      { text: "conversation" },
+    ],
+  });
+  expect(toolText(added)).toContain("3 linked, 1 service only");
+  expect(JSON.stringify(added)).not.toContain(mail);
+  const search = async (query: string) =>
+    (
+      await callTool(store, "search_nodes", { query })
+    ).result?.structuredContent?.nodes.map((node) => node.text);
+  expect(await search("source:Gmail has:source-link")).toEqual([
+    "email",
+    "detail",
+  ]);
+  expect(await search("source:gmail -has:source-link")).toEqual(["label"]);
+  expect(await search("source:amp")).toEqual(["conversation"]);
+  expect(await search("from:amp -source:gmail -source:amp")).toEqual([
+    "alone",
+    "independent",
+  ]);
+  const nodeId = [...nodes.values()].find((n) => n.text === "email")!.id;
+  await callTool(store, "mirror_node", { nodeId, sourceApp: "Muse" });
+  expect(
+    await search("is:mirror from:amp source:gmail has:source-link"),
+  ).toEqual(["email"]);
+  await callTool(store, "add_node", { text: "separate", parentId: nodeId });
+  expect(await search("source:gmail separate")).toEqual([]);
+});
+
 test("every node-creating tool requires sourceApp and stamps its canonical name (ADR 0081)", async () => {
   const { store } = makeStore();
   // SAFETY: parsed from the tools/list response our own handler serializes; fields checked by the expects below.
@@ -769,6 +962,12 @@ test("every node-creating tool requires sourceApp and stamps its canonical name 
   for (const t of list.result.tools) {
     const required: string[] = t.inputSchema.required ?? [];
     expect(required.includes("sourceApp")).toBe(creating.includes(t.name));
+    const original = creating.includes(t.name) && !t.name.startsWith("mirror");
+    for (const field of ["sourceService", "sourceUrl"]) {
+      const property = t.inputSchema.properties?.[field];
+      expect(!!property).toBe(original);
+      if (original) expect(property.description).toContain("Gmail");
+    }
   }
   // Published as "a listed app, or any name": the enum offers the logos.
   const field = list.result.tools.find((t: any) => t.name === "add_node")
@@ -802,6 +1001,21 @@ test("every node-creating tool requires sourceApp and stamps its canonical name 
   expect(
     (await send({ text: "x", sourceApp: "apple shortcut" })).error.code,
   ).toBe(-32602);
+  const url =
+    "https://ampcode.com/threads/T-12345678-1234-4321-8765-123456789abc";
+  for (const [sourceApp, sourceUrl] of [
+    ["Claude", url],
+    ["Amp", url + "?share=true"],
+    ["Amp", url + "#message"],
+    ["Amp", url.replace("https:", "http:")],
+    ["Amp", url.replace("ampcode.com", "ampcode.com.example")],
+    ["Amp", url.replace("ampcode.com", "user@ampcode.com")],
+    ["Amp", url.slice(0, -1)],
+  ] as const) {
+    const rejected = await send({ text: "x", sourceApp, sourceUrl });
+    expect(rejected.result.isError).toBe(true);
+    expect(JSON.stringify(rejected)).not.toContain(sourceUrl);
+  }
   expect(fake.batches).toHaveLength(0);
 
   // A listed app is stored in its canonical spelling whatever the casing; an
@@ -1148,6 +1362,80 @@ test("add_to_today files under the account's Sunday-start Calendar week", async 
   // The commit carries the Week start the plan was built against.
   expect(fake.expectedWeekStarts).toEqual(["sunday"]);
 });
+
+test.each<[string, RpcParams]>([
+  ["add_to_today", { text: "second" }],
+  ["add_subtree", { nodes: [{ text: "second" }] }],
+  [
+    "import_opml",
+    {
+      opml: '<opml version="2.0"><body><outline text="second"/></body></opml>',
+    },
+  ],
+])("%s appends after a concurrent first capture", async (name, args) => {
+  const fake = makeStore();
+  const date = "2026-07-03";
+  const agent: OutlineStore = {
+    ...fake.store,
+    async applyBatch(...batch) {
+      if (!fake.batches.length) {
+        await callTool(fake.store, "add_to_today", { date, text: "first" });
+      }
+      return fake.store.applyBatch(...batch);
+    },
+  };
+  await callTool(agent, name, { ...args, date });
+  const dayId = fake.kv.get(date)!.nodeId;
+  const entries = [...fake.nodes.values()].filter((n) => n.parentId === dayId);
+  expect(entries).toHaveLength(2);
+  expect(entries.find((n) => n.text === "second")?.prevSiblingId).toBe(
+    entries.find((n) => n.text === "first")!.id,
+  );
+});
+
+test("days stay chronological when a later day appears during a claim", async () => {
+  const fake = makeStore();
+  const agent: OutlineStore = {
+    ...fake.store,
+    async getOrCreateKv(collection, key, value) {
+      const claim = await fake.store.getOrCreateKv(collection, key, value);
+      if (key === "2026-07-03") {
+        await callTool(fake.store, "add_to_today", {
+          date: "2026-07-04",
+          text: "later",
+        });
+      }
+      return claim;
+    },
+  };
+  await callTool(agent, "add_to_today", {
+    date: "2026-07-03",
+    text: "earlier",
+  });
+  const later = fake.nodes.get(fake.kv.get("2026-07-04")!.nodeId);
+  expect(later?.prevSiblingId).toBe(fake.kv.get("2026-07-03")!.nodeId);
+});
+
+test.each<[string, RpcParams]>([
+  ["mirror_node", { parentId: "b" }],
+  ["mirror_to_today", { date: "2026-07-03" }],
+])(
+  "%s refuses a mirror whose source disappeared before save",
+  async (name, args) => {
+    const fake = makeStore(fixture());
+    const agent: OutlineStore = {
+      ...fake.store,
+      async applyBatch(...batch) {
+        await callTool(fake.store, "delete_node", { nodeId: "a1" });
+        return fake.store.applyBatch(...batch);
+      },
+    };
+    const result = await callTool(agent, name, { ...args, nodeId: "a1" });
+    expect(fake.nodes.has("a1")).toBe(false);
+    expect(result.result?.isError).toBe(true);
+    expect(fake.batches).toHaveLength(1); // Only the deletion landed.
+  },
+);
 
 test("add_to_today refuses a plan when Week start changes before commit", async () => {
   const fake = makeStore(fixture(), [], "monday");

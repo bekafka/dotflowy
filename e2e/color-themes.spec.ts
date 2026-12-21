@@ -25,6 +25,7 @@ const TREE: SeedNode[] = [
 
 const THEMES = [
   "default",
+  "mountain-lake",
   "claude-ish",
   "catppuccin",
   "twitter-ish",
@@ -131,9 +132,7 @@ test("Free previews never save, and leaving Settings restores the saved theme", 
     await page.evaluate(() => localStorage.getItem("dotflowy:color-theme")),
   ).toBe(cache);
   expect(writes).toEqual([]);
-  await page
-    .getByRole("button", { name: "Unlock themes", exact: true })
-    .click();
+  await page.getByRole("button", { name: "See plans", exact: true }).click();
   const upgrade = page.getByRole("dialog", { name: "Make Leaf yours" });
   await expect(upgrade).toBeVisible();
   // Canceling the offer preserves the preview, not an entitlement or preference.
@@ -145,9 +144,7 @@ test("Free previews never save, and leaving Settings restores the saved theme", 
   await page.getByRole("button", { name: "Back to outline" }).click();
   await expect(page.locator("html")).not.toHaveClass(/\btheme-leaf\b/);
   await page.keyboard.press("ControlOrMeta+k");
-  await page
-    .getByPlaceholder("Search nodes and commands...")
-    .fill("Catppuccin");
+  await page.getByPlaceholder("Search nodes and commands…").fill("Catppuccin");
   await page.getByRole("option", { name: /Theme: Catppuccin/ }).click();
   await expect(page).toHaveURL(/settings#appearance$/);
   await expect(
@@ -226,19 +223,10 @@ async function contrastFailures(
     };
     // Composite actual ancestor backgrounds, including highlights and chip
     // tints. Token pairs alone miss text on layered or translucent surfaces.
-    const backgrounds = (el: Element, banner?: Element) => {
+    const backgrounds = (el: Element) => {
       const layers = ["white"];
       for (let p: Element | null = el; p; p = p.parentElement)
-        layers.splice(
-          1,
-          0,
-          getComputedStyle(p).backgroundColor,
-          // Conservatively check the strongest point of the decorative tint,
-          // even though most text sits on a weaker part of the gradient.
-          ...(p === banner
-            ? ["color-mix(in oklab, var(--primary) 10%, transparent)"]
-            : []),
-        );
+        layers.splice(1, 0, getComputedStyle(p).backgroundColor);
       return layers;
     };
     if (surface === "settings" || surface === "trial") {
@@ -252,7 +240,7 @@ async function contrastFailures(
           check(
             el.textContent!.trim(),
             getComputedStyle(el).color,
-            backgrounds(el, banner),
+            backgrounds(el),
             4.5,
           );
         probe.remove();
@@ -301,6 +289,19 @@ async function contrastFailures(
       4.5,
     );
     check("menu text", "var(--popover-foreground)", ["var(--popover)"], 4.5);
+    const chrome = "var(--chrome-surface)";
+    const selected = "var(--chrome-selected)";
+    check("selected dock label", "var(--foreground)", [selected], 4.5);
+    if (document.documentElement.classList.contains("dark")) {
+      check("sheet action", "var(--destructive)", [chrome], 4.5);
+      if (
+        luminance(paint([page])) >= luminance(paint([chrome])) ||
+        luminance(paint([chrome])) >= luminance(paint([selected]))
+      )
+        failures.push(
+          "dark dock and selected tab must each be lighter than their background",
+        );
+    }
     check("destructive text", "var(--destructive)", [page], 4.5);
     check(
       "destructive menu item",
@@ -568,7 +569,7 @@ test("a phone picks a theme from the Theme sheet", async ({ page }) => {
   await page.goto("/settings");
   await pickTheme(page, "Leaf");
   await expect(page.locator("html")).toHaveClass(/\btheme-leaf\b/);
-  await expect(page.locator("dialog[open].lg-sheet-dialog")).toHaveCount(0);
+  await expect(page.locator(".menu-sheet[data-open]")).toHaveCount(0);
   await page.getByRole("button", { name: "Theme, Leaf" }).click();
   await expect(
     page.getByRole("menuitemradio", { name: "Leaf", exact: true }),
@@ -655,7 +656,7 @@ for (const failure of ["account load", "save"] as const)
     await pickTheme(page, "Leaf");
     await expect(
       page.getByText(
-        "Couldn't save your theme. Your previous theme was restored.",
+        "Couldn’t save your theme. Your previous theme was restored.",
       ),
     ).toBeVisible();
     await expect(

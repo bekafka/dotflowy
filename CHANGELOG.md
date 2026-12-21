@@ -1,5 +1,428 @@
 # dotflowy
 
+## 3.35.0
+
+### Minor Changes
+
+- 1b5e47b: Agents can use `list_sources` to discover which apps created notes and get exact searches for them, including custom app names.
+- 7fece53: Open the original Gmail email from a note’s source icon. Find notes by the app that saved them or by their original service, even when there’s no direct link.
+
+### Patch Changes
+
+- 6ef74df: Find lists sources in your outline first, including custom apps. Dots, Pi, Kody, Grok Bot, Grok CLI, OpenClaw, Hermes Agent, Goose and Warp now have source icons and search shortcuts.
+- f09862f: Choose a creating app, original service, node type, source link or link domain from Find’s Filters without memorizing search syntax.
+
+## 3.34.2
+
+### Patch Changes
+
+- 60db6a8: Settings no longer crashes when your browser translates the loading message before your plan appears.
+
+## 3.34.1
+
+### Patch Changes
+
+- 4840ddd: Settings now explains what happens when you turn off a plugin, connect an app, start a Pro trial, or import an outline.
+- aea62cc: Drag from either desktop margin to select bullets. A subtle rectangle matches your theme, and a count beside the pointer includes nested bullets.
+
+## 3.34.0
+
+### Minor Changes
+
+- 4ce54d5: Choose Main Points Creation in Voicenotes to save each idea as a separate bullet under the recording title, or keep Summary Creation for a recap. Both work with your existing webhook URL. Fixed a bug that blocked deliveries with numeric IDs.
+
+## 3.33.0
+
+### Minor Changes
+
+- cf8b0d7: Hover over a source icon to see when the note was created and find other notes from that app. When Amp supplies a conversation link, you can also open the original thread with its existing access permissions.
+- cf8b0d7: Select a note’s source icon to find other notes from that app, or type `from:` in Find to choose a source. Save searches like `from:sandbar` or `from:amp release` to use them again.
+- b72c7ce: Turn on Day Stream in Settings → Experiments to scroll between daily notes. The calendar keeps the day in view as you scroll. Choose whether to show, fold, or skip empty days. Browsing a date never creates a note.
+- cf8b0d7: Connect Voicenotes in Settings → Experiments on Pro or Founding. Each new AI summary lands in your Daily note as an expandable bullet. Select its waveform or search `from:voicenotes` to find it again.
+
+## 3.32.11
+
+### Patch Changes
+
+- aa7029d: Breadcrumbs now respect larger text sizes. When space is tight, the parent stays visible and earlier ancestors move into the three-dot menu. Breadcrumbs are easier to tap and see when using a keyboard, and the outline stays in place while the mobile toolbar loads.
+- 54fa9eb: The CLI, MCP and Sandbar guides fit better on narrow screens with larger text. The MCP section links are easier to tap, Copy buttons stay put after copying, and landing page buttons respect reduced motion.
+- 861cba7: When you zoom out with Show completed off, the bullet you just completed stays visible until you move focus away, then fades out. Dotflowy skips the zoom animation when the title is offscreen or the return bullet is inside a collapsed branch. On mobile, the Back button highlights when pressed.
+
+## 3.32.10
+
+### Patch Changes
+
+- 75318e6: The links on dotflowy.com stay in place as the GitHub star count loads. They’re easier to tap on phones, and long release notes wrap on narrow screens.
+
+## 3.32.9
+
+### Patch Changes
+
+- 1a2d55f: Retrying a save after a lost connection no longer repeats a bullet split or overwrites a newer text or checkbox edit from another tab. Reconnecting preserves Undo for your own edits without keeping a copy of every save. Typing in a zoomed title no longer brings back text another tab deleted.
+
+## 3.32.8
+
+### Patch Changes
+
+- 0e93426: Pro and Founding members can now send 50 feedback reports per rolling 24 hours, up from 10. If you reach your limit, Dotflowy shows when you can retry in your local time.
+
+## 3.32.7
+
+### Patch Changes
+
+- 4ba7e3e: A swiped row now stays exactly where it was after the selection bar closes, instead of drifting a pixel or two.
+
+## 3.32.6
+
+### Patch Changes
+
+- ab6298e: On supported iPhone layouts, slash commands scroll behind the translucent arrows and Done button. Scroll to the end to tap the last command above the bar.
+
+## 3.32.5
+
+### Patch Changes
+
+- 5cd1c95: Active tags stand out throughout the outline. Click a tag to see it move toward the filter bar, then click it again to remove just that filter.
+
+  Long tags wrap on narrow screens. You can pinch to zoom, and Find keeps its results in place while the sheet closes.
+
+## 3.32.4
+
+### Patch Changes
+
+- d836b8c: Editing a low bullet in Safari no longer scrolls the outline twice as the keyboard opens. In landscape, the toolbar and suggestions leave room for the line you're typing.
+
+## 3.32.3
+
+### Patch Changes
+
+- 0de84e8: Fixed clipped breadcrumbs and toolbar buttons in the installed desktop app when the title bar is collapsed.
+
+## 3.32.2
+
+### Patch Changes
+
+- 6d345dd: On iPhone Duo, the installed app again shows Today, Search and More in the standard header.
+
+## 3.32.1
+
+### Patch Changes
+
+- bebcfdc: You can keep typing after pasting a parent’s link into an empty child without dismissing the Paste as menu.
+- 9c38d5f: On iPhone Duo, Dotflowy installed from the Home Screen puts Today, Search and More below the system controls, leaving the full outline width for writing.
+
+## 3.32.0
+
+### Minor Changes
+
+- 207dc83: Dotflowy admins with write access can use MCP to mark feedback complete or reopen it without notifying the reporter.
+
+## 3.31.6
+
+### Patch Changes
+
+- 7496cc6: Type `#` and scroll through all matching tags. Suggestions no longer stop after eight results.
+
+## 3.31.5
+
+### Patch Changes
+
+- 2f012d9: Expand and collapse arrows now line up across numbered items and bullets at the same indentation level.
+
+## 3.31.4
+
+### Patch Changes
+
+- 86d45ab: Fixed extra space beside Today, Search and More when system controls occupy the right edge of the screen.
+
+## 3.31.3
+
+### Patch Changes
+
+- 80c9425: Screen readers can now identify the focus timer, Pomodoro round dots and protection icons. Short paragraphs and headings also wrap more evenly.
+
+## 3.31.2
+
+### Patch Changes
+
+- bcb35b3: Tag filters now find `#Work` and `#work` together. PR numbers, punctuation-only names, and six- or eight-digit hex colors that mix letters and numbers stay searchable as text without cluttering tag suggestions.
+
+## 3.31.1
+
+### Patch Changes
+
+- 0c1afef: Fixed a reconnect issue that could overwrite edits from another device. If a text edit fails to save, you can now review it on that device and save it as a separate bullet.
+
+## 3.31.0
+
+### Minor Changes
+
+- 11f7816: Type `@` to link a node or insert a date, pick a date from a calendar, and find Tag, Date, and Link to node in the `/` menu.
+
+## 3.30.3
+
+### Patch Changes
+
+- 70343ef: Fixed simultaneous agent edits that could put daily notes out of order, leave new branches or OPML imports unreachable, or create mirrors of deleted bullets.
+
+## 3.30.2
+
+### Patch Changes
+
+- 6650e23: When an AI agent adds two bullets at once, they stay in order and you can still rearrange them. If the outline changes while an agent is moving or deleting bullets, Dotflowy stops the operation and asks the agent to read the outline again.
+
+## 3.30.1
+
+### Patch Changes
+
+- b6cb357: You can still manage your subscription in Settings if the next payment estimate contains an invalid date or currency.
+
+## 3.30.0
+
+### Minor Changes
+
+- f62bc88: The **What's new** dot now highlights new features the next day. Choose **Daily summary**, **Every update**, or **Important only** in What's new or Settings → Account. Changes you need to act on always light the dot right away. Open What's new anytime to see all releases grouped by day.
+
+## 3.29.7
+
+### Patch Changes
+
+- ac471e8: Changing the first day of the week no longer gets stuck waiting for a stalled server reply. Dotflowy checks the reply before confirming the change.
+
+## 3.29.6
+
+### Patch Changes
+
+- 6325a25: If a sync response contains invalid data, Dotflowy keeps your last known Daily note links, saved searches, tag colors and place in What’s new.
+
+## 3.29.5
+
+### Patch Changes
+
+- b7a6d38: A stalled save response no longer blocks later edits and undo indefinitely.
+
+## 3.29.4
+
+### Patch Changes
+
+- 35109b1: Dotflowy now rejects invalid sync sequence numbers before they can interfere with outline updates.
+
+## 3.29.3
+
+### Patch Changes
+
+- cbdc014: One stalled email no longer holds up everyone else's API key expiration reminders.
+
+## 3.29.2
+
+### Patch Changes
+
+- aa475e6: Keep the line you're editing visible when the mobile keyboard opens with slash suggestions on a daily note.
+
+## 3.29.1
+
+### Patch Changes
+
+- eab43d6: MCP clients that check the tool list strictly, such as Kody, can load Dotflowy's tools again.
+
+## 3.29.0
+
+### Minor Changes
+
+- c070a00: On phones, Today sits beside Search and More. Use the breadcrumb to return Home and More → Quick add to capture a thought. The bottom tab bar is gone. Solid controls and soft shadows replace glass to keep menus responsive on older phones.
+
+  Search lists matching notes before commands. Phone filters expand into rows and show your choices when collapsed. The week calendar steps aside for the keyboard, and the Focus timer takes less space.
+
+  Try themes on a larger sample outline in Settings. CLI setup fills the phone screen, and bug reports keep Review visible without a subscription prompt.
+
+### Patch Changes
+
+- c070a00: Desktop navigation shows your current path on the left and keeps Today, Search, View and account controls on the right. Slash commands, typing suggestions and bullet actions share the rounded look of the header menus.
+
+  When zoomed in on desktop, open View options → Node actions to copy, move or edit the current node without leaving the page. The Home button appears only when there’s a path back.
+
+  The account menu puts Settings first and groups GitHub, Terms and Privacy Policy under About Dotflowy on desktop. Compare Pro and Founding side by side in Membership and Plan & billing.
+
+  Desktop Search opens with a shorter list. Choose Filters to narrow results or Commands to browse every action. Node menus show creation and update times and the original source app when available. Presentations hide link pencils and leave space for installed window controls.
+
+  Pick Yes or No directly in Search filters. Tap the same answer again to clear it. Back to search shows your query below the toolbar.
+
+  Desktop Search puts Show in outline beside your query. Highlight suggestions show their colors, and empty filters show how many matches a change would reveal. Right-click a bullet for node actions without zooming in.
+
+  Settings opens on Appearance. Jump to any section from the sidebar on desktop or the section picker on phones.
+
+- c070a00: Phone controls stand out more in dark mode, with a lighter fill for Today when selected. Opening a menu now dims the outline without blurring it.
+
+## 3.28.0
+
+### Minor Changes
+
+- 16b0788: Try Allo, a friendly variable font, from Settings → Experiments. Pick a preset or tune its weight, roundness, and letter styles while a sample outline updates. Your choices follow your account, so every device looks the same.
+
+## 3.27.0
+
+### Minor Changes
+
+- fe468e1: Present an outline one point at a time. Each branch zooms into its own heading, even when the notes are locked.
+
+## 3.26.1
+
+### Patch Changes
+
+- 575635e: Choose Install Dotflowy on the homepage, sign-in screen, or account menu (More on phones). Your browser will ask you to install the app or Dotflowy will show you the steps for your device. After a few days of use, you may also see a one-time invitation in your outline.
+
+## 3.26.0
+
+### Minor Changes
+
+- f7080cb: Choose **Mountain Lake** in Settings → Appearance → Theme for a blue ink palette and a mountain sketch behind your outline in light and dark modes. Preview it for free or save it with Pro or Founding.
+
+## 3.25.0
+
+### Minor Changes
+
+- 468081a: Find links by the site they point to. Searching `github` now finds a link titled "Deploy notes" that points to github.com, and `site:github.com` narrows to links on that site. Agents and the CLI get the same search.
+
+## 3.24.0
+
+### Minor Changes
+
+- 1563be4: Search finds exactly what you type. Find lists nodes that contain every word first, with typo-tolerant close matches below. New options match whole words (`word:cat`), exact case (`case:API`), or a pattern (`/\d{4}-\d{2}/`), and the new Match menu writes them for you. Agents and the CLI understand the same options.
+
+## 3.23.1
+
+### Patch Changes
+
+- cf67a65: When a connected account lacks AI access, Dotflowy now explains how to keep working on the web or reconnect with a different account in ChatGPT. On narrow screens the inline editor leaves more room for notes by hiding the bottom navigation until you expand the view.
+
+## 3.23.0
+
+### Minor Changes
+
+- d263f4c: Open Dotflowy from the ChatGPT sidebar or work beside a conversation on supported clients. You can still ask for a branch, search results, or a daily note in the chat.
+
+### Patch Changes
+
+- 2c415bb: The ChatGPT plugin explains when your account lacks agent access without directing you to checkout. Other MCP clients keep their existing setup options.
+
+## 3.22.3
+
+### Patch Changes
+
+- b058178: Reopened Dotflowy views can sign in again when ChatGPT wraps the renewed ticket in an MCP result.
+
+  Dotflowy omits the request ID from startup notifications so hosts can recognize when the view is ready.
+
+## 3.22.2
+
+### Patch Changes
+
+- 8aa917f: The Dotflowy view in ChatGPT opens the outline when ChatGPT keeps the sign-in out of the tool result or reloads the view, and its fallback names what ChatGPT delivered.
+
+## 3.22.1
+
+### Patch Changes
+
+- 09d0d9e: The Dotflowy view in ChatGPT declares its frame for ChatGPT's own settings too, and says which step failed when it can't open.
+
+## 3.22.0
+
+### Minor Changes
+
+- 71db46a: Open your live Dotflowy outline, filter tasks, or edit a daily note without leaving ChatGPT on supported devices.
+
+## 3.21.9
+
+### Patch Changes
+
+- 0034ac2: Open CLI setup on Free to find the sign-in and feedback history commands. Outline access still requires Pro or Founding.
+
+## 3.21.8
+
+### Patch Changes
+
+- 796dea6: Browsing dates in the week strip, month picker, or a date chip no longer creates empty daily notes. A day you only look at stays a blank page until you type in it.
+- 0dcf21b: On phones, the Home and Today dock slides away while you scroll down an outline and comes back when you scroll up or reach either end. It also steps aside for Quick add, sheets, selection actions, and a caret it would cover.
+
+## 3.21.7
+
+### Patch Changes
+
+- 891ddc5: On phones, the bottom Home and Today bar now waits until it knows which tabs to show, then slides in, instead of appearing with only Home and jumping when Today loads. With Daily notes off, the bar no longer appears at all.
+
+## 3.21.6
+
+### Patch Changes
+
+- f97ce3f: When a page renames itself, such as a GitHub pull request, paste its link again into the bullet that already has it. The existing link picks up the page's current title instead of gaining a duplicate copy.
+
+## 3.21.5
+
+### Patch Changes
+
+- 0e05c9e: Pressing Cmd+B, Cmd+I, Cmd+U, Cmd+Shift+X, Cmd+Shift+S, or Cmd+Shift+H on selected text a second time now removes the formatting it just added, instead of inserting an empty pair of markers.
+
+## 3.21.4
+
+### Patch Changes
+
+- a6924b7: On Android, the installed app's navigation bar is now dark instead of a white strip under the gesture handle. Existing installs pick this up when Chrome next updates the app, or right away after reinstalling it.
+
+## 3.21.3
+
+### Patch Changes
+
+- 61a4d8b: While a filter is on, a new bullet you create with Enter stays visible while you type in it, a bullet you indent inside a mirror no longer disappears, and a bullet you join into with Backspace stays even when the merged text stops matching. Either one can drop out of the filter once you move to another bullet.
+
+## 3.21.2
+
+### Patch Changes
+
+- 8e57d1e: Bible references no longer turn everyday text into chips. "is 3k", "standup is 2:15", "I am 5 minutes out", "number 3", "item 3", and "Act 3" now stay plain text. Only book names and standard abbreviations chip, such as "John 3:16", "Ps 23", and "Isa 53:5". A misspelled book name like "Jhon 3:16" no longer chips, though the passage editor still accepts one.
+
+## 3.21.1
+
+### Patch Changes
+
+- e6912cf: Scrolling past an embed no longer makes the page jump: an embed that scrolls back into view keeps its size while it reloads.
+- 44d18c5: On a phone, deleting or moving rows you selected with a swipe no longer opens the keyboard. It comes back only if it was open when you started selecting.
+
+## 3.21.0
+
+### Minor Changes
+
+- d50fa2d: Move a selected node to the top or bottom of its current list from node actions, preserving its content and children.
+
+## 3.20.0
+
+### Minor Changes
+
+- 6e36465: On a phone, swipe a bullet sideways to select it, and swipe it again to unselect it. While selecting, each bullet shows a circle: tap it to add or remove that bullet, or slide along the circles to select or unselect several at once. Selection actions gain Copy link, Complete, Move up, Move down, and Numbered list, and a bullet's ⋯ menu and the command palette gain Copy as Markdown.
+
+## 3.19.8
+
+### Patch Changes
+
+- 00ca3b9: On Android keyboards such as Gboard and Hex, Backspace at the start of a bullet now works: it removes an empty bullet, clears a checkbox or bullet marker, and joins a bullet into the one above.
+
+## 3.19.7
+
+### Patch Changes
+
+- 9b53e4a: On Android, tapping `/` or Select in the editing toolbar now opens the command menu or selection instead of running a command that opened under your finger.
+
+## 3.19.6
+
+### Patch Changes
+
+- 22cf249: On Android, the installed app no longer shows a white strip behind the gesture bar in dark mode.
+
+## 3.19.5
+
+### Patch Changes
+
+- 42872d7: Adding bullets on a phone with a flaky connection no longer wipes undo history. When another tab, device, or app does change your outline, history now clears quietly, and Undo explains why only if you press it.
+
 ## 3.19.4
 
 ### Patch Changes

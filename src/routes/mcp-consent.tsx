@@ -109,16 +109,17 @@ function McpConsent() {
               <p className="break-all">
                 Return to: <strong>{details.redirectHost}</strong>
               </p>
-              <ul className="flex list-disc flex-col gap-2 pl-5">
+              <ul className="flex list-disc flex-col gap-2 ps-5">
                 <li>Read, search, and export your entire outline.</li>
                 <li>
                   Add, edit, move, and delete nodes, including shared mirror
                   content.
                 </li>
-                <li>Send feedback when you ask and view what you've sent.</li>
+                <li>Send feedback when you ask and view what you’ve sent.</li>
                 {details.admin && (
                   <li>
-                    This admin connection can also read the feedback inbox.
+                    This admin connection can also read the feedback inbox, mark
+                    reports complete, and reopen them.
                   </li>
                 )}
                 {details.scopes.includes("offline_access") && (
@@ -128,12 +129,13 @@ function McpConsent() {
               <p className="text-muted-foreground">
                 OAuth connections have read and write access, not per-folder
                 permissions. For read-only access, use an API key if your app
-                supports it. Outline access requires Pro or Founding. Connecting
-                does not start a trial or authorize payment.
+                supports it. Your account needs AI access to open or edit your
+                outline through this connection. Connecting does not change your
+                plan.
               </p>
               <p className="text-muted-foreground">
                 Revoke access in Settings → Connections → Authorized apps.
-                Removing an app in Claude alone may not revoke its tokens.
+                Disconnecting in the other app alone may not revoke its tokens.
               </p>
               <p>
                 <a
@@ -147,7 +149,11 @@ function McpConsent() {
               </p>
             </>
           ) : (
-            !error && <p role="status">Loading connection request…</p>
+            !error && (
+              <p role="status" className="min-h-[2lh]">
+                Loading connection request…
+              </p>
+            )
           )}
           {error && (
             <p role="alert" className="text-destructive">

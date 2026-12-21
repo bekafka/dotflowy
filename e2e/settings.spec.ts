@@ -235,6 +235,27 @@ async function interceptDownloads(page: Page) {
   });
 }
 
+test("Free CLI setup offers feedback history without requiring an upgrade", async ({
+  page,
+}) => {
+  await seedOutline(page, TREE);
+  await mockFreePlan(page);
+  await openSettings(page);
+  await page.getByRole("button", { name: "Set up connections" }).click();
+  await page.getByRole("button", { name: "Set up CLI" }).click();
+
+  const dialog = page.getByRole("dialog", {
+    name: "Use Dotflowy from your terminal",
+  });
+  await expect(dialog).toBeVisible();
+  const origin = new URL(page.url()).origin;
+  await expect(dialog.locator("code")).toHaveText([
+    "npm install --global dotflowy",
+    `dotflowy login --server ${origin}`,
+    `dotflowy feedback-history --server ${origin}`,
+  ]);
+});
+
 test("CLI setup explains install, login, and a safe read against this deployment", async ({
   page,
   context,
@@ -255,7 +276,7 @@ test("CLI setup explains install, login, and a safe read against this deployment
   );
   await openSettings(page);
   await page.getByRole("button", { name: "Set up connections" }).click();
-  await page.getByRole("button", { name: "Set up command line (CLI)" }).click();
+  await page.getByRole("button", { name: "Set up CLI" }).click();
   const dialog = page.getByRole("dialog", {
     name: "Use Dotflowy from your terminal",
   });
@@ -293,7 +314,7 @@ test("CLI setup explains install, login, and a safe read against this deployment
   ).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
-  await page.getByRole("button", { name: "Set up", exact: true }).click();
+  await page.getByRole("button", { name: "Set up apps", exact: true }).click();
   const mcp = page.getByRole("dialog", { name: "Connect to your AI apps" });
   await expect(mcp).toBeVisible();
   await expect(mcp.getByRole("textbox").first()).toHaveValue(`${origin}/mcp`);
@@ -311,33 +332,59 @@ test("free settings exposes its sections, connections nudge, and disclosed upgra
   page,
 }) => {
   await seedOutline(page, TREE);
-  await mockFreePlan(page);
+  let releasePlan!: () => void;
+  const plan = new Promise<void>((resolve) => {
+    releasePlan = resolve;
+  });
+  await page.route("**/api/membership", async (route) => {
+    await plan;
+    await route.fallback();
+  });
   await openSettings(page);
+  // A browser translator can replace the loading text before membership arrives.
+  await page.getByText("Loading your plan…", { exact: true }).evaluate((el) => {
+    const label = Array.from(el.childNodes).find(
+      (node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim(),
+    );
+    if (!label) throw new Error("Missing plan loading text");
+    const translated = document.createElement("font");
+    translated.textContent = "プランを読み込んでいます…";
+    label.replaceWith(translated);
+  });
+  releasePlan();
+  await expect(page.getByText("Current plan")).toBeVisible();
+  const sections = page.getByRole("navigation", { name: "Settings sections" });
+  await expect(
+    sections.getByRole("button", { name: "Appearance" }),
+  ).toHaveAttribute("aria-current", "location");
+  await sections.getByRole("button", { name: "Connections" }).click();
+  await expect(page.locator("#connections h2")).toBeInViewport();
+  await expect(page.locator("#connections h2")).toBeFocused();
   await page.getByRole("button", { name: "Set up connections" }).click();
 
+  await expect(page.getByText("More themes with Pro")).toBeVisible();
+  await expect(page.getByText("Pro and Founding", { exact: true })).toHaveCount(
+    3,
+  );
   await expect(
-    page.getByText("Included with Pro", { exact: true }),
-  ).toHaveCount(4);
+    page.getByText("Feedback on every plan", { exact: true }),
+  ).toHaveCount(1);
   for (const name of ["Connections", "Plugins", "Appearance"]) {
     await expect(page.getByRole("heading", { name, level: 2 })).toBeVisible();
   }
-  await expect(
-    page.getByRole("heading", { name: "Plan & billing" }),
-  ).toBeVisible();
-  await page.locator("summary", { hasText: "Other settings" }).click();
+  await sections.getByRole("button", { name: "Plan & billing" }).click();
+  await expect(page.locator("#billing h2")).toBeInViewport();
   for (const name of ["Plan & billing", "Account", "Data"]) {
     await expect(page.getByRole("heading", { name, level: 2 })).toBeVisible();
   }
-  // Current-plan card reads "Free" and shows the usage meter.
-  await expect(page.getByText("Current plan")).toBeVisible();
-  await expect(page.getByText("Nodes used")).toBeVisible();
+  await expect(page.getByText("Bullets used")).toBeVisible();
 
   // The three upgrade paths (unique CTA labels).
   await expect(
-    page.getByRole("button", { name: "Upgrade monthly" }),
+    page.getByRole("button", { name: "Choose monthly" }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Upgrade yearly" }),
+    page.getByRole("button", { name: "Choose yearly" }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: /founding member/i }),
@@ -411,7 +458,9 @@ test("cardless trial requires a deliberate checkout, retries failures and distin
     page.getByText("No card required.", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText(/Complete setup in Stripe. Without a payment method/),
+    page.getByText(
+      /Finish setup in Stripe. After 14 days, you’ll return to Free if you don’t have a payment method on file/,
+    ),
   ).toBeVisible();
   expect(attempts).toBe(0);
   await start.click();
@@ -439,7 +488,7 @@ test("cardless trial requires a deliberate checkout, retries failures and distin
   await expect(page.getByText("Pro trial", { exact: true })).toBeVisible();
   await expect(
     page.getByText(
-      /Without a payment method.*Continue Pro to add or update your payment/,
+      /Without a payment method.*Continue Pro to add or update a payment/,
     ),
   ).toBeVisible();
   await expect(
@@ -450,10 +499,10 @@ test("cardless trial requires a deliberate checkout, retries failures and distin
   status = "expired";
   await page.goto("/settings");
   await page.getByText("Current plan").waitFor();
-  await expect(page.getByText("Nodes used")).toBeVisible();
+  await expect(page.getByText("Bullets used")).toBeVisible();
   await expect(start).toHaveCount(0);
   await expect(
-    page.getByRole("button", { name: "Upgrade monthly" }),
+    page.getByRole("button", { name: "Choose monthly" }),
   ).toBeVisible();
   for (const value of ["active", "comp"] as const) {
     status = value;
@@ -542,14 +591,14 @@ test("billing estimates distinguish renewal, no-charge and unavailable states wi
   ).toBeEnabled();
   billing = { state: "none", reason: "cardless_trial", endsAt: 1898899200000 };
   await page.reload();
-  await expect(details).toContainText("No automatic renewal scheduled");
+  await expect(details).toContainText("No automatic renewal is scheduled");
   await expect(details).toContainText("No payment method");
   await expect(details.locator("dl")).toHaveCount(0);
   canceled = true;
   trialing = false;
   billing = { state: "none", reason: "canceled", endsAt: 1898899200000 };
   await page.reload();
-  await expect(details).toContainText("Subscription ends");
+  await expect(details).toContainText("Your subscription ends on");
   await expect(
     page.getByRole("button", { name: "Cancel subscription", exact: true }),
   ).toHaveCount(0);
@@ -559,8 +608,8 @@ test("billing estimates distinguish renewal, no-charge and unavailable states wi
   gift = true;
   billing = { state: "none", reason: "no_subscription", endsAt: null };
   await page.reload();
-  await expect(details).toContainText("No automatic renewal scheduled");
-  await expect(page.getByText(/Pro is a gift until/)).toBeVisible();
+  await expect(details).toContainText("No automatic renewal is scheduled");
+  await expect(page.getByText(/Enjoy Pro until/)).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Manage billing" }),
   ).toHaveCount(0);
@@ -568,7 +617,7 @@ test("billing estimates distinguish renewal, no-charge and unavailable states wi
   canceled = false;
   billing = { state: "unavailable" };
   await page.reload();
-  await expect(details).toContainText("Next payment details are unavailable");
+  await expect(details).toContainText("Couldn’t check your next payment");
   await expect(details.locator("time")).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Manage billing" }),
@@ -633,6 +682,7 @@ test("a checkout return waits for server confirmation and the thank-you stays di
   await expect(thanks).toHaveCount(0);
   await page.goto("/settings?checkout=canceled");
   await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
+  await expect(page.locator("#billing h2")).toBeInViewport();
   await expect(
     page.getByRole("status").filter({ hasText: "Checkout canceled" }),
   ).toBeVisible();
@@ -701,10 +751,10 @@ test("Connections separates collapsible setup and access, with revocation availa
   await setup.click();
   await expect(setup).toHaveAttribute("aria-expanded", "false");
   await expect(
-    page.getByRole("button", { name: "Set up Apple Shortcut" }),
+    page.getByRole("button", { name: "Set up shortcut" }),
   ).toBeHidden();
   await expect(
-    page.getByRole("button", { name: "Revoke Cursor" }),
+    page.getByRole("button", { name: "Revoke access for Cursor" }),
   ).toBeVisible();
   await access.focus();
   await page.keyboard.press("Enter");
@@ -717,18 +767,24 @@ test("Connections separates collapsible setup and access, with revocation availa
     expect(dialog.message()).toContain("Cursor");
     await dialog.dismiss();
   });
-  await authorizedApps.getByRole("button", { name: "Revoke Cursor" }).click();
+  await authorizedApps
+    .getByRole("button", { name: "Revoke access for Cursor" })
+    .click();
   expect(apps).toHaveLength(1);
   failAppRevoke = true;
   page.once("dialog", (dialog) => dialog.accept());
-  await authorizedApps.getByRole("button", { name: "Revoke Cursor" }).click();
+  await authorizedApps
+    .getByRole("button", { name: "Revoke access for Cursor" })
+    .click();
   await expect(authorizedApps.getByRole("alert")).toBeVisible();
   await expect(
     authorizedApps.getByText("Cursor", { exact: true }),
   ).toBeVisible();
   failAppRevoke = false;
   page.once("dialog", (dialog) => dialog.accept());
-  await authorizedApps.getByRole("button", { name: "Revoke Cursor" }).click();
+  await authorizedApps
+    .getByRole("button", { name: "Revoke access for Cursor" })
+    .click();
   await expect(authorizedApps.getByText("Cursor", { exact: true })).toHaveCount(
     0,
   );
@@ -738,12 +794,12 @@ test("Connections separates collapsible setup and access, with revocation availa
     await dialog.dismiss();
   });
   await personalKeys
-    .getByRole("button", { name: "Revoke Phone shortcut" })
+    .getByRole("button", { name: "Revoke key Phone shortcut" })
     .click();
   expect(keys).toHaveLength(1);
   page.once("dialog", (dialog) => dialog.accept());
   await personalKeys
-    .getByRole("button", { name: "Revoke Phone shortcut" })
+    .getByRole("button", { name: "Revoke key Phone shortcut" })
     .click();
   await expect(personalKeys.getByRole("alert")).toBeVisible();
   await expect(
@@ -752,7 +808,7 @@ test("Connections separates collapsible setup and access, with revocation availa
   failRevoke = false;
   page.once("dialog", (dialog) => dialog.accept());
   await personalKeys
-    .getByRole("button", { name: "Revoke Phone shortcut" })
+    .getByRole("button", { name: "Revoke key Phone shortcut" })
     .click();
   await expect(
     personalKeys.getByText("Phone shortcut", { exact: true }),
@@ -764,19 +820,21 @@ test("Connections separates collapsible setup and access, with revocation availa
   ).toBeVisible();
   await setup.click();
   await expect(
-    page.getByRole("button", { name: "Set up Apple Shortcut" }),
+    page.getByRole("button", { name: "Set up shortcut" }),
   ).toBeEnabled();
   await expect(
-    page.getByRole("button", { name: "Unlock Sandbar Stream" }),
+    page.getByRole("button", { name: "See plans for Sandbar Stream" }),
   ).toHaveCount(0);
   await page.getByRole("switch", { name: "Try Sandbar Stream" }).click();
   await expect(
-    page.getByRole("button", { name: "Unlock Sandbar Stream" }),
+    page.getByRole("button", { name: "See plans for Sandbar Stream" }),
   ).toBeEnabled();
-  await expect(
-    page.getByRole("button", { name: "Set up Sandbar Stream" }),
-  ).toHaveCount(0);
-  await page.getByRole("button", { name: "Manage", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Set up Stream" })).toHaveCount(
+    0,
+  );
+  await page
+    .getByRole("button", { name: "Manage API keys", exact: true })
+    .click();
   await expect(page.getByRole("dialog", { name: "API keys" })).toBeVisible();
   await expect(
     page.getByRole("dialog").getByText("No API keys yet."),
@@ -825,8 +883,10 @@ test("Data → Export downloads the whole outline as OPML", async ({ page }) => 
     page.getByRole("heading", { name: "Settings", level: 1 }),
   ).toBeVisible();
 
-  await page.locator("summary", { hasText: "Other settings" }).click();
-  await page.getByRole("button", { name: "Export" }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByLabel("Jump to section").selectOption("data");
+  await expect(page.locator("#data h2")).toBeInViewport();
+  await page.getByRole("button", { name: "Export OPML" }).click();
   await expect
     .poll(() => page.evaluate(() => window.__downloads!.length))
     .toBeGreaterThan(0);

@@ -1,33 +1,15 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 import {
   applyFilter,
   holdDailyClaims,
   mockKeyboardViewport,
   placeCaret,
+  replay,
   seedOutline,
   STANDARD_TREE,
   type ApiNode,
 } from "./fixtures";
-
-// Text updates before replay finishes its persistence and caret/paint work.
-// Wait for the existing edit gate so a second shortcut is not intentionally ignored.
-async function replay(page: Page, kind: "undo" | "redo") {
-  const idle = () =>
-    expect
-      .poll(() =>
-        page.evaluate(async () => {
-          const path = "/src/data/history.ts";
-          return (await import(path)).getHistoryState().busy;
-        }),
-      )
-      .toBe(false);
-  await idle();
-  await page.keyboard.press(
-    kind === "undo" ? "ControlOrMeta+z" : "ControlOrMeta+Shift+z",
-  );
-  await idle();
-}
 
 test("the first node after emptying the outline can be undone and redone", async ({
   page,
@@ -50,7 +32,7 @@ test("the first node after emptying the outline can be undone and redone", async
   await page.keyboard.press("ControlOrMeta+z");
   await expect(page.locator("li[data-node-id]")).toHaveCount(0);
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await expect(
     page.getByRole("option", { name: /^Redo create/ }),
   ).toBeEnabled();
@@ -74,7 +56,7 @@ test("hidden undo preserves the filter and offers View node", async ({
   await applyFilter(page, "Alpha");
   const filter = page.locator("[data-filter-pill]");
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("undo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
   await page.getByRole("option", { name: /^Undo typing/ }).click();
   await expect(filter).toContainText("Alpha");
   const view = page.getByRole("button", { name: "View node", exact: true });
@@ -119,7 +101,7 @@ test("snapshots preserve unchanged authoring history but clear it for external e
   await expect.poll(savedText).toBe("Alpha");
   server.sendSnapshot();
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   const redo = page.getByRole("option", { name: /^Redo typing/ });
   await expect(redo).toBeEnabled();
   await redo.click();
@@ -134,21 +116,269 @@ test("snapshots preserve unchanged authoring history but clear it for external e
     ),
   );
   await expect(alpha).toHaveText("External latest");
+  // The clear is silent; Undo stays pressable once to explain it.
+  await expect(page.getByText("History cleared", { exact: true })).toHaveCount(
+    0,
+  );
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
+  await page.getByRole("option", { name: /^Undo Undo your/ }).click();
   await expect(
     page.getByText("History cleared", { exact: true }),
   ).toBeVisible();
+  await expect(alpha).toHaveText("External latest");
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("undo");
-  await expect(page.getByRole("option", { name: /^Undo / })).toHaveAttribute(
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
+  await expect(page.getByRole("option", { name: /^Undo/ })).toHaveAttribute(
     "aria-disabled",
     "true",
   );
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await expect(page.getByRole("option", { name: /^Redo / })).toHaveAttribute(
     "aria-disabled",
     "true",
   );
 });
+
+test("a recovery snapshot holding only this tab's unechoed writes preserves history", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  // A stalled socket (an iPhone PWA back from the background) saves the new
+  // bullet over HTTP, but its echo never arrives. The echo timeout forces a
+  // fresh snapshot, which holds only this tab's own writes.
+  await seedOutline(page, STANDARD_TREE, { echoDelayMs: 30_000 });
+  await page.goto("/");
+  const charlie = page.locator(
+    'li[data-node-id="charlie"] > .outline-row .node-text',
+  );
+  await expect(charlie).toBeVisible({ timeout: 60_000 });
+  const snapshots = new Promise<void>((resolve) =>
+    page.on("console", (message) => {
+      if (message.text().includes('"event":"applied","mode":"snapshot"'))
+        resolve();
+    }),
+  );
+  await placeCaret(charlie, "end");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("From my phone");
+  await expect(page.locator("li[data-node-id]")).toHaveCount(6);
+  await snapshots;
+  await expect(page.getByText("From my phone")).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
+  await expect(page.getByRole("option", { name: /^Undo / })).toBeEnabled();
+  await expect(page.getByText("History cleared", { exact: true })).toHaveCount(
+    0,
+  );
+});
+
+test("typing and Undo follow a restored cursor in the same tab", async ({
+  page,
+}) => {
+  const server = await seedOutline(page, STANDARD_TREE);
+  await page.goto("/");
+  const alpha = page.locator(
+    'li[data-node-id="alpha"] > .outline-row .node-text',
+  );
+  await expect(alpha).toHaveText("Alpha");
+  const original: ApiNode[] = await page.evaluate(async () =>
+    (await fetch("/api/nodes")).json(),
+  );
+  const type = async (letter: string) => {
+    await placeCaret(alpha, "end");
+    const saved = page.waitForResponse((r) => r.request().method() === "PATCH");
+    await page.keyboard.type(letter);
+    return (await saved).request().postDataJSON().receipt.since;
+  };
+  await type("B");
+  await type("C");
+  server.sendSnapshot(original, 0, 0);
+  await expect(alpha).toHaveText("Alpha");
+  expect(await type("D")).toBe(0);
+  await expect(alpha).toHaveText("AlphaD");
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(alpha).toHaveText("Alpha");
+});
+
+test("a snapshot between two local writes preserves Undo", async ({ page }) => {
+  const server = await seedOutline(page, STANDARD_TREE);
+  const release = server.holdChanges();
+  await page.goto("/");
+  const alpha = page.locator(
+    'li[data-node-id="alpha"] > .outline-row .node-text',
+  );
+  await placeCaret(alpha, "end");
+  const saved = page.waitForResponse((r) => r.request().method() === "PATCH");
+  await page.keyboard.type("B");
+  await saved;
+  await page.route(
+    "**/api/nodes",
+    async (route) => {
+      server.sendSnapshot(undefined, 0); // No peer writes since the initial load.
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  const second = page.waitForResponse((r) => r.request().method() === "PATCH");
+  await page.keyboard.type("C");
+  await second;
+  release();
+  await expect(alpha).toHaveText("AlphaBC");
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(alpha).toHaveText("Alpha");
+});
+
+test("a covered insertion cannot claim a peer clearing its text", async ({
+  page,
+}) => {
+  const server = await seedOutline(page, STANDARD_TREE);
+  server.holdChanges();
+  await page.goto("/");
+  await placeCaret(
+    page.locator('li[data-node-id="charlie"] > .outline-row .node-text'),
+    "end",
+  );
+  await page.keyboard.press("Enter");
+  const saved = page.waitForResponse((r) => r.request().method() === "PATCH");
+  await page.keyboard.type("C");
+  await saved;
+  const recovered = page.waitForEvent("console", (m) =>
+    m.text().includes('"event":"applied","mode":"snapshot"'),
+  );
+  server.sendSnapshot(undefined, 0);
+  await recovered;
+  const nodes: ApiNode[] = await page.evaluate(async () =>
+    (await fetch("/api/nodes")).json(),
+  );
+  expect(nodes.some((n) => n.text === "C")).toBe(true);
+  server.sendSnapshot(
+    nodes.map((n) => (n.text === "C" ? { ...n, text: "" } : n)),
+  );
+  await expect(page.getByText("C", { exact: true })).toHaveCount(0);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(
+    page.getByText("History cleared", { exact: true }),
+  ).toBeVisible();
+});
+
+for (const timing of ["before", "after"]) {
+  test(`a write rejected ${timing} a matching peer snapshot cannot claim it`, async ({
+    page,
+  }) => {
+    const server = await seedOutline(page, STANDARD_TREE);
+    await page.goto("/");
+    const alpha = page.locator(
+      'li[data-node-id="alpha"] > .outline-row .node-text',
+    );
+    await placeCaret(alpha, "end");
+    const nodes: ApiNode[] = await page.evaluate(async () =>
+      (await fetch("/api/nodes")).json(),
+    );
+    const peer = nodes.map((n) =>
+      n.id === "alpha" ? { ...n, text: "AlphaB", collapsed: true } : n,
+    );
+    await page.route(
+      "**/api/nodes",
+      async (route) => {
+        if (timing === "after") {
+          const applied = page.waitForEvent("console", (m) =>
+            m.text().includes('"event":"applied","mode":"snapshot"'),
+          );
+          server.sendSnapshot(peer);
+          await applied;
+        }
+        await route.fulfill({ status: 409 });
+      },
+      {
+        times: 1,
+      },
+    );
+    await page.keyboard.type("B");
+    await expect(
+      page.getByText("Couldn’t save your changes", { exact: true }),
+    ).toBeVisible();
+    if (timing === "before") server.sendSnapshot(peer);
+    await expect(page.locator('li[data-node-id="alpha-1"]')).toHaveCount(0);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(
+      page.getByText("History cleared", { exact: true }),
+    ).toBeVisible();
+    await expect(alpha).toHaveText("AlphaB");
+  });
+}
+
+test("a later collapse acknowledgement cannot mask a peer text frame", async ({
+  page,
+}) => {
+  const server = await seedOutline(page, STANDARD_TREE);
+  const releaseText = server.holdChanges();
+  await page.goto("/");
+  const alpha = page.locator(
+    'li[data-node-id="alpha"] > .outline-row .node-text',
+  );
+  await placeCaret(alpha, "end");
+  const saved = page.waitForResponse((r) => r.request().method() === "PATCH");
+  await page.keyboard.type("B");
+  await saved;
+  const nodes: ApiNode[] = await page.evaluate(async () =>
+    (await fetch("/api/nodes")).json(),
+  );
+  await server.injectExternalChange([
+    {
+      op: "update",
+      value: { ...nodes.find((n) => n.id === "alpha")!, text: "Peer" },
+    },
+  ]);
+  const collapsed = page.waitForResponse(
+    (r) => r.request().method() === "PATCH",
+  );
+  await page
+    .locator('li[data-node-id="alpha"] > .outline-row > .collapse-toggle')
+    .click();
+  await collapsed;
+  releaseText(2);
+  await expect(alpha).toHaveText("Peer");
+  await expect(page.locator('li[data-node-id="alpha-1"]')).toHaveCount(0);
+  releaseText();
+});
+
+for (const surface of ["row", "title"]) {
+  test(`a snapshot restoring an old echo repaints the ${surface} before the next keystroke`, async ({
+    page,
+  }) => {
+    const server = await seedOutline(page, STANDARD_TREE);
+    await page.goto(surface === "title" ? "/alpha" : "/");
+    const alpha = page.locator(
+      surface === "title"
+        ? ".zoomed-title-text"
+        : 'li[data-node-id="alpha"] > .outline-row .node-text',
+    );
+    await placeCaret(alpha, "end");
+    const saved = () =>
+      page.waitForResponse((r) => r.request().method() === "PATCH");
+    await Promise.all([saved(), page.keyboard.type("b")]);
+    const nodes: ApiNode[] = await page.evaluate(async () =>
+      (await fetch("/api/nodes")).json(),
+    );
+    server.holdChanges();
+    await Promise.all([saved(), page.keyboard.type("c")]);
+    await expect(alpha).toHaveText("Alphabc");
+    server.sendSnapshot(nodes);
+    await expect(alpha).toHaveText("Alphab");
+    await expect(alpha).toBeFocused();
+    await Promise.all([saved(), page.keyboard.type("z")]);
+    await expect(alpha).toHaveText("Alphabz");
+    await expect
+      .poll(async () => {
+        const stored: ApiNode[] = await page.evaluate(async () =>
+          (await fetch("/api/nodes")).json(),
+        );
+        return stored.find((n) => n.id === "alpha")?.text;
+      })
+      .toBe("Alphabz");
+  });
+}
 
 test("external collapse during a pending text write preserves history", async ({
   page,
@@ -248,12 +478,12 @@ test("Cmd+K exposes disabled history, then typing can be undone and redone", asy
   );
   await expect(alpha).toBeVisible({ timeout: 60_000 });
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("undo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
   await expect(page.getByRole("option", { name: /^Undo / })).toHaveAttribute(
     "aria-disabled",
     "true",
   );
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await expect(page.getByRole("option", { name: /^Redo / })).toHaveAttribute(
     "aria-disabled",
     "true",
@@ -262,11 +492,11 @@ test("Cmd+K exposes disabled history, then typing can be undone and redone", asy
   await placeCaret(alpha, "end");
   await page.keyboard.type(" updated");
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("undo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
   await page.getByRole("option", { name: /^Undo typing/ }).click();
   await expect(alpha).toHaveText("Alpha");
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await page.getByRole("option", { name: /^Redo typing/ }).click();
   await expect(alpha).toHaveText("Alpha updated");
 
@@ -316,7 +546,7 @@ test("title undo returns to the editing root and Cmd+K can redo it", async ({
   await page.mouse.move(0, 0);
   await page
     .getByRole("navigation", { name: "Breadcrumb", exact: true })
-    .getByRole("button", { name: "", exact: true })
+    .getByRole("button", { name: "Home", exact: true })
     .click();
   await expect(page).toHaveURL(/\/$/);
   const row = page.locator(
@@ -332,7 +562,7 @@ test("title undo returns to the editing root and Cmd+K can redo it", async ({
     .poll(() => page.evaluate(() => window.getSelection()?.anchorOffset))
     .toBe(5);
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await page.getByRole("option", { name: /Redo typing/ }).click();
   await expect(page).toHaveURL(/\/$/);
   await expect(row).toHaveText("Alpha title");
@@ -362,16 +592,23 @@ test("external edits clear both history directions, but our own echoes do not", 
   await page.keyboard.press("ControlOrMeta+z");
   await expect(bravo).toHaveText("Bravo");
   await server.injectExternalChange([{ op: "delete", key: "charlie" }]);
+  await expect(page.locator('li[data-node-id="charlie"]')).toHaveCount(0);
+  await expect(page.getByText("History cleared", { exact: true })).toHaveCount(
+    0,
+  );
+  const alphaText = await alpha.textContent();
+  await page.keyboard.press("ControlOrMeta+z");
   await expect(
-    page.getByText("History cleared", { exact: false }),
+    page.getByText("History cleared", { exact: true }),
   ).toBeVisible();
+  await expect(alpha).toHaveText(alphaText!);
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("undo");
-  await expect(page.getByRole("option", { name: /^Undo / })).toHaveAttribute(
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
+  await expect(page.getByRole("option", { name: /^Undo/ })).toHaveAttribute(
     "aria-disabled",
     "true",
   );
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await expect(page.getByRole("option", { name: /^Redo / })).toHaveAttribute(
     "aria-disabled",
     "true",
@@ -397,12 +634,12 @@ test("failed undo rolls back and keeps the action available to retry", async ({
   ).toBeVisible();
   await expect(alpha).toHaveText("Alpha revised");
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await expect(page.getByRole("option", { name: /^Redo / })).toHaveAttribute(
     "aria-disabled",
     "true",
   );
-  await page.getByPlaceholder("Search nodes and commands...").fill("undo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("undo");
   await page.getByRole("option", { name: /^Undo typing/ }).click();
   await expect(alpha).toHaveText("Alpha");
 });
@@ -461,7 +698,7 @@ test("quick-add undo stays in the current thought and closing makes capture one 
   gate.release();
   await expect(page.getByText("Undid capture", { exact: true })).toBeVisible();
   await page.keyboard.press("ControlOrMeta+k");
-  await page.getByPlaceholder("Search nodes and commands...").fill("redo");
+  await page.getByPlaceholder("Search nodes and commands…").fill("redo");
   await expect(
     page.getByRole("option", { name: /^Redo capture/ }),
   ).toBeEnabled();

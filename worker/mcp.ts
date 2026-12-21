@@ -10,7 +10,7 @@
  * declined with 405. Outline state stays in the per-user DO; feedback stays in D1.
  * See docs/adr/0026-agent-native-mcp-server.md.
  *
- * The protocol surface is small on purpose: initialize / ping / tools. Tool
+ * The protocol surface is small on purpose: initialize / ping / tools / resources. Tool
  * input schemas are DERIVED from the registry's Effect Schemas
  * (`Schema.toJsonSchemaDocument`), so the contract `tools/list` publishes and
  * the validator `tools/call` enforces are the same value (ADR 0014's rule).
@@ -26,16 +26,20 @@ import {
   JsonSchema as EffectJsonSchema,
   Predicate,
   Schema,
+  SchemaAST,
 } from "effect";
 
-import { isAdminSession } from "./identity";
+import type { Can } from "../src/data/permissions";
+
+import { chatgptPath } from "./mcp-paths";
 import {
   type AfterTextWrite,
-  type McpFeedbackContext,
+  type McpContext,
   type OutlineStore,
   type ToolResult,
   tools,
 } from "./mcp-tools";
+import { widgetAssets, widgetUri } from "./mcp-widget";
 import { APP_VERSION } from "./version";
 
 // --- Protocol constants -------------------------------------------------------
@@ -68,7 +72,7 @@ const SERVER_INSTRUCTIONS =
   "Read with get_outline / search_nodes — every line carries the node id the write tools need. " +
   "add_to_today and mirror_to_today are the fastest ways to put something on the user's daily note; " +
   'pass `timeZone` (e.g. "America/New_York") so an omitted `date` resolves to the user\'s own today. ' +
-  "Every tool that creates nodes requires `sourceApp`: the app you are running in (not the model), shown as its logo on those nodes.";
+  "Set `sourceApp` to the app you run in, not the model. When saving an original item, supply its exact private `sourceUrl` if known, otherwise just `sourceService` if known. Mirrors use the original note's source.";
 
 // JSON-RPC 2.0 error codes.
 const PARSE_ERROR = -32700;
@@ -169,6 +173,17 @@ export function mcpCorsPreflight(): Response {
 /** One tools/list entry: the tool's name, doc, and registry-derived input
  *  schema (a JSON Schema document, per toJsonSchemaDocument). */
 interface ToolDescriptor {
+  title?: string;
+  icons?: {
+    src: string;
+    mimeType: string;
+    sizes: string[];
+    theme: "light" | "dark";
+  }[];
+  _meta?: {
+    ui: { resourceUri: string } | { visibility: ["app"] };
+    "openai/ui"?: { entrypoints: { type: "global" | "thread" }[] };
+  };
   name: string;
   description: string;
   inputSchema: EffectJsonSchema.JsonSchema;
@@ -181,51 +196,87 @@ interface ToolDescriptor {
   };
 }
 
-/** The result payloads this server returns: handshake metadata, the tool
- *  list, tool output, or nothing (ping). */
+type WidgetResource = ReturnType<typeof widgetAssets>["widgetResource"];
+/** The result payloads this server returns: handshake metadata, tools,
+ *  resources, or nothing (ping). */
 type RpcResult =
   | {
       protocolVersion: string;
-      capabilities: { tools: { listChanged: boolean } };
+      capabilities: {
+        tools: { listChanged: boolean };
+        resources?: Record<string, never>;
+      };
       serverInfo: typeof SERVER_INFO;
       instructions: string;
     }
   | { tools: ToolDescriptor[] }
+  | { resources: WidgetResource[] }
+  | { contents: (WidgetResource & { text: string })[] }
+  | { resourceTemplates: never[] }
   | ToolResult
+  | {
+      content: [{ type: "text"; text: string }];
+      structuredContent: { outlineAccess: "unavailable" };
+      _meta: { outlineAccess: "unavailable" };
+    }
   | Record<string, never>;
 
 function publishedSchema(schema: Schema.Top): EffectJsonSchema.JsonSchema {
+  // Effect exports an empty Struct as "any non-null value". MCP requires an
+  // object schema, and SDK clients such as Kody reject the whole tools/list
+  // when one tool lacks it.
+  // Check the encoded side: that is the shape arguments arrive in.
+  const ast = SchemaAST.toEncoded(schema.ast);
   const doc = Schema.toJsonSchemaDocument(schema);
+  if (
+    ast._tag === "Objects" &&
+    !ast.propertySignatures.length &&
+    !ast.indexSignatures.length
+  ) {
+    const { title, description } = doc.schema;
+    return {
+      ...(title !== undefined && { title }),
+      ...(description !== undefined && { description }),
+      type: "object",
+      properties: {},
+    };
+  }
   const jsonSchema = { ...doc.schema };
   if (Object.keys(doc.definitions).length)
     jsonSchema["$defs"] = doc.definitions;
   return jsonSchema;
 }
 
-const toolList: ToolDescriptor[] = tools.map((tool) => {
+const describe = (tool: (typeof tools)[number]): ToolDescriptor => {
   const descriptor: ToolDescriptor = {
     name: tool.name,
     description: tool.description,
     inputSchema: publishedSchema(tool.input),
     annotations: {
       title: tool.title,
-      readOnlyHint: tool.readOnly,
+      readOnlyHint: !tool.requires.includes("outline.write"),
       destructiveHint: tool.destructive,
       openWorldHint: tool.openWorld ?? false,
     },
   };
+  if (tool.widget) descriptor._meta = { ui: { resourceUri: widgetUri } };
+  if (tool.name === "show_outline" && descriptor._meta) {
+    descriptor.title = "Dotflowy";
+    descriptor.icons = (["light", "dark"] as const).map((theme) => ({
+      src: `https://app.dotflowy.com/dotflowy-flat-${theme}.svg`,
+      mimeType: "image/svg+xml",
+      sizes: ["512x512"],
+      theme,
+    }));
+    descriptor._meta["openai/ui"] = {
+      entrypoints: [{ type: "global" }, { type: "thread" }],
+    };
+  }
+  if (tool.appOnly) descriptor._meta = { ui: { visibility: ["app"] } };
   if (tool.output) descriptor.outputSchema = publishedSchema(tool.output);
   return descriptor;
-});
-const adminOnlyTools = new Set(
-  tools.filter((tool) => tool.adminOnly).map((tool) => tool.name),
-);
-const planIndependent = new Set([
-  "get_pro_trial",
-  "submit_feedback",
-  "list_my_feedback",
-  "list_feedback",
-]);
+};
+const published = tools.map((tool) => ({ tool, descriptor: describe(tool) }));
 // Browser clients vary in their confirmation behavior. Leave irreversible
 // deletes, bulk imports, and sending feedback to the existing human UI until
 // there is a review path. New MCP tools are not implicitly exposed here.
@@ -257,7 +308,11 @@ const decodeOrNull = <
   return result._tag === "Some" ? result.value : null;
 };
 
-function handleInitialize(id: JsonRpcId, params: RpcJson): Response {
+function handleInitialize(
+  id: JsonRpcId,
+  params: RpcJson,
+  browser: boolean,
+): Response {
   const parsed = decodeOrNull(InitializeParamsSchema, params ?? {});
   const requested = parsed?.protocolVersion;
   const protocolVersion =
@@ -266,7 +321,10 @@ function handleInitialize(id: JsonRpcId, params: RpcJson): Response {
       : LATEST_PROTOCOL_VERSION;
   return rpcResult(id, {
     protocolVersion,
-    capabilities: { tools: { listChanged: false } },
+    capabilities: {
+      tools: { listChanged: false },
+      ...(!browser && { resources: {} }),
+    },
     serverInfo: SERVER_INFO,
     instructions: SERVER_INSTRUCTIONS,
   });
@@ -277,8 +335,8 @@ function handleToolCall(
   params: RpcJson,
   store: OutlineStore,
   afterTextWrite: AfterTextWrite | undefined,
-  permission: "read" | "write",
-  feedback: McpFeedbackContext | undefined,
+  can: Can,
+  context: McpContext | undefined,
 ): Effect.Effect<Response> {
   const call = decodeOrNull(CallToolParamsSchema, params);
   if (!call) {
@@ -289,15 +347,15 @@ function handleToolCall(
   const tool = tools.find((t) => t.name === call.name);
   if (
     !tool ||
-    (tool.adminOnly &&
-      (!feedback || !isAdminSession(feedback.session, feedback.env)))
+    (tool.appOnly && !context?.issueTicket) ||
+    (tool.requires.includes("admin.readFeedback") && !can("admin.readFeedback"))
   )
     return Effect.succeed(
       rpcError(id, INVALID_PARAMS, `unknown tool: ${call.name}`),
     );
 
   // Discovery is not authorization: refuse direct calls to hidden write tools.
-  if (permission === "read" && !tool.readOnly)
+  if (tool.requires.includes("outline.write") && !can("outline.write"))
     return Effect.succeed(
       rpcResult(id, {
         content: [
@@ -313,22 +371,32 @@ function handleToolCall(
   const decodeInput = Schema.decodeUnknownEffect(
     tool.input,
     ["submit_feedback", "list_my_feedback"].includes(tool.name) ||
-      tool.adminOnly
+      tool.requires.includes("admin.readFeedback")
       ? { onExcessProperty: "error" }
       : undefined,
   );
   return decodeInput(call.arguments ?? {}).pipe(
     Effect.mapError((issue) => rpcError(id, INVALID_PARAMS, issue.message)),
     Effect.flatMap((input) =>
-      tool.handle(input, store, afterTextWrite, feedback).pipe(
-        Effect.map((result) =>
-          rpcResult(
-            id,
-            Predicate.isString(result)
-              ? { content: [{ type: "text", text: result }] }
-              : result,
-          ),
-        ),
+      tool.handle(input, store, afterTextWrite, context).pipe(
+        Effect.flatMap((result) => {
+          if (Predicate.isString(result))
+            return Effect.succeed(
+              rpcResult(id, { content: [{ type: "text", text: result }] }),
+            );
+          if (!result._meta || !context?.issueTicket)
+            return Effect.succeed(rpcResult(id, result));
+          return Effect.tryPromise(context.issueTicket).pipe(
+            Effect.map((ticket) =>
+              rpcResult(id, { ...result, _meta: { ...result._meta, ticket } }),
+            ),
+            // A ticket outage must not discard a successful text read.
+            Effect.catch(() => {
+              console.warn("Embed ticket unavailable");
+              return Effect.succeed(rpcResult(id, result));
+            }),
+          );
+        }),
         Effect.catchTag("ToolError", (e) =>
           Effect.succeed(
             rpcResult(id, {
@@ -352,11 +420,11 @@ function handleToolCall(
 
 function dispatch(
   message: typeof JsonRpcMessageSchema.Type,
+  url: URL,
   store: OutlineStore,
-  agentAccess: boolean,
+  can: Can,
   afterTextWrite?: AfterTextWrite,
-  permission: "read" | "write" = "write",
-  feedback?: McpFeedbackContext,
+  context?: McpContext,
   browser = false,
 ): Effect.Effect<Response> {
   // A notification (no id) never gets a JSON-RPC response body, whatever the
@@ -364,43 +432,109 @@ function dispatch(
   if (message.id === undefined) return Effect.succeed(accepted());
   const id = message.id;
 
+  // The ChatGPT package only uses existing entitlements. Apply the same
+  // surface restriction to discovery and direct calls, including stale clients.
+  const chatgpt = url.pathname === chatgptPath;
+  const excluded = (name: string) => chatgpt && name === "get_pro_trial";
   switch (message.method) {
     case "initialize":
-      return Effect.succeed(handleInitialize(id, message.params));
+      return Effect.succeed(handleInitialize(id, message.params, browser));
+    case "resources/list":
+    case "resources/templates/list":
+    case "resources/read": {
+      if (browser)
+        return Effect.succeed(
+          rpcError(id, METHOD_NOT_FOUND, "resources unavailable"),
+        );
+      const { widgetResource, widgetHtml } = widgetAssets(url.origin);
+      if (message.method === "resources/list")
+        return Effect.succeed(rpcResult(id, { resources: [widgetResource] }));
+      if (message.method === "resources/templates/list")
+        return Effect.succeed(rpcResult(id, { resourceTemplates: [] }));
+      const params = decodeOrNull(
+        Schema.Struct({ uri: Schema.String }),
+        message.params,
+      );
+      return Effect.succeed(
+        params?.uri === widgetResource.uri
+          ? rpcResult(id, {
+              contents: [
+                {
+                  ...widgetResource,
+                  text: widgetHtml,
+                },
+              ],
+            })
+          : rpcError(id, -32002, "Unknown resource"),
+      );
+    }
     case "ping":
       return Effect.succeed(rpcResult(id, {}));
     case "tools/list":
       return Effect.succeed(
         rpcResult(id, {
-          tools: toolList.filter(
-            (tool) =>
-              (!browser ||
-                (browserTools.has(tool.name) &&
-                  (agentAccess || planIndependent.has(tool.name)))) &&
-              (permission !== "read" || tool.annotations.readOnlyHint) &&
-              (!adminOnlyTools.has(tool.name) ||
-                (feedback && isAdminSession(feedback.session, feedback.env))),
-          ),
+          // Bearer discovery keeps paid tools visible to a free caller so its
+          // client can show why calls fail; the browser hides them.
+          tools: published
+            .filter(
+              ({ tool }) =>
+                !excluded(tool.name) &&
+                (!browser || browserTools.has(tool.name)) &&
+                (!tool.appOnly || !!context?.issueTicket) &&
+                tool.requires.every(
+                  (path) => can(path) || (path === "agent.use" && !browser),
+                ),
+            )
+            .map(({ descriptor }) => descriptor),
         }),
       );
     case "tools/call":
       // The entitlement gate: initialize/ping/tools/list stay open so a free
-      // connection can handshake and see WHY. Only the read-only trial setup
-      // information and feedback are exempt; feedback enforces its own kind
-      // entitlement, and admin inbox access follows the admin policy, not plan.
-      const trialInfo = decodeOrNull(CallToolParamsSchema, message.params);
-      if (browser && trialInfo && !browserTools.has(trialInfo.name))
+      // connection can handshake and see WHY. Tools that do not require
+      // agent.use are exempt; feedback enforces its own kind entitlement, and
+      // inbox access follows the admin policy, not plan.
+      const called = decodeOrNull(CallToolParamsSchema, message.params);
+      if (called && excluded(called.name))
+        return Effect.succeed(rpcError(id, INVALID_PARAMS, "Unknown tool"));
+      if (browser && called && !browserTools.has(called.name))
         return Effect.succeed(
           rpcError(id, INVALID_PARAMS, "tool is not available in the browser"),
         );
-      return agentAccess || planIndependent.has(trialInfo?.name ?? "")
+      const tool = called && tools.find((t) => t.name === called.name);
+      if (chatgpt && !tool)
+        return Effect.succeed(rpcError(id, INVALID_PARAMS, "Unknown tool"));
+      // A signed-in user can see the account screen without entering the
+      // outline handler. No outline data, original arguments or ticket leave here.
+      if (
+        chatgpt &&
+        tool?.requires.includes("agent.use") &&
+        !can("agent.use")
+      ) {
+        const content = [
+          {
+            type: "text",
+            text: "You're connected to Dotflowy. This account doesn't include AI access, so ChatGPT can't open or edit your outline. You can still use Dotflowy on the web.",
+          },
+        ] satisfies [{ type: "text"; text: string }];
+        if (
+          tool.widget ||
+          (tool.name === "refresh_embed" && context?.issueTicket)
+        ) {
+          const state = { outlineAccess: "unavailable" } as const;
+          return Effect.succeed(
+            rpcResult(id, { content, structuredContent: state, _meta: state }),
+          );
+        }
+        return Effect.succeed(rpcResult(id, { content, isError: true }));
+      }
+      return can("agent.use") || (tool && !tool.requires.includes("agent.use"))
         ? handleToolCall(
             id,
             message.params,
             store,
             afterTextWrite,
-            permission,
-            feedback,
+            can,
+            context,
           )
         : Effect.succeed(rpcError(id, UPGRADE_REQUIRED, UPGRADE_MESSAGE));
     default:
@@ -413,25 +547,24 @@ function dispatch(
 // --- HTTP surface ------------------------------------------------------------------
 
 /**
- * Handle one HTTP exchange on /mcp (or its /api/mcp alias) for an already-authenticated user.
+ * Handle one HTTP exchange on a remote MCP route or WebMCP for an already-authenticated user.
  * Total: every failure mode becomes a well-formed HTTP/JSON-RPC response, so
  * the caller (worker/index.ts) can treat this as infallible routing.
  *
  * Outline provenance comes from each node-creating tool's required `sourceApp` argument
  * (ADR 0081), not from the bearer token.
  *
- * `agentAccess` is the caller's entitlement (#170): false for a free plan, which
- * refuses outline tool calls with an upgrade error while leaving the handshake,
- * discovery, trial information and separately authorized feedback open.
- * worker/index.ts resolves it from the token's plan.
+ * `can` is the caller's permission checker (ADR 0100). Without `agent.use`
+ * (a free plan) outline tool calls get an upgrade error while the handshake,
+ * discovery, trial information and separately authorized feedback stay open.
+ * worker/index.ts builds it from the caller's plan, admin role, and scope.
  */
 export function handleMcp(
   request: Request,
   store: OutlineStore,
-  agentAccess: boolean,
+  can: Can,
   afterTextWrite?: AfterTextWrite,
-  permission: "read" | "write" = "write",
-  feedback?: McpFeedbackContext,
+  context?: McpContext,
   browser = false,
 ): Effect.Effect<Response> {
   switch (request.method) {
@@ -475,11 +608,11 @@ export function handleMcp(
     );
     return yield* dispatch(
       message,
+      new URL(request.url),
       store,
-      agentAccess,
+      can,
       afterTextWrite,
-      permission,
-      feedback,
+      context,
       browser,
     );
   }).pipe(

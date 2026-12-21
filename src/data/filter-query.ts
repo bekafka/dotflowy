@@ -14,7 +14,8 @@ import type { Node, TreeIndex } from "./tree";
 
 import { localDateKey } from "./date-links";
 import { flattenInline } from "./inline-text";
-import { parseTags } from "./tags";
+import { linkHosts } from "./links";
+import { parseTags, TAG_PATTERN } from "./tags";
 import { childrenOf, trueSourceOf } from "./tree";
 import { rowKeyFor } from "./visible-order";
 
@@ -31,7 +32,7 @@ import { rowKeyFor } from "./visible-order";
 /** The minimal context a dynamic `values` factory reads (autocomplete, a later
  *  slice). Kept tiny on purpose -- an operator's values shouldn't need the whole
  *  PluginContext. */
-export interface FilterOperatorContext {
+interface FilterOperatorContext {
   index: TreeIndex;
 }
 
@@ -50,6 +51,8 @@ export interface FilterOperator {
   /** Also own the BARE `key:` form (no value). Only `highlight:` uses it today
    *  ("any highlight run"). Represented as the (key, null) pair. */
   bare?: boolean;
+  /** Own unlisted values too, e.g. legacy client names under `from:`. */
+  anyValue?: boolean;
   /** Paint each value with its color swatch in autocomplete (ADR 0047 §7): a dot
    *  filled with `var(--tag-<value>)`. Set only by `highlight:` today, whose
    *  values (`red`, `blue`, ...) ARE the shared `--tag-*` palette names. A pure
@@ -98,12 +101,22 @@ export function buildFilterOperatorMap(
     map.set(k, op);
   };
   for (const op of operators) {
+    if (op.anyValue) {
+      if (map.has(op.key)) throw new Error(`Duplicate fallback for ${op.key}`);
+      map.set(op.key, op);
+    }
     if (op.bare) claim(op.key, null, op);
     if (Array.isArray(op.values)) {
       for (const v of op.values) claim(op.key, v.toLowerCase(), op);
     }
   }
   return map;
+}
+
+function resolveOperator(operators: FilterOperatorMap, term: OperatorTerm) {
+  return (
+    operators.get(pairKey(term.key, term.value)) ?? operators.get(term.key)
+  );
 }
 
 // --- The parsed query AST ---------------------------------------------------
@@ -113,16 +126,35 @@ export function buildFilterOperatorMap(
 // the space-separated AND. Negation rides on the term.
 
 /** A free-text or quoted-phrase term: case-insensitive substring over
- *  `flattenInline(node.text)`. */
-export interface TextTerm {
+ *  `flattenInline(node.text)` or over a link's domain (ADR 0103). */
+interface TextTerm {
   type: "text";
   value: string;
   negated: boolean;
 }
 
-/** A `#tag` term: EXACT tag equality (case-sensitive Set membership, identical
- *  to the pre-grammar behavior -- ADR 0047 §4 keeps it). */
-export interface TagTerm {
+/** A regular expression over `flattenInline(node.text)`, compiled once at
+ *  parse time. `/pattern/` (case-insensitive; only patterns
+ *  {@link compilePattern} accepts), `word:` (whole word, case-insensitive), and
+ *  `case:` (exact case) all parse to this term. `source` is the query text. */
+interface PatternTerm {
+  type: "pattern";
+  source: string;
+  regex: RegExp;
+  negated: boolean;
+}
+
+/** A `site:` term: a link, bare URL, or embed whose host is `domain` or one of
+ *  its subdomains. A domain without a dot, such as `github`, matches any host
+ *  with that label (github.com, github.io). */
+interface SiteTerm {
+  type: "site";
+  domain: string;
+  negated: boolean;
+}
+
+/** A whole tag, lowercased once for comparison with each node's tags. */
+interface TagTerm {
   type: "tag";
   tag: string;
   negated: boolean;
@@ -130,7 +162,7 @@ export interface TagTerm {
 
 /** A `key:value` term. Resolved against the operator map at eval time; an
  *  unresolved key/value degrades to a free-text match over `raw` (§2). */
-export interface OperatorTerm {
+interface OperatorTerm {
   type: "operator";
   key: string;
   /** Lower-cased value, or null for the bare `key:` form. */
@@ -140,10 +172,10 @@ export interface OperatorTerm {
   negated: boolean;
 }
 
-export type Term = TextTerm | TagTerm | OperatorTerm;
+type Term = TextTerm | PatternTerm | SiteTerm | TagTerm | OperatorTerm;
 
 /** A group of OR-ed terms (one or more). */
-export interface QueryGroup {
+interface QueryGroup {
   terms: Term[];
 }
 
@@ -158,8 +190,7 @@ export interface FilterQuery {
  * Split a raw query into its SURFACE tokens (re-serializable), respecting
  * quotes: a `"` toggles quote mode so spaces inside a phrase don't end the
  * token. `-"a b"`, `"a b"`, `#tag`, `is:todo`, and `OR` each come back as one
- * token. Also the source of truth for the tag-chip AND-in dedup (so a chip
- * click adds exactly one token and never duplicates an existing one).
+ * token.
  */
 export function tokenizeQuery(q: string | undefined): string[] {
   if (!q) return [];
@@ -186,8 +217,98 @@ export function tokenizeQuery(q: string | undefined): string[] {
   return out;
 }
 
-const TAG_TOKEN_RE = /^#[\p{L}\p{N}_-]+$/u;
+/** Find and inline chips replace both polarities of a term. Empty removes it. */
+export function setFilterTerm(tokens: string[], term: string, next: string) {
+  const removing = new Set<number>();
+  let replaced = false;
+  const updated = tokens
+    .map((token, i) => {
+      if (token.replace(/^-/, "").toLowerCase() !== term.toLowerCase())
+        return token;
+      if (next && !replaced) {
+        replaced = true;
+        return next;
+      }
+      removing.add(i);
+      // Removing an OR operand also removes one adjoining OR, not its peer.
+      if (tokens[i - 1] === "OR" && !removing.has(i - 1)) removing.add(i - 1);
+      else if (tokens[i + 1] === "OR") removing.add(i + 1);
+      return token;
+    })
+    .filter((_, i) => !removing.has(i));
+  if (next && !replaced) updated.push(next);
+  return updated.join(" ");
+}
+
+const TAG_TOKEN_RE = new RegExp(`^${TAG_PATTERN}$`, "u");
 const OPERATOR_TOKEN_RE = /^([a-zA-Z]+):(.*)$/;
+const PATTERN_TOKEN_RE = /^\/(.+)\/$/;
+
+/** A character that extends a word for `word:`: a letter, digit, or `_`, except
+ *  in scripts written without spaces (Chinese, Japanese, Thai, Lao, Khmer,
+ *  Burmese), where every character is its own boundary. Otherwise `word:北京`
+ *  could never match inside 我在北京工作. */
+const WORD_CHAR =
+  "(?:(?![\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}])[\\p{L}\\p{N}_])";
+
+/** Patterns run synchronously on the Worker, where timers do not advance during
+ *  CPU work, so a time limit cannot stop one. Instead, refuse the shapes that
+ *  backtrack badly: patterns over 100 characters, backreferences, more than two
+ *  unbounded repeats (`.*.*.*x` is cubic), and a repeated group that holds a
+ *  quantifier or `|` (`(a+)+`, `((a)+)*`, `(a|aa)+`). */
+const MAX_PATTERN_LENGTH = 100;
+const MAX_UNBOUNDED_REPEATS = 2;
+
+function isUnsafePattern(source: string): boolean {
+  if (/\\(?:[1-9]|k<)/.test(source)) return true;
+  // One flag per open group: does it hold a quantifier or alternation?
+  const groups: boolean[] = [];
+  let unbounded = 0;
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]!;
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (
+      /^(?:[*+]|\{\d+,\})/.test(source.slice(i)) &&
+      ++unbounded > MAX_UNBOUNDED_REPEATS
+    )
+      return true;
+    if (c === "[") inClass = true;
+    else if (c === "(") {
+      groups.push(false);
+      // `(?:`, lookarounds, and named groups open with a `?` that is not a quantifier.
+      i +=
+        /^\?(?:[:=!]|<[=!]|<[^>]*>)/.exec(source.slice(i + 1))?.[0].length ?? 0;
+    } else if (c === ")") {
+      const risky = groups.pop() ?? false;
+      const quantified = /^[*+?{]/.test(source.slice(i + 1));
+      if (risky && quantified && source[i + 1] !== "?") return true;
+      // A quantified group makes its parent group risky too.
+      if (groups.length && (risky || quantified))
+        groups[groups.length - 1] = true;
+    } else if (groups.length && /[*+?{|]/.test(c))
+      groups[groups.length - 1] = true;
+  }
+  return false;
+}
+
+/** Compile a `/pattern/` body, or null when it is invalid or unsafe. */
+function compilePattern(source: string): RegExp | null {
+  if (source.length > MAX_PATTERN_LENGTH || isUnsafePattern(source))
+    return null;
+  try {
+    return new RegExp(source, "iu");
+  } catch {
+    return null;
+  }
+}
 
 /** Find keeps fuzzy plain words; visible grammar switches to deterministic DQL. */
 export function hasQuerySyntax(query: string): boolean {
@@ -196,7 +317,8 @@ export function hasQuerySyntax(query: string): boolean {
       token === "OR" ||
       /^[#"-]/.test(token) ||
       token.includes('"') ||
-      OPERATOR_TOKEN_RE.test(token),
+      OPERATOR_TOKEN_RE.test(token) ||
+      PATTERN_TOKEN_RE.test(token),
   );
 }
 
@@ -228,14 +350,52 @@ function classify(token: string): Item {
     return { kind: "term", term: { type: "text", value, negated } };
   }
 
+  // An invalid or unsafe pattern stays literal text, like an unknown operator.
+  const pattern = PATTERN_TOKEN_RE.exec(s);
+  const regex = pattern && compilePattern(pattern[1]!);
+  if (pattern && regex) {
+    return {
+      kind: "term",
+      term: { type: "pattern", source: s, regex, negated },
+    };
+  }
+
   if (TAG_TOKEN_RE.test(s)) {
-    return { kind: "term", term: { type: "tag", tag: s, negated } };
+    return {
+      kind: "term",
+      term: { type: "tag", tag: s.toLowerCase(), negated },
+    };
   }
 
   const m = OPERATOR_TOKEN_RE.exec(s);
   if (m) {
     const key = m[1]!.toLowerCase();
     const rawVal = m[2]!;
+    if (key === "site") {
+      // Accept a pasted URL or path: keep only the host, minus `www.`.
+      const domain = unquote(rawVal)
+        .toLowerCase()
+        .replace(/^[a-z]+:\/\//, "")
+        .replace(/[/?#].*$/, "")
+        .replace(/^www\./, "");
+      if (!domain) return { kind: "skip" };
+      return { kind: "term", term: { type: "site", domain, negated } };
+    }
+    // `word:` and `case:` are core text options, not registered operators:
+    // they keep the value's case and accept a quoted phrase.
+    if (key === "word" || key === "case") {
+      const value = unquote(rawVal);
+      if (!value) return { kind: "skip" };
+      const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex =
+        key === "case"
+          ? new RegExp(escaped, "u")
+          : new RegExp(`(?<!${WORD_CHAR})${escaped}(?!${WORD_CHAR})`, "iu");
+      return {
+        kind: "term",
+        term: { type: "pattern", source: s, regex, negated },
+      };
+    }
     const value = rawVal.length > 0 ? rawVal.toLowerCase() : null;
     return {
       kind: "term",
@@ -306,18 +466,28 @@ function termMatches(
 ): boolean {
   let hit: boolean;
   switch (term.type) {
-    case "text":
-      hit = flattenInline(node.text, today)
-        .toLowerCase()
-        .includes(term.value.toLowerCase());
+    case "text": {
+      const value = term.value.toLowerCase();
+      hit =
+        flattenInline(node.text, today).toLowerCase().includes(value) ||
+        linkHosts(node.text).some((host) => host.includes(value));
+      break;
+    }
+    case "site":
+      hit = linkHosts(node.text).some((host) =>
+        term.domain.includes(".")
+          ? host === term.domain || host.endsWith(`.${term.domain}`)
+          : host.split(".").includes(term.domain),
+      );
+      break;
+    case "pattern":
+      hit = term.regex.test(flattenInline(node.text, today));
       break;
     case "tag":
-      // Exact, case-sensitive Set membership -- identical to the old
-      // `matchesAllTags` (ADR 0047 §4 "keep case behavior identical to today").
-      hit = parseTags(node.text).includes(term.tag);
+      hit = parseTags(node.text).some((tag) => tag.toLowerCase() === term.tag);
       break;
     case "operator": {
-      const op = operators.get(pairKey(term.key, term.value));
+      const op = resolveOperator(operators, term);
       hit = op
         ? op.predicate(node, index, term.value)
         : // Graceful degradation: an unknown key/value is just free text (§2).
@@ -346,11 +516,7 @@ export function nodeMatches(
 
 /** Content comes from the source; position, collapse, and mirror identity stay
  * on the instance. A missing source keeps the instance's stored fields. */
-export function queryNode(
-  index: TreeIndex,
-  node: Node,
-  mirrorsEnabled = true,
-): Node {
+function queryNode(index: TreeIndex, node: Node, mirrorsEnabled = true): Node {
   if (!mirrorsEnabled || node.mirrorOf === null) return node;
   const source = index.byId.get(trueSourceOf(index, node.id));
   if (!source) return node;
@@ -549,9 +715,7 @@ export function updateQueryFilter(
     parsed.groups.length === 0 ||
     parsed.groups.some((group) =>
       group.terms.some(
-        (term) =>
-          term.type === "operator" &&
-          operators.has(pairKey(term.key, term.value)),
+        (term) => term.type === "operator" && resolveOperator(operators, term),
       ),
     )
   )
@@ -765,6 +929,7 @@ export function buildFilterSuggestions(
   token: string,
   keyInfos: readonly OperatorKeyInfo[],
   tags: readonly string[],
+  usedSources?: ReadonlyMap<string, string>,
 ): FilterSuggestion[] {
   const neg = token.startsWith("-") ? "-" : "";
   const body = neg ? token.slice(1) : token;
@@ -808,8 +973,14 @@ export function buildFilterSuggestions(
         display: "value",
       });
     }
-    for (const v of info.values) {
-      if (partial && !v.startsWith(partial)) continue;
+    const values =
+      key === "from" && usedSources
+        ? new Set([...usedSources.keys(), ...info.values])
+        : info.values;
+    for (const v of values) {
+      // A quoted client name is discoverable without typing the opening quote.
+      if (partial && !v.startsWith(partial) && !v.startsWith(`"${partial}`))
+        continue;
       const suggestion: FilterSuggestion = {
         id: `val:${key}:${v}`,
         insert: `${neg}${key}:${v} `,

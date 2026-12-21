@@ -48,7 +48,7 @@ test("Cmd+K plugin settings stay reachable when disabled and share Settings pref
     page.getByRole("switch", { name: "Embeds", exact: true }),
   ).not.toBeChecked();
   const external = page.getByRole("switch", {
-    name: "Allow external embeds",
+    name: "Load external embeds automatically",
     exact: true,
   });
   // Plugin options start closed and open one plugin at a time.
@@ -66,10 +66,10 @@ test("Cmd+K plugin settings stay reachable when disabled and share Settings pref
   await page.getByRole("button", { name: "Daily notes options" }).click();
   await expect(external).toBeHidden();
   await expect(
-    page.getByRole("switch", { name: "Day stream", exact: true }),
+    page.getByRole("switch", { name: "Try Day Stream", exact: true }),
   ).not.toBeChecked();
   await expect(
-    page.getByRole("switch", { name: "Week strip", exact: true }),
+    page.getByRole("switch", { name: "Show week strip", exact: true }),
   ).not.toBeChecked();
   await page.reload();
   await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
@@ -102,10 +102,6 @@ test("feature switches default on and save independently across reloads", async 
   await expect(bible).toBeEnabled();
   await expect(bible).not.toBeChecked();
   await expect(daily).toBeChecked();
-  await page.getByRole("button", { name: "Daily notes options" }).click();
-  await expect(
-    page.getByRole("switch", { name: "Day stream", exact: true }),
-  ).toBeDisabled();
   await daily.click();
   await expect(daily).toBeEnabled();
   await page.reload();
@@ -113,10 +109,13 @@ test("feature switches default on and save independently across reloads", async 
   await expect(daily).toBeEnabled();
   await expect(bible).not.toBeChecked();
   await expect(daily).not.toBeChecked();
+  await expect(
+    page.getByRole("switch", { name: "Try Day Stream" }),
+  ).toBeDisabled();
 });
 
 for (const enabled of [undefined, true, false]) {
-  test(`Day stream stays unavailable with saved preference ${enabled}`, async ({
+  test(`Day Stream requires a fresh opt-in with legacy preference ${enabled}`, async ({
     page,
   }) => {
     const stored =
@@ -132,36 +131,26 @@ for (const enabled of [undefined, true, false]) {
       route.fulfill({ json: [] }),
     );
     await seedOutline(page, TREE, { kv: { "account-prefs": stored } });
-    await page.goto("/settings#daily");
+    await page.goto("/settings#experiments");
     const stream = page.getByRole("switch", {
-      name: "Day stream",
+      name: "Try Day Stream",
       exact: true,
     });
     // Route mounting uses the test deadline, not an assertion's 5s budget.
     await stream.waitFor({ state: "visible" });
+    await expect(stream).toBeEnabled();
+    await expect(stream).not.toBeChecked();
+    await stream.click();
     await expect(
-      page.getByRole("switch", { name: "Week strip", exact: true }),
+      page.getByRole("radio", { name: "Group", exact: true }),
     ).toBeEnabled();
-    await expect(stream).toBeDisabled();
-    await expect(stream).not.toBeChecked();
-    await expect(stream).toHaveAccessibleDescription(
-      /We're working to bring it back/,
-    );
-    await expect(
-      page.getByRole("radio", { name: "Fold", exact: true }),
-    ).toBeDisabled();
-    // Refreshes and reloads cannot restore a prior opt-in.
-    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.reload();
-    await stream.waitFor({ state: "visible" });
-    await expect(stream).toBeDisabled();
+    await expect(stream).toBeChecked();
+    await stream.click();
+    await expect(stream).toBeEnabled();
+    await page.reload();
+    await expect(stream).toBeEnabled();
     await expect(stream).not.toBeChecked();
-    await page.keyboard.press("ControlOrMeta+k");
-    await page.getByPlaceholder(/Search nodes and commands/).fill("Day stream");
-    await expect(
-      page.getByRole("option", { name: /Turn (on|off) Day stream/ }),
-    ).toHaveCount(0);
-    await page.keyboard.press("Escape");
     const prefs = await page.evaluate(() =>
       fetch("/api/kv?collection=account-prefs").then((r) => r.json()),
     );
@@ -294,6 +283,21 @@ test("Week start remains available while Daily is off and activates after migrat
   ).toHaveAttribute("aria-disabled", "true");
   await page.keyboard.press("Escape");
   release();
+  await expect(sunday).toBeChecked();
+  await expect(monday).toBeEnabled();
+  // A negative cursor would pass the sync barrier immediately even though it
+  // cannot identify a committed calendar change.
+  await page.route(
+    "**/api/daily/week-start",
+    (route) => route.fulfill({ json: { weekStart: "monday", seq: -1 } }),
+    { times: 1 },
+  );
+  await monday.click();
+  await expect(
+    page.getByText(
+      "Couldn’t confirm the first day of the week. Check your calendar and try again.",
+    ),
+  ).toBeVisible();
   await expect(sunday).toBeChecked();
   await expect(monday).toBeEnabled();
   await monday.click();
@@ -604,7 +608,7 @@ test("a failed save restores the previous switch and does not change the other f
   await bible.click();
   await expect(
     page.getByText(
-      "Couldn't save bible references. Your previous setting was restored.",
+      "Couldn’t save Bible references. Your previous setting is back.",
     ),
   ).toBeVisible();
   await expect(bible).toBeEnabled();
@@ -641,12 +645,12 @@ test("malformed preferences keep switches unavailable until a successful retry",
   await page.goto("/settings");
   const daily = page.getByRole("switch", { name: "Daily notes" });
   await expect(
-    page.getByText("Couldn't load your plugin settings.", { exact: false }),
+    page.getByText("Couldn’t load your plugin settings.", { exact: false }),
   ).toBeVisible({ timeout: 15000 });
   await expect(daily).toBeDisabled();
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(
-    page.getByText("Couldn't load your plugin settings.", { exact: true }),
+    page.getByText("Couldn’t load your plugin settings.", { exact: true }),
   ).toBeVisible();
   await expect(daily).toBeDisabled();
   invalid = false;

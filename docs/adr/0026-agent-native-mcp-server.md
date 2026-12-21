@@ -68,7 +68,10 @@ stays — every mainstream client still negotiates the 2025 era today, and `work
 **The tool schema is the validator ([ADR 0014](./0014-validate-the-worker-do-trust-boundary.md)'s rule,
 extended to tools).** Each tool's input contract is an Effect Schema; `tools/list` publishes
 `Schema.toJsonSchemaDocument(input)` and `tools/call` decodes against the same value, so the contract
-an agent reads and the gate its arguments pass can't drift. Tool-level refusals (protected node, mirror
+an agent reads and the gate its arguments pass can't drift. One exception: an input with no fields
+publishes `{"type":"object","properties":{}}`, because Effect exports an empty struct as "any non-null
+value" and MCP requires an object root (strict clients such as Kody reject the whole `tools/list`
+otherwise). Tool-level refusals (protected node, mirror
 cycle, missing id) and store faults surface as `isError` tool results — inside the protocol, where the
 agent can read and react to them, carrying their real reason. (Amended 2026-08-08: store faults
 originally collapsed to a bare `-32603` "so internals never leak", which hid a whole class of shard
@@ -89,6 +92,22 @@ wholesale: mirror content edits follow the true source, mirrors flatten and refu
 ([ADR 0022](./0022-node-mirrors.md)), deletes that would orphan mirrors are blocked (v1 protects), and
 the daily container's protection rules ([ADR 0015](./0015-protected-nodes.md)) are enforced
 server-side — an agent can't delete, blank, task-ify, or complete it.
+
+**Adds, edits, moves and deletes check the outline version.** A tool reads the outline in one DO call
+and saves in another, and agents send tool calls in parallel, so another save can land in between.
+A plan built from that stale read relinks the sibling chain from old pointers: two parallel
+`add_node` calls under one parent each named the same last child as their predecessor (a fan, ADR
+0009). These tools pass the outline snapshot's `seq` to `applyBatch` as `expectedSeq`.
+If the sequence changed, the DO returns `"stale"` before writing anything. Only that result lets
+`add_node`, `add_subtree`, `add_to_today`, `mirror_node`, `mirror_to_today` and `import_opml` re-read
+and re-plan up to four more times. Imports reuse the parsed document and recheck the destination.
+Mirrors recheck the source and cycle rules. Daily writes keep the requested
+date and read calendar sort keys after the snapshot so a newly visible sibling has a known date.
+A lost reply could mean the add already committed, so an RPC failure never triggers a retry.
+`update_node`, `move_nodes` and `delete_node` report the refusal and are never replayed. A repeated
+edit could overwrite newer text, and a repeated move could land somewhere the agent never chose.
+A stale delete could orphan a new child or leave a sibling pointing to a missing predecessor.
+Replanning that delete could remove children the agent never saw.
 
 **Amended by [ADR 0086](./0086-scoped-expiring-api-keys.md):** manually configured
 personal API keys can also authenticate MCP, with server-enforced read-only or
@@ -302,10 +321,13 @@ revocation cannot undo work already accepted by the outline DO.
 outline. `list_my_feedback` reads only the authenticated account's submissions,
 including exact reference lookup. `list_feedback` is discoverable and callable
 only by the existing Dotflowy admin policy, rechecked from the authenticated
-account on each request.
+account on each request. `complete_feedback` and `reopen_feedback` require both
+`admin.readFeedback` and the credential's `outline.write` permission.
 OAuth and API keys share these checks; discovery is never the authorization
-boundary. Feedback's kind-based membership gate, own history, and admin reads
+boundary. Feedback's kind-based membership gate, own history, and admin inbox operations
 are exempt from the blanket paid outline gate. New connection disclosures mention inbox access
 only for admins. No new scopes, grants or permission configuration are introduced.
 Persistence, retries and the bounded admin output are specified in
 [ADR 0087](./0087-membership-experience.md#agent-feedback-access).
+
+The three `show_*` reads can also open the live editor. [ADR 0101](./0101-embedded-outline.md) covers the separate outline-only session and app-only ticket renewal.

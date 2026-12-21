@@ -24,10 +24,9 @@ const TREE: SeedNode[] = [
 const editor = (page: Page) =>
   page.locator('li[data-node-id="edit"] .node-text');
 const suggestions = (page: Page) => page.locator(".typing-suggestions");
-const sheet = (page: Page) => page.locator(".lg-sheet");
-const sheetDialog = (page: Page) =>
-  page.locator("dialog[open].lg-sheet-dialog");
-const drawer = (page: Page) => page.locator(".typing-suggestions, .lg-sheet");
+const sheet = (page: Page) => page.locator(".menu-sheet");
+const sheetDialog = (page: Page) => page.locator(".menu-sheet[data-open]");
+const drawer = (page: Page) => page.locator(".typing-suggestions, .menu-sheet");
 const quickAdd = (page: Page) =>
   page.getByRole("dialog", { name: "Quick add", exact: true });
 
@@ -82,14 +81,8 @@ async function settleSheet(page: Page) {
     .toBe(true);
   // Wait for entry rather than making a locator scroll an animating sheet.
   await expect
-    .poll(() =>
-      sheet(page).evaluate((el) =>
-        Math.round(el.getBoundingClientRect().height),
-      ),
-    )
-    .toBe(
-      await page.evaluate(() => Math.round(visualViewport!.height * 0.516)),
-    );
+    .poll(() => sheet(page).evaluate((el) => el.getAnimations().length))
+    .toBe(0);
 }
 
 async function settleDrawer(page: Page) {
@@ -112,7 +105,9 @@ async function settleDrawer(page: Page) {
 
 async function swipeSheet(page: Page) {
   await settleSheet(page);
-  const handle = await sheet(page).locator(".lg-sheet-handle").boundingBox();
+  const handle = await sheet(page)
+    .locator('[data-slot="drawer-swipe-handle"]')
+    .boundingBox();
   const x = handle!.x + handle!.width / 2;
   const y = handle!.y + handle!.height / 2;
   const distance = Math.max(
@@ -198,6 +193,36 @@ test.describe("narrow-screen drawers", () => {
     await expect(drawer(page)).toHaveCount(0);
     await expect(editor(page)).toHaveText("/todo");
     await expect(editor(page)).toBeFocused();
+  });
+
+  test("commands extend behind the iPhone accessory but the selected row clears it", async ({
+    page,
+  }) => {
+    await load(page);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "userAgent", { value: "iPhone" });
+      Object.defineProperty(window, "outerWidth", { value: 402 });
+      Object.defineProperty(window, "outerHeight", { value: 874 });
+    });
+    await editor(page).tap();
+    await setVisualViewport(page, 384, 302);
+    await page.keyboard.type("/");
+    await expect(suggestions(page)).toHaveCSS("opacity", "1");
+    const bottom = () =>
+      suggestions(page).evaluate((el) => el.getBoundingClientRect().bottom);
+    // Synthetic Safari coordinates verify layout, not native WebKit painting.
+    await expect.poll(bottom).toBe(302 + 484);
+    await page.keyboard.press("ArrowUp");
+    const last = page.getByRole("option").last();
+    await expect(last).toHaveAttribute("aria-selected", "true");
+    await expect
+      .poll(() => last.evaluate((el) => el.getBoundingClientRect().bottom))
+      .toBeLessThanOrEqual(302 + 384);
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport, "scale", { value: 1.5 });
+      visualViewport!.dispatchEvent(new Event("resize"));
+    });
+    await expect.poll(bottom).toBe(302 + 384);
   });
 
   test("typing suggestions replace the toolbar, scroll options, and dismiss outside", async ({
@@ -435,19 +460,28 @@ test.describe("narrow-screen drawers", () => {
     // Safari's native outer pan in smaller bands is not modeled here.
     await setVisualViewport(page, 320, 31);
     await expect(suggestions(page)).toBeVisible();
+    await expect(page.getByTestId("week-calendar-month")).toBeHidden();
+    await settleDrawer(page);
     const caretVisible = () =>
       editor(page).evaluate((el) => {
         const range = window.getSelection()!.getRangeAt(0).cloneRange();
         range.collapse(false);
         const caret = range.getBoundingClientRect();
+        const top = el.closest(".outline-scroll")!.getBoundingClientRect().top;
         const bottom =
           document.querySelector(".typing-suggestions")?.getBoundingClientRect()
-            .top ?? 351;
+            .top ??
+          document.querySelector("[data-mobile-bar]")!.getBoundingClientRect()
+            .top;
         const hit = document.elementFromPoint(
           caret.left - 1,
           (caret.top + caret.bottom) / 2,
         );
-        return caret.top >= 31 && caret.bottom < bottom && el.contains(hit);
+        return (
+          caret.top >= Math.max(31, top) &&
+          caret.bottom < bottom &&
+          el.contains(hit)
+        );
       });
     await expect.poll(caretVisible).toBe(true);
     await expect(editor(page)).toBeFocused();
@@ -470,7 +504,10 @@ test.describe("narrow-screen drawers", () => {
     const beforeClose = await page
       .locator(".outline-scroll")
       .evaluate((el) => el.scrollTop);
+    expect(await caretVisible()).toBe(true);
     await page.keyboard.press("Escape");
+    await expect(suggestions(page)).toHaveCount(0);
+    await expect(editor(page)).toBeFocused();
     await expect.poll(caretVisible).toBe(true);
     expect(
       await page.locator(".outline-scroll").evaluate((el) => el.scrollTop),
@@ -574,8 +611,10 @@ test.describe("narrow-screen drawers", () => {
     );
     await expect(drawer(page)).toBeVisible();
     await expect(sheetDialog(page)).toBeVisible();
-    await expect(sheet(page).locator(".lg-sheet-handle")).toBeVisible();
-    await expect(sheetDialog(page).locator(".lg-modal-scrim")).toBeVisible();
+    await expect(
+      sheet(page).locator('[data-slot="drawer-swipe-handle"]'),
+    ).toBeVisible();
+    await expect(page.locator('[data-slot="drawer-overlay"]')).toBeVisible();
     await settleSheet(page);
     await page.getByRole("menuitem", { name: "Collapse all" }).tap();
     await expect(drawer(page)).toBeHidden();
@@ -741,9 +780,9 @@ test.describe("narrow-screen drawers", () => {
     await load(page);
     await page.getByRole("button", { name: /^More/ }).tap();
     await settleSheet(page);
-    await page.getByRole("menuitem", { name: /What's new/ }).tap();
+    await page.getByRole("menuitem", { name: /What’s new/ }).tap();
     await expect(drawer(page)).toBeHidden();
-    const changelog = page.getByRole("dialog", { name: "What's new" });
+    const changelog = page.getByRole("dialog", { name: "What’s new" });
     await expect(changelog).toBeVisible();
     await expect
       .poll(() =>
@@ -768,7 +807,8 @@ test.describe("narrow-screen drawers", () => {
     await load(page);
     await editor(page).tap();
     await page.keyboard.type("/");
-    await expect(drawer(page)).toBeVisible();
+    // Measure the touch origin after the option finishes sliding into place.
+    await settleDrawer(page);
     const scroll = page.locator(".typing-suggestions-scroll");
     await expect
       .poll(() => scroll.evaluate((el) => el.scrollHeight > el.clientHeight))
@@ -826,7 +866,7 @@ test.describe("narrow-screen drawers", () => {
     const trigger = page.getByRole("button", { name: /^More/ });
     await trigger.tap();
     await settleSheet(page);
-    const body = sheet(page).locator(".lg-sheet-content");
+    const body = sheet(page).locator(".menu-sheet-content");
     const box = (await body.boundingBox())!;
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.wheel(0, 90);
@@ -844,10 +884,10 @@ test.describe("narrow-screen drawers", () => {
     await page.mouse.wheel(0, -scrollDistance);
     await expect.poll(() => body.evaluate((el) => el.scrollTop)).toBe(0);
 
-    // The package owns handle dragging. Content scrolling must not drag the
+    // The Drawer owns handle dragging. Content scrolling must not drag the
     // sheet or activate a menu item; only the handle starts a pull.
     const handle = (await sheet(page)
-      .locator(".lg-sheet-handle")
+      .locator('[data-slot="drawer-swipe-handle"]')
       .boundingBox())!;
     const y = handle.y + handle.height / 2;
     const x = handle.x + handle.width / 2;
@@ -872,7 +912,7 @@ test.describe("narrow-screen drawers", () => {
     await expect
       .poll(async () => (await sheet(page).boundingBox())!.y)
       .toBeGreaterThan(top + 50);
-    await expect(sheetDialog(page).locator(".lg-modal-scrim")).not.toHaveCSS(
+    await expect(page.locator('[data-slot="drawer-overlay"]')).not.toHaveCSS(
       "opacity",
       "1",
     );
@@ -892,18 +932,10 @@ test.describe("narrow-screen drawers", () => {
       timestamp: start + 0.82,
     });
     await cdp.detach();
-    // Reversing must keep the sheet open. Release velocity may choose either
-    // supported detent; it must not strand the sheet between them.
-    await expect
-      .poll(() =>
-        sheet(page).evaluate((el) =>
-          [Math.round(innerHeight * 0.516), innerHeight - 67].includes(
-            Math.round(el.getBoundingClientRect().height),
-          ),
-        ),
-      )
-      .toBe(true);
-    await expect(sheetDialog(page).locator(".lg-modal-scrim")).toHaveCSS(
+    // Reversing must keep the sheet open and return it to rest, not strand
+    // it partway down.
+    await settleSheet(page);
+    await expect(page.locator('[data-slot="drawer-overlay"]')).toHaveCSS(
       "opacity",
       "1",
     );
@@ -939,45 +971,26 @@ test.describe("narrow-screen drawers", () => {
     await expect(drawer(page)).toBeHidden();
   });
 
-  test("sheets follow keyboard viewport changes without losing the expanded detent", async ({
+  test("a sheet with a text field stays above a docked keyboard", async ({
     page,
   }) => {
     await load(page);
-    await page.getByRole("button", { name: "More", exact: true }).tap();
+    await page.getByRole("button", { name: "Search", exact: true }).tap();
+    const find = page.getByRole("combobox", { name: "Find nodes and actions" });
+    await expect(find).toBeFocused();
     await settleSheet(page);
-    const handle = (await sheet(page)
-      .locator(".lg-sheet-handle")
-      .boundingBox())!;
-    await page.mouse.move(handle.x + handle.width / 2, handle.y + 15);
-    await page.mouse.down();
-    await page.mouse.move(handle.x + handle.width / 2, handle.y - 350, {
-      steps: 12,
-    });
-    await page.mouse.up();
-    await expect
-      .poll(() =>
-        sheet(page).evaluate((el) =>
-          Math.round(el.getBoundingClientRect().top),
-        ),
-      )
-      .toBe(67);
-    await setVisualViewport(page, 420, 67);
+    await setVisualViewport(page, 420, 0);
     await expect
       .poll(() =>
         sheet(page).evaluate((el) => {
           const box = el.getBoundingClientRect();
-          return box.top >= 67 && box.bottom <= 487 && box.height > 300;
+          return box.top >= 0 && box.bottom <= 420.5 && box.height > 200;
         }),
       )
       .toBe(true);
+    await expect(find).toBeInViewport();
     await setVisualViewport(page, 844, 0);
-    await expect
-      .poll(() =>
-        sheet(page).evaluate((el) =>
-          Math.round(el.getBoundingClientRect().top),
-        ),
-      )
-      .toBe(67);
+    await settleSheet(page);
     await page.keyboard.press("Escape");
     await expect(sheetDialog(page)).toHaveCount(0);
   });
@@ -1036,18 +1049,11 @@ test.describe("narrow-screen drawers", () => {
     await page.getByTestId("week-calendar-month").tap();
     await expect(drawer(page)).toBeVisible();
     await settleSheet(page);
-    // A short calendar leaves blank content below its controls. That space,
-    // like the controls themselves, must not start a sheet drag.
-    const content = sheet(page).locator(".lg-sheet-content");
+    // Dragging the calendar's content must not start a sheet drag.
+    const content = sheet(page).locator(".menu-sheet-content");
     const box = (await content.boundingBox())!;
     const x = box.x + box.width / 2;
-    const y = box.y + box.height - 48;
-    expect(
-      await page.evaluate(
-        ({ x, y }) => document.elementFromPoint(x, y)?.className,
-        { x, y },
-      ),
-    ).toBe("lg-sheet-content");
+    const y = box.y + box.height / 2;
     const top = (await sheet(page).boundingBox())!.y;
     await page.mouse.move(x, y);
     await page.mouse.down();
@@ -1130,7 +1136,7 @@ test("keyboard opening App focuses its first item and supports immediate arrows"
   await expect(items.last()).toBeInViewport();
   expect(
     await sheet(page)
-      .locator(".lg-sheet-content")
+      .locator(".menu-sheet-content")
       .evaluate((el) => el.scrollTop),
   ).toBeGreaterThan(0);
   await page.keyboard.press("ArrowDown");

@@ -1,6 +1,7 @@
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo } from "react";
 
+import { ActionButton } from "@/components/ui/action-button";
 import { CloseIcon, FilterIcon, PinIcon, SearchIcon } from "@/lib/icons";
 import { cn } from "@/lib/utils";
 
@@ -14,22 +15,18 @@ import { trueSourceOf } from "../data/tree";
 import { useTree } from "../data/useTree";
 import { buildViewFilter, composeHidden } from "../plugins/registry";
 import { openNodeSwitcher } from "./node-switcher-opener";
+import { filterTermLabel } from "./query-filter-chips";
 import {
-  addTermToFilter,
   bindQueryFilterNav,
   openFilterInput,
   writeQuery,
 } from "./query-filter-nav";
 import { useShowCompleted } from "./show-completed-provider";
 import { Button } from "./ui/button";
-import { Kbd } from "./ui/kbd";
 
 // The `?q=` filter is CORE chrome (the query grammar, ADR 0047 §6). Find is the
 // only search box; this file owns the applied-filter pill, the route hook, and
-// the empty-filter recovery. The tags plugin only contributes a `#tag` term on
-// chip click (Seam B, via {@link addTermToFilter}). Re-exported here so this
-// file is the single filter surface.
-export { addTermToFilter };
+// the empty-filter recovery. Inline tags use toggleTagFilter in query-filter-nav.
 
 /** Mounted only for an empty filter: full-index recovery reads never subscribe
  * the nonempty editor to unrelated keystrokes. Counts are undimmed render paths
@@ -78,67 +75,68 @@ export function QueryFilterEmptyState({ viewCtx }: { viewCtx: ViewContext }) {
       ? index.byId.get(trueSourceOf(index, root.id))
       : root;
   const title = flattenInline(titleNode?.text ?? "").trim() || "Untitled";
-  const hasRecovery = recovery.completed > 0 || recovery.removals.length > 0;
+  const home = viewCtx.rootId === null;
 
   return (
     <section
-      className="outline-empty flex max-w-md flex-col gap-4"
+      className="mx-auto flex max-w-sm flex-col items-center gap-4 py-12 text-center"
       aria-label="No filter matches"
     >
-      <div className="flex flex-col gap-2">
-        <h2 className="text-base font-medium text-foreground">
-          {viewCtx.rootId === null ? "No matches" : `No matches in ${title}`}
-        </h2>
-        <p className="break-words">
-          Nothing here matches &quot;{query}&quot;. Find looks through your
-          whole outline.
-        </p>
-      </div>
-      <Button
-        aria-label="Find everywhere"
-        className="min-h-11 w-full md:w-fit"
-        onClick={() => openNodeSwitcher({ query })}
+      <span
+        aria-hidden
+        className="grid size-12 place-items-center rounded-full bg-muted text-muted-foreground"
       >
-        <SearchIcon data-icon="inline-start" />
-        Find everywhere
-        <Kbd className="ml-2 max-md:hidden">⌘K</Kbd>
-      </Button>
-      <div className="flex flex-col gap-1">
-        <p className="mb-1">
-          {hasRecovery ? "Or change this filter" : "Or start over"}
-        </p>
+        <FilterIcon className="size-5" />
+      </span>
+      <h2 className="max-w-full text-lg font-semibold text-balance wrap-anywhere">
+        {home ? "No matches" : `No matches in ${title}`}
+      </h2>
+      <div className="flex max-w-full flex-col items-center gap-2 empty:hidden">
         {recovery.completed > 0 && (
           <Button
-            variant="ghost"
-            className="min-h-11 w-full justify-between gap-4"
+            variant="outline"
+            appearance="roomy"
+            className="h-10 gap-3 [@media(pointer:coarse)]:min-h-11"
             onClick={() => setShowCompleted(true)}
           >
             <span>Show completed</span>
-            <span className="text-muted-foreground tabular-nums">
-              {recovery.completed}
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {recovery.completed}{" "}
+              {recovery.completed === 1 ? "match" : "matches"}
             </span>
           </Button>
         )}
         {recovery.removals.map(({ term, next, matches, position }) => (
           <Button
             key={position}
-            variant="ghost"
-            className="min-h-11 w-full justify-between gap-4"
+            variant="outline"
+            appearance="roomy"
+            className="h-10 max-w-full gap-3 [@media(pointer:coarse)]:min-h-11"
             onClick={() => writeQuery(next)}
           >
-            <span className="truncate">Remove &quot;{term}&quot;</span>
-            <span className="text-muted-foreground tabular-nums">
-              {matches}
+            <span className="truncate">Remove “{filterTermLabel(term)}”</span>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              {matches} {matches === 1 ? "match" : "matches"}
             </span>
           </Button>
         ))}
+      </div>
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button
+          appearance="roomy"
+          className="h-10 [@media(pointer:coarse)]:min-h-11"
+          onClick={() => openNodeSwitcher({ query })}
+        >
+          <SearchIcon data-icon="inline-start" />
+          {home ? "Edit search" : "Find everywhere"}
+        </Button>
         <Button
           variant="ghost"
-          className="min-h-11 w-full justify-between gap-4"
+          appearance="quiet"
+          className="h-10 [@media(pointer:coarse)]:min-h-11"
           onClick={() => writeQuery("")}
         >
-          <span>Clear filter</span>
-          <span className="text-muted-foreground">Show everything</span>
+          Clear filter
         </Button>
       </div>
     </section>
@@ -147,7 +145,7 @@ export function QueryFilterEmptyState({ viewCtx }: { viewCtx: ViewContext }) {
 
 /** The `?q=` filter state + route writers. Reads route state directly (no bridge
  *  needed) and owns the window-level Escape clear. */
-export function useQueryFilter() {
+function useQueryFilter() {
   const params = useParams({ strict: false });
   const rootId = params.nodeId ?? null;
   const navigate = useNavigate();
@@ -224,8 +222,7 @@ export function QueryFilterBar() {
       aria-label="Filter"
       className="flex max-w-full min-w-0 items-center gap-0.5 rounded-full bg-muted py-0.5 pr-1 pl-1 text-sm"
     >
-      <button
-        type="button"
+      <ActionButton
         data-filter-pill=""
         onClick={() => openFilterInput()}
         aria-label={`Edit filter ${rawQuery} in ${place}`}
@@ -234,7 +231,7 @@ export function QueryFilterBar() {
         <FilterIcon className="size-3.5 shrink-0" />
         <span className="truncate">{rawQuery}</span>
         <span className="shrink-0 text-muted-foreground">in {place}</span>
-      </button>
+      </ActionButton>
       <Button
         type="button"
         variant="ghost"
@@ -242,10 +239,8 @@ export function QueryFilterBar() {
         onClick={() => toggleSavedQuery(rawQuery)}
         aria-label={isSaved ? "Unsave filter" : "Save filter"}
         aria-pressed={isSaved}
-        className={cn(
-          "rounded-full max-sm:size-11",
-          isSaved ? "text-primary" : "text-muted-foreground",
-        )}
+        appearance="muted"
+        className="max-sm:size-11"
       >
         <PinIcon className={cn(isSaved && "fill-current")} />
       </Button>
@@ -255,7 +250,8 @@ export function QueryFilterBar() {
         size="icon-xs"
         onClick={clear}
         aria-label="Clear filter"
-        className="rounded-full text-muted-foreground max-sm:size-11"
+        appearance="muted"
+        className="max-sm:size-11"
       >
         <CloseIcon />
       </Button>

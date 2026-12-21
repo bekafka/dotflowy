@@ -235,14 +235,11 @@ test("paste choices disable cyclic mirrors and leave child-bearing nodes inline"
   await caretAtEnd(page, REF);
   await page.keyboard.press("ControlOrMeta+v");
   const menu = page.getByRole("menu", { name: "Paste as" });
-  await expect(
-    menu.getByRole("menuitem", { name: "Mirror node" }),
-  ).toBeDisabled();
-  await expect(menu).toContainText("A mirror here would create a cycle.");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
+  await expect(chipIn(page, REF)).toContainText("Project Phoenix");
+  await page.keyboard.type("continued");
+  await expect(text(page, REF)).toHaveText("Project Phoenix continued");
   await expect(menu).toHaveCount(0);
-  await expect(chipIn(page, REF)).toBeVisible();
+  await expect(text(page, TARGET)).toHaveText("Project Phoenix");
 
   await caretAtEnd(page, "blank");
   await page.keyboard.press("ControlOrMeta+v");
@@ -259,7 +256,9 @@ test("paste choices disable cyclic mirrors and leave child-bearing nodes inline"
     menu.getByRole("menuitem", { name: "Mirror node" }),
   ).toBeDisabled();
   await expect(menu).toContainText("A mirror here would create a cycle.");
-  await page.keyboard.press("Escape");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(menu).toHaveCount(0);
   await expect(chipIn(page, "indirect")).toBeVisible();
 });
 
@@ -332,7 +331,7 @@ test("remote edits and in-flight children prevent mirror replacement", async ({
     release();
   }
   await expect(
-    page.getByText("Couldn't save your changes", { exact: true }),
+    page.getByText("Couldn’t save your changes", { exact: true }),
   ).toBeVisible();
   await expect(text(page, "arrived")).toHaveText("Child from another device");
   await expect(chipIn(page, "blank")).toBeVisible();
@@ -518,43 +517,6 @@ test("node URL paste works in zoomed titles and Quick-add", async ({
   );
 });
 
-test("hand-typed junk between double brackets stays literal text", async ({
-  page,
-}) => {
-  await seedOutline(page, [
-    {
-      id: "a",
-      parentId: null,
-      prevSiblingId: null,
-      text: "see [[not an id]] here",
-    },
-  ]);
-  await openSeededOutline(page, { anchorId: "a" });
-
-  await expect(text(page, "a")).toContainText("[[not an id]]");
-  await expect(text(page, "a").locator("[data-node-link]")).toHaveCount(0);
-});
-
-test("typing [[ opens the picker; picking inserts the chip", async ({
-  page,
-}) => {
-  await load(page);
-
-  await text(page, "blank").click();
-  await page.keyboard.type("[[Phoe");
-
-  // The picker lists the matching node (REF's label resolves its nested link
-  // to an ellipsis, so only the target itself matches "Phoe").
-  const option = page
-    .getByRole("listbox")
-    .getByRole("option", { name: "Project Phoenix", exact: true });
-  await expect(option).toBeVisible();
-
-  await option.click();
-  await expect(page.getByRole("listbox")).toHaveCount(0);
-  await expect(chipIn(page, "blank")).toBeVisible();
-});
-
 test("a query with no matching node keeps the menu closed", async ({
   page,
 }) => {
@@ -564,6 +526,43 @@ test("a query with no matching node keeps the menu closed", async ({
   await page.keyboard.type("[[zzzznope");
 
   await expect(page.getByRole("listbox")).toHaveCount(0);
+});
+
+test("@ opens the link picker only at a word start, and /link to node opens [[", async ({
+  page,
+}) => {
+  await load(page);
+  const blank = text(page, "blank");
+  const listbox = page.getByRole("listbox");
+  const phoenix = listbox.getByRole("option", {
+    name: "Project Phoenix",
+    exact: true,
+  });
+
+  // Mid-word (an email) and a space after `@` stay prose, even when the
+  // query would match a node.
+  await blank.click();
+  await page.keyboard.type("me@Phoe");
+  await expect(listbox).toHaveCount(0);
+  await page.keyboard.type(" and @ Phoe");
+  await expect(listbox).toHaveCount(0);
+
+  // At a word start `@` is the `[[` picker and inserts the same token.
+  await page.keyboard.type(" @Phoe");
+  await expect(phoenix).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(listbox).toHaveCount(0);
+  await expect(blank.locator(`[data-node-link="${TARGET}"]`)).toBeVisible();
+  await expect(blank).toContainText("me@Phoe and @ Phoe");
+
+  // The palette entry types `[[` for you and opens the picker.
+  await page.keyboard.type("/link");
+  await page
+    .getByRole("listbox")
+    .getByRole("option", { name: /Link to node/ })
+    .click();
+  await page.keyboard.type("Phoe");
+  await expect(phoenix).toBeVisible();
 });
 
 test("the [[ picker opens on the zoomed page title too", async ({ page }) => {

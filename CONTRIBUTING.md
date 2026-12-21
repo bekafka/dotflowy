@@ -1,11 +1,12 @@
 # Contributing to Dotflowy
 
 Thanks for hacking on Dotflowy. This is the practical "get it running and ship a
-change" guide. Two companion docs go deeper:
+change" guide. Companion docs go deeper:
 
 - **[`README.md`](./README.md)** — what Dotflowy is, at a glance. Read it
   first, then **[`docs/architecture.md`](./docs/architecture.md)** for the data
   model, the sync design, and the project layout.
+- **[App design](./DESIGN.md)** covers shared controls, themes and what to check on phones and desktop.
 - **[`AGENTS.md`](./AGENTS.md)** (symlinked as `CLAUDE.md`) — always-on
   identity, guardrails, and pointers. Task landmines live in the doc each
   pointer names.
@@ -37,8 +38,8 @@ production (`SIGNUP_OPEN` in `wrangler.jsonc`). Set `SIGNUP_OPEN=false` in
 
 ### Worktrees provision themselves
 
-Worktrees skip the two commands above. Both supported agent harnesses run
-`scripts/bootstrap.ts` when they create one, which copies the entries listed in
+Claude Code and Superset run `scripts/bootstrap.ts` when they create a worktree.
+It copies the entries listed in
 `.worktreeinclude` (e.g. `.dev.vars`, `.codegraph`) from the base repo, then
 runs `bun install` and `bun run setup`. A fresh worktree can run `typecheck`,
 `lint`, and `test` immediately.
@@ -46,10 +47,7 @@ runs `bun install` and `bun run setup`. A fresh worktree can run `typecheck`,
 - **Claude Code** (`claude --worktree`, or an agent running with
   `isolation: "worktree"`) — the `WorktreeCreate` hook
   (`.claude/hooks/create-worktree.ts`, wired up in `.claude/settings.json`).
-- **Codex app** — the `[setup] script` in `.codex/environments/environment.toml`,
-  which the app runs when it creates a worktree for a task. Committed, so it
-  applies to every clone. Codex CLI has no worktree lifecycle at all; run
-  `bun run bootstrap` yourself after `git worktree add`.
+- **Superset** runs `.superset/setup.sh` through `.superset/config.json`.
 
 Anywhere else — a plain clone included — `bun run bootstrap` does the same
 three steps by hand. It's idempotent, and it never overwrites a file the
@@ -175,10 +173,10 @@ approved owner-only exception; Amp enablement and deployment remain separate.
 The MCP endpoint (`/mcp`) is OAuth-gated. `bun run cf:dev` and `bun run dev:api`
 keep Wrangler's upstream URL and request `Origin` on localhost, so auth and
 discovery work without a `BETTER_AUTH_URL` override. When invoking Wrangler
-directly, use the same local routing flags and blank the production Sentry DSN:
+directly, use the same local routing flags:
 
 ```sh
-bunx wrangler dev --port 8787 --local-upstream localhost:8787 --upstream-protocol http --var SENTRY_DSN:
+bunx wrangler dev --port 8787 --local-upstream localhost:8787 --upstream-protocol http
 ```
 
 Without these flags, Wrangler simulates the production custom domain over HTTP,
@@ -259,7 +257,7 @@ Code generation needs only an internal reason/comment, not an account or
 in-app report. History shows creation/expiry dates, use status, redeemer and
 redemption time. Codes are single-use, claimable for 90 days, shown once and
 stored hash-only. Send them privately: the first verified account to redeem
-one in Settings, Plan & billing claims it. No email is sent implicitly.
+one at `/redeem` claims it. Send the redemption link with the code. No email is sent implicitly.
 Free gifts never create a subscription or renew; ordinary
 monthly/yearly Pro subscriptions retain their plan with renewal moved beyond
 verified coverage, and existing cancellations stay canceled. Apply migration
@@ -344,12 +342,13 @@ your work; a later pruning pass decides which ones stay. These rules adapt Kent 
 
 ### Pick the lightest flavor that can falsify the behavior
 
-| Flavor                              | Use it for                                                                                                                 | Command            |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| Unit, `*.test.ts` beside its module | Pure logic: `tree.ts`, parsers, tokens, the Worker planners and schemas.                                                   | `bun run test`     |
-| Worker, `worker/*-real.test.ts`     | The bundled Worker and its Durable Objects under Miniflare, with no browser: HTTP, auth, and storage together.             | `bun run test`     |
-| CLI, `cli/test/`                    | The built executable against loopback fixtures.                                                                            | `bun run test:cli` |
-| Playwright, `e2e/*.spec.ts`         | A few user-critical journeys, and behavior only a real browser shows: caret, contentEditable, layout, the collection path. | `bun run test:e2e` |
+| Flavor                              | Use it for                                                                                                                 | Command                 |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| Unit, `*.test.ts` beside its module | Pure logic: `tree.ts`, parsers, tokens, the Worker planners and schemas.                                                   | `bun run test`          |
+| Worker, `worker/*-real.test.ts`     | The bundled Worker and its Durable Objects under Miniflare, with no browser: HTTP, auth, and storage together.             | `bun run test`          |
+| CLI, `cli/test/`                    | The built executable against loopback fixtures.                                                                            | `bun run test:cli`      |
+| Contract, `contract/`               | The built CLI against the real Worker MCP handler, including search pagination and moves with a lost reply.                | `bun run test:contract` |
+| Playwright, `e2e/*.spec.ts`         | A few user-critical journeys, and behavior only a real browser shows: caret, contentEditable, layout, the collection path. | `bun run test:e2e`      |
 
 Unit tests reach pure functions; the DOM path belongs to Playwright, because a
 mocked DOM proves only the mock. When an e2e case is really exercising a parser
@@ -387,7 +386,7 @@ browser.
   only when no accessible one exists. Press `ControlOrMeta+…`, never a bare
   `Meta+`.
 - Wait on state (`expect(...)` retries, `expect.poll`), never on a fixed
-  `waitForTimeout`.
+  `waitForTimeout`. CI warns on new `waitForTimeout` and `Bun.sleep` calls in tests.
 - A full `goto` or `reload` completes before the lazy editor and initial sync.
   For a seeded outline, use `openSeededOutline` for navigation, or explicitly wait
   for a surviving editor/title anchor after `reload`, **then** assert saved
@@ -410,11 +409,13 @@ browser.
   shards but cannot drop a test. To refresh them, download a green run's
   reports with `gh run download <run-id> -D <dir>` and run
   `bun scripts/e2e-shards.ts record <dir>`. Per-test JSON timing reports
-  are uploaded on every run. Require `quality` in branch rules before relying
-  on it instead of a full local browser run.
+  are uploaded on every run. Deployment requires `quality` to succeed before
+  preparing a release, even when the source push bypassed local hooks.
   PRs run CI directly; `main` uses deployment's exact-commit call, not a second
   standalone CI run. New PR revisions cancel superseded CI and CLI runs;
-  production validation and exact-candidate dispatches are not canceled this way.
+  production quality steps check `main` at startup and every 20 seconds while
+  running. A newer SHA fails the stale lane so the queued run can take over.
+  This never cancels the production workflow or its release and migration steps.
   The full app run includes the editor performance cases; use `bun run test:perf`
   for focused local iteration, not a duplicate CI run.
   `bun run test:e2e:app` is the app-only run;
@@ -492,53 +493,72 @@ description lists what you deleted, consolidated, and kept (each deletion names
 the rule it broke; each kept test that looks borderline says why it stays), and
 the gates are green. Line reduction is not a completion criterion.
 
-## Before you open a PR
+## Before you ship or open a PR
 
-Run these nonbrowser checks and the affected browser specs locally. CI owns the
-full browser regression once its `quality` job is required and green on the PR.
-Until then, also run `bun run test:e2e:serial` locally. A green required full CI
-run replaces the duplicate full local run, not focused checks or visual review.
+Run the tests and browser specs for the behavior you changed. Inspect visible
+changes. Keep staged formatting and linting on commit. After integrating the
+latest `main`, push from a clean checkout of the exact outgoing commit. Husky
+compares it with the remote tip, checks changesets, and runs relevant typechecks,
+Effect diagnostics and affected tests. A topic push leaves these to PR checks.
+GitHub runs the full suite before deployment. A push can succeed while the
+release fails. Check the production workflow before calling a change live.
+
+Use these commands for focused checks and to reproduce CI failures:
 
 ```sh
-bun run fmt:check       # oxfmt
-bun run lint            # oxlint over src + worker + CLI source, tests, and scripts
-bun run typecheck       # tsrs over the app (DOM libs)
-bun run typecheck:worker # tsrs over worker/ (workers-types)
-bun run typecheck:test  # tsrs over the unit tests (bun types)
-bun run typecheck:e2e   # tsrs over app Playwright specs and fixtures, no browser
+bun run fmt:check       # Bun formatter with .oxfmtrc.json
+bun run lint            # Bun lint over src, worker, contracts and CLI
+bun run typecheck       # app (DOM libs)
+bun run typecheck:worker # worker/ (workers-types)
+bun run typecheck:test  # unit tests (Bun types)
+bun run typecheck:e2e   # app Playwright specs and fixtures, no browser
 bun run check:effect    # errors-only Effect diagnostics (install CLI deps first)
 bun run test            # bun test — unit tests plus the Miniflare Worker suite (src + worker/)
-bun test scripts/release.test.ts scripts/shortcut.test.ts scripts/heavy-lane.test.ts
-bun run check:docs
+bun test scripts/pre-push.test.ts scripts/release.test.ts scripts/shortcut.test.ts scripts/heavy-lane.test.ts
+bun run check:docs      # doc links, skill names and descriptions, Claude skill links
 bun run check:e2e-lanes # every app browser test runs in exactly one CI lane
 bunx changeset          # describe your change for the changelog (see below)
 bun run check:changeset # verify the committed branch carries that decision
 ```
 
-The root, landing, and CLI packages pin standalone `tsrs` to
-`0.25.0-ts7.1.0-beta`, which bundles the TypeScript **7.1 beta** checker. They
-use its default mode, not `--fast`, and keep their separate compiler programs.
-The CLI build also uses tsrs to emit JavaScript. The `typescript` dependencies
-remain available for editor and tool integrations; they do not choose the
-checker used by these scripts. Oxlint stays independent at 1.83.0 with the same
-rules and no type-aware mode.
+CI and orb setup read the Bun version from the root `package.json`. Each
+typecheck uses `bun check -i` with its own tsconfig and ignored incremental
+cache. Pass `--force` to recheck every file. The CLI uses `bun build --check`
+to emit separate JavaScript modules for Node. Editors and other tools can still use `typescript`.
 
-`check:effect` runs the pinned Effect language service separately from tsrs,
+`bun run fmt` formats files with Bun. The pre-commit hook uses `lint-staged`
+to keep unstaged edits out of partially staged files. The required `bun run lint`
+runs `bun lint --no-script` with `.oxlintrc.json` and Outtrue’s recommended preset.
+Shared controls live in [the UI index](src/components/ui/INDEX.md). Plugins
+consume the subset exported by `src/plugins/kit.ts`.
+
+`bun run lint:promises [base]` reports floating promises as warnings using
+`bun lint --no-script --type-aware`. `--no-script` bypasses the root `lint` script.
+Install CLI dependencies as below for CLI changes.
+It checks whole JS/TS files in the normal lint paths changed since the merge
+base with `origin/main` (or the supplied ref), including staged, unstaged and
+non-ignored untracked files. Use `HEAD` for local edits only. Git and tool
+failures exit nonzero locally. CI times the report against the PR base SHA or,
+for direct pushes, the previous `deploy/validated-source` checkpoint. The
+report never blocks deployment.
+
+Findings can predate the diff. Check who handles rejection and whether the
+caller depends on completion. Note confirmed defects and intentional exceptions
+in review before considering a gate. Don't add `void` just to silence a warning.
+
+`check:effect` runs the pinned Effect language service separately from `bun check`,
 without modifying installed tools. It catches valid TypeScript that fails to
 run an Effect, including a discarded call or `yield` where `yield*` is needed.
 CI runs it against the app, Worker, and unit and CLI test programs; warnings
 and style suggestions are not gating. To run it locally, first install CLI deps
-with `bun install --cwd cli --frozen-lockfile`; the first run downloads the
-diagnostic binary into Bun's cache.
+with `bun install --cwd cli --frozen-lockfile`. The root frozen install supplies
+both the diagnostic binary and Effect's source and examples.
 
-The adoption checks on Linux x64 matched project-owned file membership and
-deliberate-error diagnostics against the previous compilers for all seven
-programs (app, Worker, unit tests, e2e, landing, CLI source, and CLI tests).
-Both compilers reject the probes, but tsrs returns exit code 2 where the previous
-TypeScript 7 compiler returned 1. Treat any nonzero status as failure. This is
-bounded diagnostic coverage, not exhaustive TypeScript compatibility. macOS
-and Windows execution still need the existing CLI CI matrix; local Linux
-builds do not establish compatibility on those platforms.
+When changing checkers, compare project-owned file membership and introduce a
+deliberate type error in each program (app, Worker, unit tests, e2e, landing,
+CLI source and CLI tests). Check that a warm cache catches the error and
+clears it after the fix. Treat any nonzero status as failure. The CLI matrix
+also checks the built package on Linux and Windows with Node 22 and 24.
 
 Then **run the app**: before calling an observable change done, drive it in
 `bun run cf:dev` — or exercise it through an e2e spec — and confirm the
@@ -555,7 +575,25 @@ Linux WebKit does not reproduce the iPhone keyboard or safe-area behavior.
 
 ### Focused Effect feedback
 
-When changing Effect code, capture advisory diagnostics before editing and rerun the same scope afterward. Keep the errors-only `bun run check:effect` gate; the advisory scan exposes warnings and suggestions for review without making them failures.
+After `bun install --frozen-lockfile`, run `root=$(bun run effect:src)` and read `"$root/AGENTS.md"`. Follow its links into `ai-docs/src/` and check the implementation in `src/` under that same root. For example, `src/http/HttpClient.ts` marks APIs unstable and `ai-docs/src/50_http-client/10_basics.ts` shows the public import from `effect/http`. See [ADR 0040](./docs/adr/0040-effect-source-via-opensrc.md) for release-matched upstream tests.
+
+`bun run effect:review --file src/data/effect-bridge.ts` prints JSON from the same locked `@effect/tsgo` and plugin configuration as CI. It includes warnings and suggestions for review. Only errors fail the check.
+
+To try the checker without editing application code, run this disposable example from the repository root. The first scan should report `floatingEffect` and exit 1 because the log never runs. The second should exit 0 after `yield*` runs the log.
+
+```sh
+(
+  mkdir -p .amp/in/orb-backup || exit 1
+  dir=$(mktemp -d .amp/in/orb-backup/effect-review.XXXXXX) || exit 1
+  trap 'rm -f "$dir/example.ts"; rmdir "$dir"' EXIT
+  for prefix in '' 'yield* '; do
+    printf 'import { Effect } from "effect";\nexport const save = Effect.gen(function* () {\n  %sEffect.log("saved");\n});\n' "$prefix" > "$dir/example.ts"
+    status_code=0
+    bun run effect:review --file "$dir/example.ts" || status_code=$?
+    echo "exit=$status_code"
+  done
+)
+```
 
 From the repository root, set `target` to the source file you will change and run this block with `phase=before`. After editing, run it again with `phase=after`, keeping the target and plugin options unchanged. Use a task-specific output directory so another task's captures stay intact. If you already edited without a baseline, say that the before capture is unavailable rather than claiming a before/after improvement.
 
@@ -565,18 +603,16 @@ target=src/data/effect-bridge.ts
 out=.amp/in/orb-backup/effect-review
 mkdir -p "$out"
 exit_code=0
-bun scripts/heavy-lane.ts bunx --package @effect/tsgo@0.70.0 \
-  effect-tsgo diagnostics --file "$target" --format json --list-files \
-  --lspconfig '{"name":"@effect/language-service","diagnostics":true}' \
+bun run effect:review --file "$target" \
   > "$out/$phase.json" 2> "$out/$phase.stderr" || exit_code=$?
 printf '%s\n' "$exit_code" > "$out/$phase.exit"
 printf 'Effect diagnostics exit=%s; output=%s\n' "$exit_code" "$out/$phase.json"
 ```
 
-Keep the CLI version and inline plugin options aligned with `scripts/check-effect.ts`. Our tsconfigs do not enable the plugin, so omitting `--lspconfig` can skip checking. Omitting `--severity error` exposes all enabled severities, not rules that are off by default. Leave `--strict` off: warnings remain advisory, while Effect errors still return a nonzero status. The `.exit` file records that status even though the block continues so you can inspect the result; read `.stderr` if execution fails or JSON is missing.
+The `.exit` file records the status even though the block continues. Read `.stderr` if execution fails or JSON is missing. Run `bun run effect-tsgo --version` to identify the tool. Use exactly one scope per scan.
 
 - **Check coverage first.** Read `summary.filesChecked`, `totalFiles`, and `filesWithoutPlugin`, then the `files` list and its detected/supported Effect versions. Confirm the intended files were checked with a supported version and no plugin skips. A zero exit status alone is insufficient.
-- **Choose the owning program.** `--file` checks that file, not every dependency or consumer. For test files, shared changes, or program-specific types, replace `--file "$target"` with `--project tsconfig.test.json`, `--project worker/tsconfig.json`, or the other owning tsconfig, then inspect findings on the touched paths. Combining `--file` and `--project` adds the project's files; it does not filter to the file. The regular gate covers app, Worker, unit tests, and CLI source/tests. Use an owning project or a focused file scan for Effect code elsewhere, such as e2e or standalone scripts, and confirm membership rather than assuming coverage.
+- **Choose the owning program.** `--file` checks only that file. For test files, shared changes or program-specific types, run `bun run effect:review --project tsconfig.test.json` or substitute the owning tsconfig. Inspect findings on touched paths and affected consumers. The regular gate covers app, Worker, unit tests and CLI source/tests. Scan other Effect code, such as e2e or standalone scripts, separately.
 - **Compare findings, not offsets.** Compare before/after entries by file, rule `name`, and `message`; line numbers can move. Inspect new or changed findings on touched paths, including shared consumers when applicable. Prioritize schema acceptance, error-channel specificity, and runtime/lifetime boundaries. Suggestions about spelling or unstable APIs are not proof of a bug. Check the surrounding contract before changing an intentional throw adapter, `waitUntil` boundary, or guarded sync decoder; record why retained findings are acceptable. JSON provides source ranges and explanations, not automatic edits.
 - **Close the loop.** Run `bun run check:effect`, the affected ordinary typechecks, and behavioral tests for the change. Report the scope and tool version, before/after findings and exit statuses, which checks passed or failed, retained findings with reasons, coverage gaps, and the next action (or none). Separate checks you ran from checks you could not run. Diagnostics mode emits only Effect findings, not ordinary TypeScript errors; a clean scan does not establish persistence, cancellation, concurrency, authorization, or product behavior. Those still need tests and review.
 
@@ -675,23 +711,25 @@ discarding the zero-timestamp stress case.
 
 Rules of thumb:
 
-- **Every PR carries a changeset.** `bunx changeset` writes a fragment saying what
+- **Every direct push to main or PR carries a new changeset.** `bunx changeset` writes a fragment saying what
   changed and how loudly — `major` when a reader has to _do_ something, `minor` for
-  a new capability, `patch` for a fix. If the PR isn't news (a `chore:`, a refactor),
+  a new capability, `patch` for a fix. If the change isn't news (a `chore:`, a refactor),
   say so with `bunx changeset --empty`. Commit the fragment, then run
-  `bun run check:changeset`; its comparison reads committed history. CI runs the
-  same command. Releases are cut with `bun run release` — **never
+  `bun run check:changeset` for PRs. Direct pushes and deployment run
+  `bun scripts/check-source-changesets.ts <base-sha> <head-sha>` against committed
+  history. Releases are cut with `bun run release` — **never
   `changeset version` directly**, which would delete the fragments before they're
   archived. See [ADR 0046](./docs/adr/0046-changelog-and-release-versioning.md).
 
 - **The CLI has a second, independent Changesets project.** A change to packaged
   CLI behavior also runs `cd cli && bun run changeset`. This includes `cli/src/**`,
   the packaged `cli/README.md` and `cli/LICENSE`, and meaningful published package
-  metadata. The release PR's version bump and development-only scripts,
+  metadata. The generated version bump and development-only scripts,
   devDependencies, tests, and release machinery are exempt. The root fragment
   describes the app/repository change; the CLI fragment chooses the public npm
-  package's semver and feeds `cli/CHANGELOG.md`. The `CLI Release` workflow
-  maintains the release PR; merging that PR approves publication. See
+  package's semver and feeds `cli/CHANGELOG.md`. Shipping the source to `main`
+  approves publication. The production workflow promotes the checked version
+  and starts `CLI Release` without a second PR. See
   [ADR 0062](./docs/adr/0062-automated-cli-releases.md).
 
 - **react-doctor is an occasional manual audit, not a gate** — its accepted
@@ -709,55 +747,33 @@ Rules of thumb:
 
 ## CLI release handoff
 
-An app deploy does not publish the CLI. After packaged CLI changes merge, inspect
-that merge's `CLI Release` run and its summary. A successful `release-pr` job
-means the version PR was prepared, not that npm was updated.
+After shipping packaged CLI changes to `main`:
 
-1. Follow the summary's release PR link. Report that URL as **awaiting publish
-   approval**. If the workflow failed or produced no PR, report the failure
-   instead of calling the CLI released. Development-only changes can correctly
-   select `none` and need no publication.
-2. Ask for explicit approval before merging the release PR. Approval to merge
-   the source change or deploy the app is not approval to publish npm. Review
-   all changes accumulated in the release PR, not just the latest source PR.
-3. After an approved release PR merges, follow its `CLI Release` publish job.
-   Verify the exact version from the merged `cli/package.json` with
+1. Follow `App Release and Deploy` through promotion. Its summary identifies
+   the CLI version and commit dispatched for publication. If a newer merge
+   supersedes this run, follow the queued run on current `main` instead.
+2. Follow `CLI Release` on `main` through its publish job. Verify the exact
+   version from the promoted `cli/package.json` with
    `npm view dotflowy@<version> version` and verify the matching
    `dotflowy@<version>` GitHub Release. Report **published** only after those
    checks succeed; otherwise report the failed or pending stage. For partial
    release recovery, use [ADR 0062](./docs/adr/0062-automated-cli-releases.md).
 
-This keeps the existing human publication approval and removes the need to
-rediscover the separate release PR after an otherwise successful app deploy.
-
 ## CLI release setup
 
 The repository contains the whole pipeline, but these account-level settings
-must be configured before it can maintain release PRs or publish. Do not store a
+must be configured before it can publish. Do not store a
 PAT or npm token as a workaround.
 
-1. Create a GitHub App for CLI release PRs. Disable webhooks. Grant repository
-   **Contents: Read and write**, **Pull requests: Read and write**, and the
-   implicit **Metadata: Read-only** permission. Install it only on
-   `cameronapak/dotflowy`. Add its client ID as the repository variable
-   `CLI_RELEASE_APP_CLIENT_ID` and its private key as the repository secret
-   `CLI_RELEASE_APP_PRIVATE_KEY`.
+1. Allow the production workflow to dispatch `CLI Release` with `GITHUB_TOKEN`
+   (`actions: write`). No separate GitHub App is required.
 2. Create a GitHub Environment named exactly `npm`. Restrict deployment branches
-   to `main`, but add no required reviewers or wait timer. The merged release PR
+   to `main`, but add no required reviewers or wait timer. Approval to ship to `main`
    is the human approval, so the environment must not add a second approval.
-3. Before enforcing main protection, land universal PR checks and verify hosted
-   candidate validation and protected promotion as described in
-   [ADR 0073](./docs/adr/0073-exact-sha-checked-app-release-candidates.md). Require
-   `test (ubuntu-latest, 22)`, `test (ubuntu-latest, 24)`,
-   `test (macos-latest, 22)`, `test (macos-latest, 24)`,
-   `test (windows-latest, 22)`, `test (windows-latest, 24)`, and `changeset`,
-   bound to the GitHub Actions producer (App ID 15368). Enable strict up-to-date
-   checks and administrator enforcement, with no bypass, force pushes, or main
-   deletion. Do not add a PR-required rule to this direct-promotion design.
-   Every PR runs the real checks; the version-only release PR passes the
-   content-based changeset exemption rather than skipping the job. Allow the
-   installed GitHub App to create and update its release branch and PR, not to
-   bypass main protection.
+3. Verify exact candidate validation and promotion as described in
+   [ADR 0073](./docs/adr/0073-exact-sha-checked-app-release-candidates.md).
+   Requiring hosted checks before source pushes would block direct shipping.
+   Deployment requires the five CLI results on the prepared candidate instead.
 4. After this pipeline is on `main`, bootstrap the unclaimed npm package once
    from a clean, current `main` checkout. Use Node 24 and npm 11.5.1+ with an npm
    owner account protected by 2FA. Record `git rev-parse HEAD` as the bootstrap
@@ -793,12 +809,7 @@ fails rather than moving a conflicting tag.
 - **Skills first.** Use matching skills already listed in context. If none
   matches, run `bunx @tanstack/intent@latest list` once and load a relevant skill
   if one fits (see the Skill Loading block in `AGENTS.md`).
-- **The typed-error channel in Effect is the error model.** Effect v4 source
-  comes via opensrc — `bunx opensrc path Effect-TS/effect-smol` prints a
-  machine-global cached copy (`bun run setup` pre-warms it). Read from it,
-  never import from it; app/worker code imports `effect` from npm. Read the
-  fetched repo's `AGENTS.md` before writing Effect. `kv-api.ts` must keep
-  throwing — TanStack DB rolls back on throw.
+- **The typed-error channel in Effect is the error model.** See [focused Effect feedback](#focused-effect-feedback) for source and diagnostics. `kv-api.ts` must keep throwing because TanStack DB rolls back on throw.
 - **Plugins** live in `src/plugins/<name>/`; adding a feature is a folder plus one
   line in `src/plugins/index.ts` ([ADR 0001](./docs/adr/0001-plugin-architecture.md)).
 - **Structural edits are atomic; field edits are direct.** Tree-shape changes
@@ -809,15 +820,13 @@ fails rather than moving a conflicting tag.
   otherwise the code is the doc.
 - **After `bun add` of a React-importing package**, clear `node_modules/.vite`
   if the dev server dies on an invalid hook call.
-- **The Codex app rewrites `.codex/environments/environment.toml`** and drops
-  comments. Put no load-bearing explanation there.
 - **Capture a repeated incantation** in a `package.json` script or a config
   file. Reach for `scripts/*.ts` only when there is no config home.
 
 ## Deploying
 
-Merging to `main` approves automatic app release and deployment: quality checks,
-both builds, seven real CLI checks on the exact candidate SHA, atomic promotion,
+Pushing or merging to `main` approves automatic app release and deployment: quality checks,
+both builds, five real CLI checks on the exact candidate SHA, atomic promotion,
 GitHub Release, landing deploy, D1 migrations, then app deploy. Pending runs use the newest
 `main`; failures stop without automatic rollback. Setup and retry steps:
 [`docs/deploying.md`](./docs/deploying.md#automatic-production-deployment).
@@ -831,5 +840,4 @@ Data backfills remain separately approved manual operations.
 
 ## Questions
 
-Open an issue, or if you're an agent, the local issue tracker lives under
-`.scratch/<feature-slug>/` (see `docs/agents/issue-tracker.md`).
+Open a GitHub issue. Agents should follow the [issue tracker conventions](./docs/agents/issue-tracker.md).

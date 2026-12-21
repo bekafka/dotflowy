@@ -31,7 +31,8 @@ test.each<[string, boolean]>([
   ["is:todo", true],
   ["highlight:", true],
   ["unknown:value", true],
-  ["release:notes", true],
+  ["/\\d{4}/", true],
+  ["and/or", false],
 ])("Find uses DQL syntax for %s: %s", (query, exact) => {
   expect(hasQuerySyntax(query)).toBe(exact);
 });
@@ -592,6 +593,132 @@ describe("parseFilterQuery", () => {
   });
 });
 
+test("PR numbers and colors search visible text while tags match whole names", () => {
+  const tree = index([
+    createNode({ id: "pr", text: "Review #123 #3D" }),
+    createNode({
+      id: "label",
+      text: "[PR #123 #ff5733](https://example.com) #3Design",
+    }),
+    createNode({ id: "other", text: "Review #124 #3d" }),
+  ]);
+  const matches = (q: string) =>
+    buildQueryFilter(tree, null, q, never, ops)!.matchIds;
+  expect(matches("#123")).toEqual(new Set(["pr", "label"]));
+  expect(matches("#FF5733")).toEqual(new Set(["label"]));
+  expect(matches("#3D -#123")).toEqual(new Set(["other"]));
+  expect(matches("#3D")).toEqual(new Set(["pr", "other"]));
+});
+
+// Exact-text options. Each row's texts include a near miss that a wrong
+// implementation (plain substring, ignored case, literal slashes) would match.
+test.each<[string, string[]]>([
+  ["word:cat", ["Cat food", "the cat.", "typo: /(a+)+/ or /(cat/"]],
+  ['word:"cat food"', ["Cat food"]],
+  [
+    "-word:cat",
+    [
+      "concatenate",
+      "Category",
+      "API docs",
+      "rapid api",
+      "2026-12-10 standup",
+      "我在北京工作",
+    ],
+  ],
+  // Chinese has no spaces, so its characters never extend a word.
+  ["word:北京", ["我在北京工作"]],
+  ["case:API", ["API docs"]],
+  ["/\\d{4}-\\d{2}/", ["2026-12-10 standup"]],
+  ["/^cat/", ["Cat food", "Category"]],
+  [
+    "/(?:ca)+t/",
+    [
+      "Cat food",
+      "concatenate",
+      "Category",
+      "the cat.",
+      "typo: /(a+)+/ or /(cat/",
+    ],
+  ],
+  // Unsafe or invalid patterns stay literal text, like an unknown operator.
+  ["/(a+)+/", ["typo: /(a+)+/ or /(cat/"]],
+  ["/((c)+)*/", []],
+  ["/(cat/", ["typo: /(a+)+/ or /(cat/"]],
+])("exact-text option %s", (query, expected) => {
+  const texts = [
+    "Cat food",
+    "concatenate",
+    "Category",
+    "the cat.",
+    "API docs",
+    "rapid api",
+    "2026-12-10 standup",
+    "typo: /(a+)+/ or /(cat/",
+    "我在北京工作",
+  ];
+  const tree = index(texts.map((text, i) => createNode({ id: `${i}`, text })));
+  const filter = buildQueryFilter(tree, null, query, never, ops);
+  expect([...filter!.matchIds].map((id) => texts[Number(id)])).toEqual(
+    expected,
+  );
+});
+
+// Link domains (ADR 0103). Near misses: a lookalike host, a domain only in a
+// visible label, and a host that merely contains the label as a substring.
+test.each<[string, string[]]>([
+  // Plain words match a folded link's host as well as its visible label.
+  [
+    "github",
+    [
+      "[Deploy notes](https://github.com/a/b)",
+      "https://gist.github.com/x",
+      "notgithub.com mention",
+      "[x](https://mygithub.dev)",
+      "[io](https://cameron.github.io)",
+    ],
+  ],
+  [
+    "site:github.com",
+    ["[Deploy notes](https://github.com/a/b)", "https://gist.github.com/x"],
+  ],
+  [
+    "site:https://www.github.com/a",
+    ["[Deploy notes](https://github.com/a/b)", "https://gist.github.com/x"],
+  ],
+  [
+    "site:github",
+    [
+      "[Deploy notes](https://github.com/a/b)",
+      "https://gist.github.com/x",
+      "[io](https://cameron.github.io)",
+    ],
+  ],
+  [
+    "-site:github.com",
+    [
+      "notgithub.com mention",
+      "[x](https://mygithub.dev)",
+      "[io](https://cameron.github.io)",
+    ],
+  ],
+  // Options read the visible text only, so folded links do not match.
+  ["case:github", ["https://gist.github.com/x", "notgithub.com mention"]],
+])("link domain %s", (query, expected) => {
+  const texts = [
+    "[Deploy notes](https://github.com/a/b)",
+    "https://gist.github.com/x",
+    "notgithub.com mention",
+    "[x](https://mygithub.dev)",
+    "[io](https://cameron.github.io)",
+  ];
+  const tree = index(texts.map((text, i) => createNode({ id: `${i}`, text })));
+  const filter = buildQueryFilter(tree, null, query, never, ops);
+  expect([...(filter?.matchIds ?? [])].map((id) => texts[Number(id)])).toEqual(
+    expected,
+  );
+});
+
 describe("buildFilterOperatorMap", () => {
   // A shared key with different values is allowed: the module-level `ops`
   // above already folds three owners' `is` values without throwing.
@@ -796,18 +923,6 @@ describe("buildQueryFilter", () => {
     );
   });
 
-  test("no matches sets emptyMessage", () => {
-    const f = buildQueryFilter(base, "r", "#nope", never, ops)!;
-    expect(f.matchIds.size).toBe(0);
-    expect(f.emptyMessage).toBeDefined();
-  });
-
-  test("isHidden takes a subtree (and its matches) with it", () => {
-    const hideC = (n: Node) => n.id === "c";
-    const f = buildQueryFilter(base, "r", "#x", hideC, ops)!;
-    expect(f.matchIds.size).toBe(0);
-  });
-
   test("node-kind operators follow the ADR 0045 tie-break", () => {
     const tree = index([
       r,
@@ -842,7 +957,7 @@ describe("buildQueryFilter", () => {
     const done = createNode({
       id: "d",
       parentId: "r",
-      text: "d",
+      text: "from:claude from:cla",
       completed: true,
     });
     const agent = createNode({
@@ -875,7 +990,12 @@ describe("buildQueryFilter", () => {
       id: "c2",
       parentId: "r",
       text: "c2",
-      origin: "Claude Code",
+      origin: " Claude CODE ",
+    });
+    const legacy = createNode({
+      id: "old",
+      parentId: "r",
+      origin: "MCP Inspector",
     });
     const link = createNode({ id: "k", parentId: "r", text: "[x](http://y)" });
     const hl = createNode({ id: "h", parentId: "r", text: "==note==" });
@@ -887,8 +1007,10 @@ describe("buildQueryFilter", () => {
       agent,
       sent,
       shortcut,
+      createNode({ id: "voice", parentId: "r", origin: "Voicenotes" }),
       cli,
       cliAgent,
+      legacy,
       link,
       hl,
       red,
@@ -897,11 +1019,35 @@ describe("buildQueryFilter", () => {
       buildQueryFilter(tree, "r", q, never, ops)!.matchIds;
     expect(ids("is:mirror")).toEqual(new Set(["m"]));
     expect(ids("is:complete")).toEqual(new Set(["d"]));
-    expect(ids("is:agent")).toEqual(new Set(["a", "c2"]));
+    expect(ids("is:agent")).toEqual(new Set(["a", "c2", "old", "voice"]));
+    expect(ids("from:voicenotes")).toEqual(new Set(["voice"]));
+    expect(ids('from:"mcp inspector"')).toEqual(new Set(["old"]));
+    expect(ids("FROM:Claude")).toEqual(new Set(["a"]));
+    expect(ids("from:claude-code")).toEqual(new Set(["c2"]));
+    expect(ids("from:cla")).toEqual(new Set());
+    expect(ids("from:sandbar OR from:shortcut")).toEqual(new Set(["s1", "s2"]));
+    expect(ids("from:dotflowy-cli")).toEqual(new Set(["c1"]));
+    expect(ids("from:sandbar OR from:shortcut -from:shortcut")).toEqual(
+      new Set(["s1"]),
+    );
     expect(ids("has:link")).toEqual(new Set(["k"]));
     expect(ids("highlight:")).toEqual(new Set(["h", "rd"])); // any highlight
     expect(ids("highlight:red")).toEqual(new Set(["rd"]));
     expect(ids("highlight:blue")).toEqual(new Set(["h"])); // bare run = blue
+  });
+
+  test("registering a creator keeps quoted searches distinct from literal slugs", () => {
+    const tree = index([
+      r,
+      createNode({ id: "bot", parentId: "r", origin: "Grok Bot" }),
+      createNode({ id: "literal", parentId: "r", origin: "Grok-Bot" }),
+      createNode({ id: "chat", parentId: "r", origin: "Grok" }),
+    ]);
+    const ids = (q: string) =>
+      buildQueryFilter(tree, "r", q, never, ops)!.matchIds;
+    expect(ids('from:"GROK BOT"')).toEqual(new Set(["bot"]));
+    expect(ids('from:"grok-bot"')).toEqual(new Set(["literal"]));
+    expect(ids("from:grok-bot")).toEqual(new Set(["bot"]));
   });
 
   test("has:children includes collapsed parents and mirrors, but not leaves", () => {

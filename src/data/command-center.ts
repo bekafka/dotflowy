@@ -6,6 +6,7 @@ import {
   CircleCheckIcon,
   CircleIcon,
   CollapseIcon,
+  CopyIcon,
   ExpandIcon,
   GitForkIcon,
   IndentIcon,
@@ -22,12 +23,19 @@ import type { CommandCenterAction } from "./command-center-types";
 import type { Node, TreeIndex } from "./tree";
 
 import { commandSpecs } from "../plugins/registry";
-import { lockCommand, paragraphCommand, unlockCommand } from "./core-commands";
+import {
+  lockCommand,
+  MOVE_TO_EDGE_COMMANDS,
+  paragraphCommand,
+  unlockCommand,
+} from "./core-commands";
 import { isMirrorsEnabled } from "./flags";
+import { outlineToMarkdown } from "./markdown";
 import { childrenOf } from "./tree";
 import { getViewRootId } from "./view-state";
+import { instanceIdForKey } from "./visible-order";
 
-export type { ActionScope, CommandCenterAction } from "./command-center-types";
+export type { CommandCenterAction } from "./command-center-types";
 
 /**
  * Command center (ADR 0034): the ONE unified row descriptor the Cmd+K palette
@@ -58,6 +66,40 @@ export function resolveAmbientTargetId(
   return getViewRootId();
 }
 
+/** Copy the URL of each node, one per line (the palette's "Copy link to node"
+ *  and the selection actions' "Copy link"). */
+export async function copyNodeLinks(ids: readonly string[]): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(
+      ids
+        .map(
+          (id) =>
+            new URL(`/${encodeURIComponent(id)}`, window.location.origin).href,
+        )
+        .join("\n"),
+    );
+    toast.success(ids.length > 1 ? "Links copied" : "Link copied");
+  } catch {
+    toast.error("Couldn’t copy to clipboard");
+  }
+}
+
+/** Copy the subtrees of `ids` as a Markdown bullet list (ADR 0017 serializer):
+ *  the palette, the row's ⋯ menu, and the selection actions. */
+export async function copyAsMarkdown(
+  index: TreeIndex,
+  ids: readonly string[],
+): Promise<void> {
+  const md = outlineToMarkdown(index, [...ids]);
+  if (!md) return;
+  try {
+    await navigator.clipboard.writeText(md);
+    toast.success("Copied as Markdown");
+  } catch {
+    toast.error("Couldn’t copy to clipboard");
+  }
+}
+
 /**
  * The node-verb adapter: the core `NodeCommands` verbs that make sense as
  * whole-node palette actions, bound to `node.id`. Input/caret/pointer plumbing
@@ -70,7 +112,7 @@ export function resolveAmbientTargetId(
  * so the caret returns to the bullet after the overlay closes (ADR 0033/0034);
  * Delete / Zoom / the Move+Mirror dialogs deliberately don't.
  */
-export function buildNodeVerbActions(
+function buildNodeVerbActions(
   node: Node,
   index: TreeIndex,
   bridge: NodeActionBridge,
@@ -87,16 +129,17 @@ export function buildNodeVerbActions(
       scope: "node",
       keywords: ["copy", "link", "url", "agent"],
       executionPhase: "user-activation",
-      run: async () => {
-        try {
-          await navigator.clipboard.writeText(
-            new URL(`/${encodeURIComponent(id)}`, window.location.origin).href,
-          );
-          toast.success("Link copied");
-        } catch {
-          toast.error("Couldn't copy to clipboard");
-        }
-      },
+      run: () => copyNodeLinks([id]),
+    },
+    {
+      id: "node:copy-markdown",
+      label: "Copy as Markdown",
+      description: "Copy this bullet and its children",
+      icon: CopyIcon,
+      scope: "node",
+      keywords: ["copy", "markdown", "export", "text"],
+      executionPhase: "user-activation",
+      run: () => copyAsMarkdown(index, [id]),
     },
     {
       id: "node:indent",
@@ -150,6 +193,18 @@ export function buildNodeVerbActions(
         focusNode(id);
       },
     },
+    ...MOVE_TO_EDGE_COMMANDS.map((spec): CommandCenterAction => ({
+      id: `node:${spec.id}`,
+      label: spec.label,
+      description: spec.description,
+      icon: spec.icon,
+      scope: "node",
+      keywords: spec.keywords,
+      run: () => {
+        spec.run(id, bridge.getCtx());
+        focusNode(id);
+      },
+    })),
     {
       id: "node:complete",
       label: node.completed ? "Mark incomplete" : "Complete",
@@ -238,9 +293,10 @@ export function buildNodeVerbActions(
  * specs too, but they already appear above as node VERBS, so only the paragraph
  * spec crosses over -- no row is doubled.
  */
-export function buildCommandSpecActions(
+function buildCommandSpecActions(
   node: Node,
   bridge: NodeActionBridge,
+  rowKey?: string,
 ): CommandCenterAction[] {
   const { getCtx } = bridge;
   const out: CommandCenterAction[] = [];
@@ -260,7 +316,7 @@ export function buildCommandSpecActions(
       icon: spec.icon,
       scope: "node",
       keywords: spec.keywords,
-      run: () => spec.run(node.id, getCtx()),
+      run: () => spec.run(node.id, getCtx(), rowKey),
     });
   }
   return out;
@@ -273,15 +329,15 @@ export function buildCommandSpecActions(
  * "no bridge" the same.
  */
 export function buildNodeActions(
-  nodeId: string,
+  rowKey: string,
   index: TreeIndex,
   bridge: NodeActionBridge | null,
 ): CommandCenterAction[] {
   if (!bridge) return [];
-  const node = index.byId.get(nodeId);
+  const node = index.byId.get(instanceIdForKey(rowKey));
   if (!node) return [];
   return [
     ...buildNodeVerbActions(node, index, bridge),
-    ...buildCommandSpecActions(node, bridge),
+    ...buildCommandSpecActions(node, bridge, rowKey),
   ];
 }

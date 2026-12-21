@@ -1,9 +1,11 @@
-import { Data, Effect } from "effect";
+import { Context, Data, Effect, Schema } from "effect";
 
 import type { ChangeOp } from "./realtime";
 import type { Node } from "./schema";
 
-import { withRequestBudget } from "./request-policy";
+import { outlineApi } from "./outline-api";
+import { transportRetries, withRequestBudget } from "./request-policy";
+import { OutlineSeqSchema } from "./wire-schema";
 import { getWriteClientId } from "./write-origin";
 
 /**
@@ -23,19 +25,31 @@ import { getWriteClientId } from "./write-origin";
  *  - Domain errors are tagged classes via `Data.TaggedError`.
  *  - `Effect.tryPromise` lifts `fetch`; its `catch` maps the rejection to
  *    `NodesTransportError`.
- *  - Retry wraps the fetch (+ timeout), so only TRANSPORT failures (the fetch
+ *  - Retry wraps only the fetch, so only TRANSPORT failures (the fetch
  *    promise rejects: network drop, abort) retry. A received response — even a
  *    5xx — resolves the fetch, so the `res.ok` check sits AFTER `retry` and is
  *    NOT retried (a 500 is deterministic; retrying amplifies a broken write).
- *    Retrying the committed-but-lost-ack case is safe: every DO op is an
- *    absolute upsert/delete keyed by id (worker/outline-do.ts putNode/
- *    deleteNodeRow), so re-applying a batch is idempotent on state. Guarded
+ *    PATCH and structural retries reuse a receipt id to return the original
+ *    sequence without overwriting an intervening peer edit. Guarded
  *    history restores do NOT retry: a committed first attempt advances seq,
  *    so retrying its precondition would misreport success as a stale failure.
  *  - Timeout: `Effect.timeoutOrElse` turns a stall into a typed `NodesTimeoutError`.
  */
 
-const ENDPOINT = "/api/nodes";
+const ENDPOINT = `${outlineApi}/nodes`;
+
+/**
+ * The `fetch` every /api/nodes request goes through. Provide one with
+ * `Effect.provideService(NodesFetch, fetch)` to give a program its own
+ * transport, as the tests do. The default looks up `globalThis.fetch` on each
+ * call rather than once: the demo backend swaps `window.fetch` at boot, and
+ * Effect's `FetchHttpClient.Fetch` would cache whichever fetch it saw first.
+ */
+export const NodesFetch = Context.Reference<
+  (input: string, init: RequestInit) => Promise<Response>
+>("dotflowy/data/NodesFetch", {
+  defaultValue: () => (input, init) => globalThis.fetch(input, init),
+});
 
 /** A JSON-parsed value of unchecked shape — the domain `res.json()` produces. */
 type JsonValue =
@@ -46,23 +60,35 @@ type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+export type FieldUpdate = {
+  id: string;
+  changes: Partial<Node>;
+  expectedText?: string;
+};
+
 /** Request bodies /api/nodes accepts, one shape per verb. */
 type NodesRequestBody =
   | { nodes: Node[]; clientId: string }
-  | { updates: { id: string; changes: Partial<Node> }[]; clientId: string }
+  | {
+      updates: FieldUpdate[];
+      clientId: string;
+      receipt: { id: string; since: number };
+    }
   | { ids: string[]; clientId: string }
-  | { ops: ChangeOp[]; clientId: string; expectedSeq?: number };
+  | {
+      ops: ChangeOp[];
+      clientId: string;
+      expectedSeq?: number;
+      baseSeq?: number;
+      batchId?: string;
+    };
 
-/** Type-guard predicate for the `{ seq }` batch envelope. */
-const hasSeqField = (data: JsonValue | undefined): data is { seq: JsonValue } =>
-  typeof data === "object" && data !== null && "seq" in data;
-
-/** A DO frame seq is a monotonic non-negative safe integer. */
-const isSeq = (v: JsonValue | undefined): v is number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const decodeAck = Schema.decodeUnknownEffect(
+  Schema.Struct({ seq: OutlineSeqSchema }),
+);
 
 /** typeof name for a JSON-parsed value (null and array report "object"). */
-const jsonTypeOf = (value: JsonValue | undefined): string => {
+const jsonTypeOf = (value: JsonValue): string => {
   const tag = Object.prototype.toString.call(value).slice(8, -1);
   if (tag === "Null" || tag === "Array") return "object";
   return tag.toLowerCase();
@@ -131,33 +157,38 @@ export type NodesError =
  * (see the module note); a non-2xx response lands as `NodesResponseError`, a
  * stall as `NodesTimeoutError`.
  */
-function request(
+function request<A>(
   method: string,
   body: NodesRequestBody,
-): Effect.Effect<Response, NodesError> {
-  return Effect.tryPromise({
-    // The signal comes from Effect's runtime: `timeoutOrElse` aborts it on
-    // timeout and `retry` aborts the current attempt before the next, so a
-    // superseded request is cancelled instead of left running.
-    try: (signal) =>
-      fetch(ENDPOINT, {
-        method,
-        headers: {
-          "content-type": "application/json",
-          "x-dotflowy-numbered": "true",
-        },
-        body: JSON.stringify(body),
-        signal,
-      }),
-    catch: (cause) => new NodesTransportError({ cause }),
-  }).pipe(
-    (effect) =>
-      withRequestBudget(
-        effect,
-        () => new NodesTimeoutError(),
-        !("expectedSeq" in body && body.expectedSeq !== undefined),
-      ),
-    Effect.flatMap(classifyResponse),
+  read: (response: Response) => Effect.Effect<A, NodesError>,
+): Effect.Effect<A, NodesError> {
+  return withRequestBudget(
+    Effect.gen(function* () {
+      const fetch = yield* Effect.service(NodesFetch);
+      const signal = yield* Effect.abortSignal;
+      const send = Effect.tryPromise({
+        try: () =>
+          fetch(ENDPOINT, {
+            method,
+            headers: {
+              "content-type": "application/json",
+              "x-dotflowy-numbered": "true",
+            },
+            body: JSON.stringify(body),
+            signal,
+          }),
+        catch: (cause) => new NodesTransportError({ cause }),
+      });
+      const guarded = "expectedSeq" in body && body.expectedSeq !== undefined;
+      const attempt = guarded
+        ? send
+        : send.pipe(Effect.retry(transportRetries));
+      return yield* attempt.pipe(
+        Effect.flatMap(classifyResponse),
+        Effect.flatMap(read),
+      );
+    }),
+    () => new NodesTimeoutError(),
   );
 }
 
@@ -201,19 +232,26 @@ function isNodeLimitBody(
 
 /** Seed/create nodes (first-run + non-structural creates). */
 export const createNodesE = (nodes: Node[]): Effect.Effect<void, NodesError> =>
-  request("POST", { nodes, clientId: getWriteClientId() }).pipe(Effect.asVoid);
+  request("POST", { nodes, clientId: getWriteClientId() }, () => Effect.void);
 
 /** Field-edit PATCH (text, completed, …) — one or more `{ id, changes }`. */
 export const updateNodesE = (
-  updates: { id: string; changes: Partial<Node> }[],
+  updates: FieldUpdate[],
+  since: number,
 ): Effect.Effect<{ seq: number }, NodesError> =>
-  request("PATCH", { updates, clientId: getWriteClientId() }).pipe(
-    Effect.flatMap(decodeSeq),
+  request(
+    "PATCH",
+    {
+      updates,
+      clientId: getWriteClientId(),
+      receipt: { id: crypto.randomUUID(), since },
+    },
+    decodeSeq,
   );
 
 /** Delete nodes by id. */
 export const deleteNodesE = (ids: string[]): Effect.Effect<void, NodesError> =>
-  request("DELETE", { ids, clientId: getWriteClientId() }).pipe(Effect.asVoid);
+  request("DELETE", { ids, clientId: getWriteClientId() }, () => Effect.void);
 
 /**
  * Persist a structural batch and return the committed frame's seq. Validates
@@ -225,39 +263,37 @@ export const deleteNodesE = (ids: string[]): Effect.Effect<void, NodesError> =>
 export const sendBatchE = (
   ops: ChangeOp[],
   expectedSeq?: number,
+  baseSeq?: number,
 ): Effect.Effect<{ seq: number }, NodesError> => {
   const body: Extract<NodesRequestBody, { ops: ChangeOp[] }> = {
     ops,
     clientId: getWriteClientId(),
   };
   if (expectedSeq !== undefined) body.expectedSeq = expectedSeq;
-  return request("POST", body).pipe(Effect.flatMap(decodeSeq));
+  else if (baseSeq !== undefined) {
+    body.baseSeq = baseSeq;
+    body.batchId = crypto.randomUUID();
+  }
+  return request("POST", body, decodeSeq);
 };
 
 function decodeSeq(res: Response): Effect.Effect<{ seq: number }, NodesError> {
   return Effect.tryPromise({
-    // SAFETY: widening Promise<any> to Promise<JsonValue>; the seq field is validated immediately below.
-    try: () => res.json() as Promise<JsonValue>,
+    try: (): Promise<JsonValue> => res.json(),
     catch: (cause) => new NodesTransportError({ cause }),
   }).pipe(
-    Effect.flatMap((data) => {
-      // A DO frame seq is a monotonic non-negative integer counter, so reject
-      // anything that isn't one — a typeof-string check alone would also admit
-      // NaN/Infinity/negatives/floats, and waitForSeqE does a numeric `>=`
-      // compare on this (a NaN would hang to its timeout, a bogus value resolve
-      // it instantly). JSON can't even carry NaN/Infinity, so this only bites a
-      // server bug, but the guard is free.
-      const seq = hasSeqField(data) ? data.seq : undefined;
-      return isSeq(seq)
-        ? Effect.succeed({ seq })
-        : Effect.fail(
+    Effect.flatMap((data) =>
+      decodeAck(data).pipe(
+        Effect.mapError(
+          () =>
             new NodesTransportError({
               cause: new Error(
                 `expected { seq: non-negative int }, got ${jsonTypeOf(data)}`,
               ),
             }),
-          );
-    }),
+        ),
+      ),
+    ),
   );
 }
 

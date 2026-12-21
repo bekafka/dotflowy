@@ -8,6 +8,7 @@
 import type { EditorFeature } from "../data/editor-features";
 import type { PluginDef } from "./types";
 
+import { embedded } from "../data/outline-api";
 import code from "./code";
 import daily from "./daily";
 import embeds from "./embeds";
@@ -16,6 +17,7 @@ import focus from "./focus";
 import highlight from "./highlight";
 import links from "./links";
 import nodeLinks from "./node-links";
+import presentation from "./presentation";
 import provenance from "./provenance";
 import quote from "./quote";
 import routeBible from "./route-bible";
@@ -43,7 +45,9 @@ export const plugins: PluginDef[] = [
   quote,
   daily,
   scribble,
-  focus,
+  presentation,
+  // Focus requires a full browser account and can open a PiP window.
+  ...(embedded ? [] : [focus]),
 ];
 
 // Only these reviewed plugins have optional editor conveniences (ADR 0064).

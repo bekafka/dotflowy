@@ -24,11 +24,10 @@ import { Schema, Struct } from "effect";
 import {
   ChangeOpSchema,
   NodeSchema,
+  OutlineSeqSchema,
   WeekStartSchema,
 } from "../src/data/wire-schema";
-
-export { NodeSchema } from "../src/data/wire-schema";
-export type { ChangeOp, Node } from "../src/data/wire-schema";
+export type { Node } from "../src/data/wire-schema";
 
 // --- Request-body schemas (the /api/nodes + /api/kv trust boundary) ----------
 
@@ -38,9 +37,9 @@ export const NodesPostBody = Schema.Struct({
   ops: Schema.optional(Schema.Array(ChangeOpSchema)),
   nodes: Schema.optional(Schema.Array(NodeSchema)),
   clientId: Schema.optional(Schema.String),
-  expectedSeq: Schema.optional(
-    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  ),
+  expectedSeq: Schema.optional(OutlineSeqSchema),
+  baseSeq: Schema.optional(OutlineSeqSchema),
+  batchId: Schema.optional(Schema.String.check(Schema.isUUID())),
 });
 
 // Unknown fields remain ignored. Node identity and write-once provenance are
@@ -50,10 +49,17 @@ export const NodeChangesSchema = NodeSchema.mapFields((fields) =>
 );
 
 export const NodesPatchBody = Schema.Struct({
+  receipt: Schema.optional(
+    Schema.Struct({
+      id: Schema.String.check(Schema.isUUID()),
+      since: OutlineSeqSchema,
+    }),
+  ),
   updates: Schema.Array(
     Schema.Struct({
       id: Schema.String,
       changes: NodeChangesSchema,
+      expectedText: Schema.optional(Schema.String),
     }),
   ),
   clientId: Schema.optional(Schema.String),

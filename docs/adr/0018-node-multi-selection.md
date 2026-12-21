@@ -60,10 +60,13 @@ while you have a caret you're editing one bullet. The transitions are the whole 
   design.
 - **Enter with the mouse (2026-12-04, issue #476).** Three mouse gestures send one
   `select.span(anchor, focus)` event (`use-drag-select.ts`): a **gutter drag** from a row's
-  empty space (indent, padding, right of the text); a **text drag** that stays native text
+  empty space (indent, padding, right of the text, or either outer margin); a **text drag** that stays native text
   selection inside its own row and switches to node selection once the pointer enters another
   row; and **Shift-click**, which extends from the selection's anchor, or from the row holding
-  the caret. The row under the pointer comes from the virtualizer's geometry by y, so the
+  the caret. During a node drag, a faint rectangle in the theme's primary color shows
+  pointer travel. The highlight shows the actual selection, and a count beside the
+  pointer includes descendants, even when collapsed. On release, only the highlight
+  remains and the actions menu appears. The virtualizer locates the row by y, so the
   edge auto-scroll reaches rows outside the window. Ends under different parents **snap**:
   each end lifts to its ancestor among the children of the lowest common render parent, so a
   drag from a child of one parent into a child of another selects both parents. If one end
@@ -72,7 +75,8 @@ while you have a caret you're editing one bullet. The transitions are the whole 
   the drag looking broken past a group's end. Dragging back shrinks the run again. A bullet
   press stays drag-to-reorder, and a plain click still clears. Touch gets none of this: a
   long press already belongs to reorder and native text selection.
-- **Enter with touch (2026-12-04, issue #476).** Two visible entries, no gesture: a
+- **Enter with touch (2026-12-04, issue #476).** Two visible entries, plus the swipe and
+  selection circles of [ADR 0099](./0099-swipe-to-select.md): a
   **Select** button at the end of the mobile actions bar (ADR 0030), and a core `/select`
   command, the phone's per-bullet menu (ADR 0094). Both select the caret's row and drop the
   caret, so the keyboard closes. While selected on a coarse pointer, a **tap on a row

@@ -1,6 +1,7 @@
 import {
   ArrowDown01Icon,
   ArrowDown02Icon,
+  ArrowDownDoubleIcon,
   ArrowExpandIcon,
   ArrowLeft01Icon,
   ArrowLeft02Icon,
@@ -10,6 +11,7 @@ import {
   ArrowTurnForwardIcon,
   ArrowUp01Icon,
   ArrowUp02Icon,
+  ArrowUpDoubleIcon,
   AudioWave01Icon,
   BookOpen01Icon,
   Bookmark01Icon,
@@ -79,6 +81,7 @@ import {
   SquareSlashIcon as SquareSlash,
   StopWatchIcon,
   Sun03Icon,
+  Tag01Icon,
   TerminalIcon as Terminal,
   TextAlignLeftIcon,
   TextBoldIcon,
@@ -180,6 +183,8 @@ export const MonitorIcon = createIcon(ModernTvIcon);
 export const MoonIcon = createIcon(Moon02Icon);
 export const MoreIcon = createIcon(MoreHorizontalIcon);
 export const MoveIcon = createIcon(Move01Icon);
+export const MoveToBottomIcon = createIcon(ArrowDownDoubleIcon);
+export const MoveToTopIcon = createIcon(ArrowUpDoubleIcon);
 export const NumberedIcon = createIcon(LeftToRightListNumberIcon);
 export const OutdentIcon = createIcon(ListIndentDecreaseIcon);
 export const PaletteIcon = createIcon(Palette);
@@ -210,6 +215,7 @@ export const SquareSlashIcon = createIcon(SquareSlash);
 export const StopwatchIcon = createIcon(StopWatchIcon);
 export const StrikethroughIcon = createIcon(TextStrikethroughIcon);
 export const SunIcon = createIcon(Sun03Icon);
+export const TagIcon = createIcon(Tag01Icon);
 export const TerminalIcon = createIcon(Terminal);
 export const TextIcon = createIcon(Text);
 export const TextQuoteIcon = createIcon(TextQuote);

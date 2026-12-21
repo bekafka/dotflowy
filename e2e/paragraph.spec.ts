@@ -349,6 +349,15 @@ test("numbered typing, splitting, exiting, marker reveal, and undo keep node ide
   await page.keyboard.press("Backspace");
   await expect(paragraphGlyph(page, "literal")).toBeVisible();
   await expect(text(page, "literal")).toHaveText("1. literal");
+  // Reload discards queued edits. Wait for the list break and final edit in the saved outline.
+  await expect
+    .poll(() => page.evaluate(async () => (await fetch("/api/nodes")).json()))
+    .toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ text: "Outside list", kind: "paragraph" }),
+        expect.objectContaining({ id: "literal", text: "1. literal" }),
+      ]),
+    );
   await page.reload();
   await text(page, "p").waitFor({ state: "visible" });
   await expect(row(page, "b").locator(".bullet-number")).toHaveText("1.");
@@ -409,6 +418,12 @@ test("number handles renumber after moves, zoom, and preserve quote editing", as
       prevSiblingId: "item-12",
       text: "Plain bullet",
     },
+    ...["plain", "item-10"].map((parentId) => ({
+      id: `${parentId}-child`,
+      parentId,
+      prevSiblingId: null,
+      text: "Child",
+    })),
     {
       id: "prose",
       parentId: null,
@@ -461,6 +476,15 @@ test("number handles renumber after moves, zoom, and preserve quote editing", as
     expect(Math.abs(singleText!.x - box!.x)).toBeLessThan(0.5);
   }
   const handle = await row(page, "item-10").locator(".bullet").boundingBox();
+  const toggle = (id: string) =>
+    row(page, id).locator("button.collapse-toggle");
+  const plainToggle = await toggle("plain").boundingBox();
+  for (const id of ["c", "item-10"]) {
+    const box = await toggle(id).boundingBox();
+    const marker = await row(page, id).locator(".bullet").boundingBox();
+    expect(box!.x).toBeCloseTo(plainToggle!.x);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(marker!.x);
+  }
   const singleHandle = await row(page, "a").locator(".bullet").boundingBox();
   expect(singleHandle!.width).toBeLessThan(handle!.width);
   const hitHeight = await row(page, "a")

@@ -10,7 +10,7 @@ import type {
   PluginContext,
 } from "../plugins/types";
 
-import { useIsMobile } from "../hooks/use-mobile";
+import { useCompactSuggestions } from "../hooks/use-mobile";
 import { menuSpecs } from "../plugins/registry";
 import { caretOffset, caretPosition, wrap } from "./caret-menu-utils";
 import { decorate, readSource, setCaretOffset } from "./inline-code";
@@ -68,7 +68,7 @@ export function useMenus({
   onTextChange: (text: string) => void;
 }) {
   const [open, setOpen] = useState<MenuOpen | null>(null);
-  const mobile = useIsMobile();
+  const mobile = useCompactSuggestions();
 
   const spec: MenuSpec | null = open
     ? (menuSpecs.find((s) => s.id === open.specId) ?? null)
@@ -107,17 +107,22 @@ export function useMenus({
       const ents = s.entries(match, node, ctx());
       if (ents.length === 0 && !s.openWhenEmpty) continue;
       const pos = caretPosition(el);
-      setOpen((prev) => ({
-        specId: s.id,
-        trigger: match,
-        // Keep the highlight stable while typing unless the query changed.
-        activeIndex:
-          prev && prev.specId === s.id && prev.trigger.query === match.query
-            ? prev.activeIndex
-            : 0,
-        x: pos.x,
-        y: pos.y,
-      }));
+      setOpen((prev) => {
+        const same =
+          prev?.specId === s.id &&
+          prev.trigger.triggerIndex === match.triggerIndex;
+        return {
+          specId: s.id,
+          trigger: match,
+          // Keep the highlight stable while typing unless the query changed.
+          activeIndex:
+            same && prev.trigger.query === match.query ? prev.activeIndex : 0,
+          // Stay anchored where the trigger was typed instead of following
+          // the caret across each keystroke; re-anchor when the line wraps.
+          x: same && prev.y === pos.y ? prev.x : pos.x,
+          y: pos.y,
+        };
+      });
       return;
     }
     setOpen(null);
@@ -186,6 +191,7 @@ export function useMenus({
       {isOpen && open && (
         <TypingSuggestions getEditor={getEl} onDismiss={close}>
           <MenuList
+            paginate
             entries={entries}
             activeIndex={open.activeIndex}
             emptyLabel={spec?.emptyLabel}
@@ -199,6 +205,7 @@ export function useMenus({
   ) : isOpen && open ? (
     createPortal(
       <MenuList
+        paginate
         entries={entries}
         activeIndex={open.activeIndex}
         emptyLabel={spec?.emptyLabel}

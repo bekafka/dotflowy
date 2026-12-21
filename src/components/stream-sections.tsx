@@ -5,7 +5,9 @@
 
 import type { ReactNode } from "react";
 
-import { memo, useRef } from "react";
+import { memo, useCallback } from "react";
+
+import { ActionButton } from "@/components/ui/action-button";
 
 import type { ViewStream } from "../data/view-stream";
 
@@ -77,17 +79,27 @@ export const StreamPlaceholderTitle = memo(function StreamPlaceholderTitle({
 
 /**
  * The faint first line of an empty section. Typing in it starts the section:
- * `onWrite` runs once, on the first input, and owns creating the node and
- * moving the caret to the real row. Enter does nothing until then.
+ * The editor owns creation and retains drafts across rollback and windowing.
  */
 export const StreamEntryLine = memo(function StreamEntryLine({
   section,
+  title,
+  drafts,
   onWrite,
 }: {
   section: string;
+  title: string;
+  drafts: Map<string, string>;
   onWrite: (section: string, el: HTMLElement) => void;
 }) {
-  const started = useRef(false);
+  const restore = useCallback(
+    (el: HTMLSpanElement | null) => {
+      // Reattaching the ref must not reset a restored selection.
+      const draft = drafts.get(section);
+      if (el && draft && el.textContent !== draft) el.textContent = draft;
+    },
+    [drafts, section],
+  );
   return (
     <div className="outline-row stream-entry">
       <span className="collapse-toggle touch-hitbox" aria-hidden="true" />
@@ -100,7 +112,8 @@ export const StreamEntryLine = memo(function StreamEntryLine({
         suppressContentEditableWarning
         spellCheck={false}
         role="textbox"
-        aria-label="Write something"
+        ref={restore}
+        aria-label={`Write something for ${title}`}
         data-placeholder="Write something…"
         data-stream-entry={section}
         onKeyDown={(e) => {
@@ -114,10 +127,9 @@ export const StreamEntryLine = memo(function StreamEntryLine({
           document.execCommand("insertText", false, text ?? "");
         }}
         onInput={(e) => {
-          if (started.current) return;
-          if (!e.currentTarget.textContent) return;
-          started.current = true;
-          onWrite(section, e.currentTarget);
+          const text = e.currentTarget.textContent ?? "";
+          drafts.set(section, text);
+          if (text) onWrite(section, e.currentTarget);
         }}
       />
     </div>
@@ -133,11 +145,11 @@ export function StreamFold({
   onExpand: () => void;
 }) {
   return (
-    <button type="button" className="stream-fold" onClick={onExpand}>
+    <ActionButton className="stream-fold" onClick={onExpand}>
       <span aria-hidden="true" className="stream-fold-mark">
         ···
       </span>
       <span>{label}</span>
-    </button>
+    </ActionButton>
   );
 }

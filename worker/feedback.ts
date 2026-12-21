@@ -13,15 +13,16 @@ import {
   FeedbackAdminAction,
   type FeedbackInbox,
   FeedbackListQuery,
+  type FeedbackStatus,
   FEEDBACK_REPLY_SUBJECT,
   feedbackReplyText,
   type FeedbackReply,
   type FeedbackReplyMode,
 } from "../src/data/feedback-admin";
+import { isPaidPlan, permissionsFor } from "../src/data/permissions";
 import { PLAN_LABELS } from "../src/data/plans";
 import { sendEmail, type EmailEnv } from "./email";
-import { isAdminSession } from "./identity";
-import { getPlan } from "./plan";
+import { getPrincipal, sessionRole } from "./plan";
 
 export interface FeedbackEnv extends EmailEnv {
   DB: D1Database;
@@ -107,7 +108,12 @@ export type FeedbackSession = { user: { id: string; email: string } } | null;
 
 class FeedbackHttpError extends Schema.TaggedError<FeedbackHttpError>()(
   "FeedbackHttpError",
-  { status: Schema.Number, error: Schema.String, message: Schema.String },
+  {
+    status: Schema.Number,
+    error: Schema.String,
+    message: Schema.String,
+    retryAfter: Schema.optionalKey(Schema.String),
+  },
 ) {}
 
 const fail = (status: number, error: string, message: string) =>
@@ -134,11 +140,15 @@ const database = <A>(operation: () => Promise<A>) =>
 
 const respond = (program: Effect.Effect<Response, FeedbackHttpError>) =>
   program.pipe(
-    Effect.catchTag("FeedbackHttpError", (error) =>
-      Effect.succeed(
-        json({ error: error.error, message: error.message }, error.status),
-      ),
-    ),
+    Effect.catchTag("FeedbackHttpError", (error) => {
+      const response = json(
+        { error: error.error, message: error.message },
+        error.status,
+      );
+      if (error.retryAfter)
+        response.headers.set("Retry-After", error.retryAfter);
+      return Effect.succeed(response);
+    }),
   );
 
 const decodeBody = Effect.fn("Feedback.decode")(function* <A>(
@@ -244,8 +254,17 @@ export const saveFeedback = Effect.fn("Feedback.save")(
       const prior = yield* existing();
       // Confirm already-sent paid feedback even after a downgrade, without re-tagging it.
       if (prior) return yield* replay(prior);
-      const plan = yield* database(() => getPlan(userId, env));
-      if (input.kind !== "bug" && plan !== "unlimited" && plan !== "founding")
+      const principal = yield* database(() =>
+        getPrincipal(
+          userId,
+          env,
+          source === "agent" ? "write" : "session",
+          session,
+        ),
+      );
+      const { plan } = principal;
+      const can = permissionsFor(principal);
+      if (!can("feedback.submit", { kind: input.kind }))
         return yield* Effect.fail(
           fail(
             403,
@@ -253,15 +272,16 @@ export const saveFeedback = Effect.fn("Feedback.save")(
             "Ideas and questions require Pro or Founding.",
           ),
         );
+      const limit = principal.admin ? 100 : isPaidPlan(plan) ? 50 : 10;
+      const windowMs = 86400000;
       // One SQLite statement makes count+insert atomic under concurrent requests.
-      // Ten accepted submissions per rolling 24h; retries never consume quota.
       const now = Date.now();
       const result = yield* database(() =>
         env.DB.prepare(`
         INSERT INTO feedback_submissions
           (user_id, request_id, payload_hash, plan, kind, message, app_version, browser, route_category, created_at)
         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-        WHERE (SELECT COUNT(*) FROM feedback_submissions WHERE user_id = ?1 AND created_at > ?11) < 10
+        WHERE (SELECT COUNT(*) FROM feedback_submissions WHERE user_id = ?1 AND created_at > ?11) < ?12
         ON CONFLICT(user_id, request_id) DO NOTHING
       `)
           .bind(
@@ -275,7 +295,8 @@ export const saveFeedback = Effect.fn("Feedback.save")(
             input.context.browser ?? null,
             input.context.routeCategory ?? null,
             now,
-            now - 86400000,
+            now - windowMs,
+            limit,
           )
           .run(),
       );
@@ -294,13 +315,29 @@ export const saveFeedback = Effect.fn("Feedback.save")(
       // A concurrent duplicate (even at quota) must return its original receipt.
       const concurrent = yield* existing();
       if (concurrent) return yield* replay(concurrent);
-      return yield* Effect.fail(
-        fail(
+      // A downgrade can leave more than `limit` reports in the window.
+      const boundary = yield* database(() =>
+        env.DB.prepare(`SELECT created_at FROM feedback_submissions WHERE user_id = ?
+          ORDER BY created_at DESC LIMIT 1 OFFSET ?`)
+          .bind(userId, limit - 1)
+          .first<number>("created_at"),
+      );
+      if (boundary === null)
+        return yield* fail(
           429,
           "rate_limited",
-          "Feedback limit reached. Wait 24 hours and retry.",
-        ),
-      );
+          "Feedback limit reached. Retry shortly.",
+        );
+      // HTTP dates have second precision. Never suggest a time before expiry.
+      const retryAfter = new Date(
+        Math.ceil((boundary + windowMs) / 1000) * 1000,
+      ).toUTCString();
+      return yield* new FeedbackHttpError({
+        status: 429,
+        error: "rate_limited",
+        message: `Feedback limit reached. Retry at ${retryAfter}.`,
+        retryAfter,
+      });
     }),
 );
 
@@ -357,7 +394,8 @@ export const readFeedbackSubmissions = Effect.fn("Feedback.read")(function* (
   env: FeedbackEnv,
   session: FeedbackSession,
 ) {
-  if (!isAdminSession(session, env))
+  // A second line behind MCP's own check, which uses the caller's real scope.
+  if (!sessionRole(session, env)?.("admin.readFeedback"))
     return yield* Effect.fail(fail(404, "not_found", "Unknown tool."));
   const rows = yield* database(() =>
     env.DB.prepare(`
@@ -532,6 +570,28 @@ const replyToFeedback = Effect.fn("Feedback.reply")(function* (
   // Never resend an existing attempt, including unknown provider outcomes.
 });
 
+export const setFeedbackStatus = Effect.fn("Feedback.setStatus")(function* (
+  id: number,
+  action: "complete" | "reopen",
+  env: FeedbackEnv,
+  session: FeedbackSession,
+) {
+  if (!sessionRole(session, env)?.("admin.readFeedback"))
+    return yield* fail(404, "not_found", "Unknown tool.");
+  const updated = yield* database(() =>
+    env.DB.prepare(`
+      UPDATE feedback_submissions
+      SET completed_at = CASE WHEN ?1 IS NULL THEN NULL ELSE COALESCE(completed_at, ?1) END
+      WHERE id = ?2 RETURNING id, completed_at AS completedAt
+    `)
+      .bind(action === "complete" ? Date.now() : null, id)
+      .first<FeedbackStatus>(),
+  );
+  if (!updated)
+    return yield* fail(404, "not_found", "Feedback report not found.");
+  return updated;
+});
+
 /** GET/POST /api/admin/feedback. All triage stays behind the existing admin
  * policy, including comments. Hidden with 404 before validating any input.
  * GET is newest first, default 50, maximum 100. No customer read endpoint.
@@ -546,7 +606,7 @@ export const handleFeedbackInboxRequest = Effect.fn("Feedback.inbox")(
   ) =>
     respond(
       Effect.gen(function* () {
-        if (!session || !isAdminSession(session, env))
+        if (!session || !sessionRole(session, env)?.("admin.access"))
           return json({ error: "not_found" }, 404);
         if (request.method === "POST") {
           if (
@@ -602,28 +662,17 @@ export const handleFeedbackInboxRequest = Effect.fn("Feedback.inbox")(
                   "This attempt already saved a different comment.",
                 ),
               );
-          } else {
-            yield* database(() =>
-              env.DB.prepare(
-                input.action === "complete"
-                  ? "UPDATE feedback_submissions SET completed_at = COALESCE(completed_at, ?) WHERE id = ?"
-                  : "UPDATE feedback_submissions SET completed_at = NULL WHERE id = ?",
-              )
-                .bind(
-                  ...(input.action === "complete"
-                    ? [Date.now(), input.id]
-                    : [input.id]),
-                )
-                .run(),
-            );
           }
-          const updated = yield* database(() =>
-            env.DB.prepare(
-              "SELECT id, completed_at AS completedAt FROM feedback_submissions WHERE id = ?",
-            )
-              .bind(input.id)
-              .first<{ id: number; completedAt: number | null }>(),
-          );
+          const updated =
+            input.action === "complete" || input.action === "reopen"
+              ? yield* setFeedbackStatus(input.id, input.action, env, session)
+              : yield* database(() =>
+                  env.DB.prepare(
+                    "SELECT id, completed_at AS completedAt FROM feedback_submissions WHERE id = ?",
+                  )
+                    .bind(input.id)
+                    .first<FeedbackStatus>(),
+                );
           if (!updated) return json({ error: "not_found" }, 404);
           const comments = yield* readComments(env.DB, [input.id]);
           const replies = yield* readReplies(env.DB, [input.id]);

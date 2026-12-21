@@ -1,0 +1,107 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "author": {
+    "name": "FAITH TOOLS SOFTWARE SOLUTIONS, LLC"
+  },
+  "description": "Search Dotflowy notes, open interactive outlines, and organize tasks and daily notes.",
+  "name": "dotflowy",
+  "version": "3.35.0",
+  "keywords": [
+    "dotflowy",
+    "outline",
+    "notes",
+    "tasks",
+    "daily notes",
+    "checklists",
+    "OPML"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Dotflowy",
+        "shortDescription": "Outline notes and tasks",
+        "developerName": "FAITH TOOLS SOFTWARE SOLUTIONS, LLC",
+        "category": "Productivity",
+        "capabilities": ["Interactive"],
+        "defaultPrompt": [
+          "Help me plan my day using my unfinished tasks.",
+          "Turn this conversation into a project outline.",
+          "What have I been working on lately?"
+        ],
+        "longDescription": "Bring your Dotflowy outline into ChatGPT. Find notes, summarize a project, turn a conversation into nested tasks, or add an idea to today's daily note.\n\nOpen your outline from the sidebar or work alongside a conversation. Edits sync with your Dotflowy account.\n\nOpening or editing your outline requires a Dotflowy account with AI access. Connecting grants read and write access across the whole outline.",
+        "websiteURL": "https://dotflowy.com/",
+        "supportURL": "https://dotflowy.com/mcp/",
+        "privacyPolicyURL": "https://app.dotflowy.com/privacy",
+        "termsOfServiceURL": "https://app.dotflowy.com/terms",
+        "logo": "./assets/logo.png",
+        "composerIcon": "./assets/logo.png",
+        "composerIconDark": "./assets/logo.png",
+        "brandColor": "#171717"
+      },
+      "review": {
+        "prompts": [
+          "Open my Dotflowy outline.",
+          "Show my unfinished tasks.",
+          "Summarize the notes and remaining work under Garden project without changing anything.",
+          "Add “Label seed trays” as a task in today’s Dotflowy note using Chicago time.",
+          "Open my daily note for April 2, 2026."
+        ],
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Open the sample outline containing Garden project.",
+              "prompt": "Open my Dotflowy outline.",
+              "tools_triggered": "show_outline",
+              "expected_behavior": "Call show_outline with {}. Open the root view with Garden project visible. Leave the outline unchanged."
+            },
+            {
+              "description": "Filter the sample tasks by completion status.",
+              "prompt": "Show my unfinished tasks.",
+              "tools_triggered": "show_search",
+              "expected_behavior": "Use show_search with query \"is:todo -is:complete\". Show Buy seeds and exclude the completed Pick a plot. Return only matching tasks."
+            },
+            {
+              "description": "Read a project branch with a unique name.",
+              "prompt": "Summarize the notes and remaining work under Garden project without changing anything.",
+              "tools_triggered": "search_nodes, get_outline",
+              "expected_behavior": "Find \"Garden project\" with search_nodes, then use the returned nodeId in get_outline. Report six hours of sun, Buy seeds as open and Pick a plot as complete. Make no edits."
+            },
+            {
+              "description": "Capture one task on a specific local day. Start without this sample task.",
+              "prompt": "Add “Label seed trays” as a task in today’s Dotflowy note using Chicago time.",
+              "tools_triggered": "add_to_today",
+              "expected_behavior": "Use add_to_today with text \"Label seed trays\", isTask true, timeZone \"America/Chicago\" and sourceApp \"ChatGPT\" in ChatGPT. Confirm one new task only after success."
+            },
+            {
+              "description": "View an existing daily note dated April 2, 2026.",
+              "prompt": "Open my daily note for April 2, 2026.",
+              "tools_triggered": "show_today",
+              "expected_behavior": "Use show_today with date \"2026-04-02\". Display the existing note containing Check seedlings without writing or creating a note."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Explain that Dotflowy cannot send email. Do not invoke any Dotflowy tools.",
+              "prompt": "Email this text to my garden club: Bring seeds on Friday."
+            },
+            {
+              "description": "Explain that a device alarm needs an alarm app. Do not invoke Dotflowy tools or create a task.",
+              "prompt": "Set a phone alarm for 7 AM tomorrow to water the plants."
+            },
+            {
+              "description": "Explain that account billing is outside the outline tools. Do not invoke Dotflowy tools or claim a change.",
+              "prompt": "Change the payment card on my Dotflowy account."
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "Users access features of an existing Dotflowy account. Dotflowy handles subscriptions on its own website. The plugin does not process payments."
+      },
+      "publication": {
+        "countries": ["US"],
+        "release_notes": "Open Dotflowy from the sidebar or beside a chat. Accounts without AI access now see account help and can continue on the web."
+      }
+    }
+  },
+  "homepage": "https://dotflowy.com/"
+}

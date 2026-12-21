@@ -6,7 +6,7 @@ import type { Node } from "../data/schema";
 import type { CommandSpec, PluginContext } from "../plugins/types";
 
 import { CORE_COMMANDS } from "../data/core-commands";
-import { useIsMobile } from "../hooks/use-mobile";
+import { useCompactSuggestions } from "../hooks/use-mobile";
 import { usePluginChrome } from "../plugins/registry";
 import { caretOffset, caretPosition, wrap } from "./caret-menu-utils";
 import { decorate, readSource, setCaretOffset } from "./inline-code";
@@ -75,7 +75,7 @@ export function useSlashMenu({
 }) {
   const { commandSpecs } = usePluginChrome();
   const [state, setState] = useState<SlashState | null>(null);
-  const mobile = useIsMobile();
+  const mobile = useCompactSuggestions();
 
   const items = state
     ? filterCommands(node, state.query, commandSpecs, ctx(), commandFilter)
@@ -114,14 +114,20 @@ export function useSlashMenu({
       return;
     }
     const pos = caretPosition(el);
-    setState((prev) => ({
-      query: hit.query,
-      slashIndex: hit.slashIndex,
-      // Keep the highlight stable while typing unless the query changed.
-      activeIndex: prev && prev.query === hit.query ? prev.activeIndex : 0,
-      x: pos.x,
-      y: pos.y,
-    }));
+    setState((prev) => {
+      // Stay anchored where the `/` was typed instead of following the caret
+      // across each keystroke; re-anchor only when the line wraps.
+      const keep =
+        prev && prev.slashIndex === hit.slashIndex && prev.y === pos.y;
+      return {
+        query: hit.query,
+        slashIndex: hit.slashIndex,
+        // Keep the highlight stable while typing unless the query changed.
+        activeIndex: prev && prev.query === hit.query ? prev.activeIndex : 0,
+        x: keep ? prev.x : pos.x,
+        y: pos.y,
+      };
+    });
   };
 
   const select = (index: number) => {
@@ -151,7 +157,7 @@ export function useSlashMenu({
       setCaretOffset(el, state.slashIndex);
     }
     setState(null);
-    item.run(node.id, ctx());
+    item.run(node.id, ctx(), el.dataset.historyKey);
   };
 
   // Intercept navigation keys while open. Returns true if it consumed the

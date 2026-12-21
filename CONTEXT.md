@@ -8,6 +8,12 @@ The ubiquitous language for dotflowy's outline domain. A glossary, not a spec â€
 A single item in the outline. Owns its text and, via child pointers, its subtree. Every node has exactly one Kind; "bullet" names one kind of node, not the node itself.
 _Avoid_: item, bullet (when precision matters), block
 
+**Creating app**:
+The app that added a note. Its icon identifies the creator, even when the note describes an item from another service.
+
+**Original service**:
+Where the item behind a note lives. For an email saved by Muse, the creating app is Muse and the original service is Gmail. A note can name the service without a link to the item.
+
 **Locked**:
 An owner-controlled state that prevents changes to a node's content and its full descendant subtree until the owner unlocks it in the editor. A locked subtree may still move intact.
 _Avoid_: read-only, frozen, protected
@@ -104,7 +110,7 @@ The node identified with one local calendar day. It owns that day's captured and
 _Avoid_: day page, journal entry (that names a child, not the dated parent)
 
 **Day stream**:
-How a zoomed Daily note reads: one page per calendar day, continuing into the days before and after it, so scrolling steps through days in order. Shown only for day notes, never for weeks, months, years, or the Daily container.
+An optional way to read Daily notes: one page per calendar day, continuing into the days before and after it, so scrolling steps through days in order. Shown only for day notes, never for weeks, months, years, or the Daily container.
 _Avoid_: day view, journal, feed, timeline
 
 **Empty day**:

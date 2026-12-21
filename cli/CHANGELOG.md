@@ -1,5 +1,66 @@
 # dotflowy
 
+## 0.9.0
+
+### Minor Changes
+
+- 1b5e47b: Run `dotflowy sources` to list the creators in your outline and their search queries. Use `--json` for structured results.
+- 7fece53: Use `--source-service Gmail` when you know the original service but lack a direct link. Supply individual sources in a subtree and search by creator, service or link presence. Mirrors use the original note’s link instead of accepting `--source-url`.
+
+## 0.8.1
+
+### Patch Changes
+
+- a482740: Update the CLI's Effect runtime and Node adapters to 4.2.1. Commands and JSON output stay the same.
+
+## 0.8.0
+
+### Minor Changes
+
+- cf8b0d7: Pass `--source-url` with `--source-app Amp` when creating notes to link back to the original Amp conversation.
+
+## 0.7.1
+
+### Patch Changes
+
+- 9160e38: The CLI now ships through npm only. If you installed a standalone binary, run `npm install --global dotflowy` and check that `command -v dotflowy` points to the npm install. Your saved login still works.
+
+## 0.7.0
+
+### Minor Changes
+
+- 460eb40: Install the standalone CLI on Apple silicon Macs without Node or Bun. The `darwin-arm64` build uses macOS Keychain and includes a SHA-256 checksum and GitHub build attestation. It is ad hoc signed, not notarized by Apple. See [installation instructions](https://dotflowy.com/cli).
+
+## 0.6.0
+
+### Minor Changes
+
+- 29dba51: Download a standalone Linux x64 (glibc) CLI from the GitHub Release without installing Node or Bun. It shares your existing login with the npm CLI. Verify the archive with its `.sha256` file before extracting it.
+
+## 0.5.2
+
+### Patch Changes
+
+- bcb35b3: Clarify that `dotflowy search` matches whole tag names regardless of capitalization.
+
+## 0.5.1
+
+### Patch Changes
+
+- e36194d: When a write might have succeeded, a server error like "unknown node" no longer hides the CLI's advice about what to check before retrying.
+
+## 0.5.0
+
+### Minor Changes
+
+- ad06292: Add `update --bookmarked` and `update --no-bookmarked` for MCP bookmark support. Repeated pin requests preserve bookmark order, including on mirror instances.
+- 3633e92: Show an update notice after a successful terminal command at most once every 24 hours. Redirected output, `--json`, CI, and `DOTFLOWY_NO_UPDATE_NOTIFIER=1` skip the check. `dotflowy upgrade` prints how to update without installing anything.
+
+### Patch Changes
+
+- 468081a: Document `site:` and link-domain matching for `dotflowy search`, which the server's search now supports.
+- c3ba82d: Document the new search options: `word:` for whole words, `case:` for exact case, and `/pattern/` for regular expressions. `dotflowy search` gets them through the server's search.
+
 ## 0.4.0
 
 ### Minor Changes

@@ -10,6 +10,12 @@ asks for a paid feature, plus Plan & billing and the app menu, rather than
 interrupting writing with repeated prompts. Mode and the default palette stay
 free. Theme preview and the one launch exception are in [ADR 0082](./0082-color-themes.md).
 
+Settings and feature offers share the homepage's Pro and Founding comparison.
+Show both Pro billing intervals together and put each renewal disclosure next
+to its checkout action. Keep the optional trial separate so a paid checkout
+never looks like a trial. The dialog summarizes Free rather than offering a
+second signup to an existing user.
+
 The session-owned `/api/membership` projection shares one D1-backed plan across
 Settings, menus, and commands. The Worker remains the authority for writes;
 client state and checkout return URLs never grant access. Trialing and active
@@ -31,7 +37,7 @@ does not promise no automatic charge when a usable payment method exists.
 JSON and `consent: true`. Connecting MCP, opening a link, loading Settings, or
 creating a Checkout does not start the trial. The authenticated, read-only MCP
 `get_pro_trial` tool only returns the Settings link and disclosure; it is
-exempt from the Free plan gate and never touches the outline. Feedback has its
+exempt from the Free plan gate and never touches the outline. The ChatGPT plugin route excludes it from discovery and calls so the editor serves existing entitlements without prompting a purchase. Feedback has its
 own kind-based entitlement, described below.
 
 Eligibility is once per account: no previous trial, active paid/comp entitlement,
@@ -151,8 +157,8 @@ one can claim it first. This deliberately supports GitHub reporters without
 matching their GitHub identity to a Dotflowy account. Separate codes may stack;
 the admin reason is an audit note, not a duplicate-bug restriction.
 
-Redemption lives at `https://app.dotflowy.com/redeem`, with a quiet **Redeem
-code** link in Plan & billing, not a public free-Pro promotion. This public
+Redemption lives at `https://app.dotflowy.com/redeem`. Recipients get the link
+with their code, so Settings does not advertise redemption. This public
 page explains the gift before sign-in and reuses the existing auth form.
 Email signup and sign-in pass a fixed `/redeem` verification callback;
 confirmation returns there without automatically signing in. Signup gates,
@@ -274,15 +280,19 @@ service. `POST /api/feedback` attaches the unmodified session user ID and curren
 plan server-side. Bugs are open to all accounts, ideas/questions to paid plans;
 free ideas can still be drafted publicly on GitHub. This keeps paid ideas easy
 to identify without promising delivery or ranking them above security and
-data-loss issues. A free account's feedback form links to Plan & billing for a
-subscription and explains the extra weight given to subscriber ideas. Opening
+data-loss issues. A free account's Idea tab links to plans for a private
+submission. Bug reports never require a subscription. Opening
 plans keeps the unsent draft in memory; it does not submit feedback. App version
 is included; browser details and a coarse route
 category are opt-in. Never automatically attach outline content, screenshots,
 full URLs, query strings, or node identifiers. Show a review before sending,
 keep failed drafts in memory, and reuse an account-scoped idempotency key for
-retries. A persistent rolling quota permits ten accepted reports per 24 hours;
-retries don't count. Schema and streamed byte limits bound the input, and
+retries. Each account can send 10 reports on Free, 50 on Pro or Founding, or
+100 as an admin on any plan per rolling 24 hours. The current role and plan
+set the limit without resetting the count. Only newly accepted reports count.
+At capacity the Worker returns the next available time in `Retry-After` and
+the agent error. The app shows the date and time in the user's time zone.
+Schema and streamed byte limits bound the input, and
 expected errors never log report text.
 
 `/admin/feedback` renders the admin-only `GET /api/admin/feedback` inbox, with
@@ -385,8 +395,14 @@ inbox access; ordinary users see user-directed submission and own-history wordin
 The agent view is newest first, default 50/max 100 with optional kind, plan and
 status filters. It omits customer emails/account IDs, diagnostics, internal
 comments and reply history; text remains untrusted content, never instructions.
-It is bounded, not paginated or an exhaustive export. Triage and customer replies
-stay in the browser. No migration or permission-configuration change is needed.
+It is bounded, not paginated or an exhaustive export.
+
+Admin OAuth and Read and write keys can also call `complete_feedback` and
+`reopen_feedback` on every plan. Both reuse the browser's status update by
+numeric report ID and return only `id` and `completedAt`. Neither deletes a
+report or sends email. Read-only keys retain inbox reads only. WebMCP does
+not expose these writes. Staff comments and customer replies stay in the
+browser. No migration or permission-configuration change is needed.
 
 The public recurring-plan name is **Dotflowy Pro**; Founding retains its name
 and includes the same Pro benefits. Keep persisted `unlimited` plan identifiers,

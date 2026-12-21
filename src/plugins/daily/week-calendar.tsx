@@ -16,7 +16,6 @@
 // no parallel week math.
 
 import { useParams } from "@tanstack/react-router";
-import { Effect } from "effect";
 import { useReducedMotion } from "motion/react";
 import {
   useLayoutEffect,
@@ -28,6 +27,7 @@ import {
 
 import { ChevronLeftIcon, ChevronRightIcon, RefreshIcon } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { ActionButton } from "@/plugins/kit";
 
 import type { PluginContext } from "../types";
 
@@ -46,8 +46,10 @@ import {
 import { useEditorFeatures } from "../../data/editor-features";
 import { scrollStreamTo, useStreamView } from "../../data/view-stream";
 import { useScaffoldKey } from "./daily-index";
+import { useDateRouteAlias } from "./date-route-alias";
+import { isDayRoute } from "./day-stream";
 import { useDaysWithContent } from "./days-with-content";
-import { getOrCreateDay } from "./get-or-create";
+import { dateTarget } from "./get-or-create";
 import { MonthPickerButton } from "./month-picker";
 
 const WEEKDAY_INITIALS = {
@@ -65,23 +67,31 @@ type SelectionHandoff = {
 };
 
 let pendingSelectionHandoff: SelectionHandoff | null = null;
-let latestSelectionRequest = 0;
 
-export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
-  const { weekStart, weekStrip } = useEditorFeatures();
+export function useVisibleDay() {
   const params = useParams({ strict: false });
   const rootId = params.nodeId ?? null;
   // Reactive: the zoom root's scaffold key (null unless it maps to a scaffold
   // node). The strip only shows for a DAY -- week/month/year/container pages and
   // non-daily pages get nothing ("which day is selected?" has no answer there).
+  // A date route (a day with no note yet, issue #608) is its own day.
   const scaffoldKey = useScaffoldKey(rootId ?? "");
-  const routeDay =
-    scaffoldKey && scaffoldKeyKind(scaffoldKey) === "day" ? scaffoldKey : null;
+  const routeDay = isDayRoute(rootId)
+    ? rootId
+    : scaffoldKey && scaffoldKeyKind(scaffoldKey) === "day"
+      ? scaffoldKey
+      : null;
   // In the Day stream the selected day follows the scroll (ADR 0070): the day
   // in view, not the route's anchor day.
   const streamView = useStreamView();
   const inStream = routeDay !== null && streamView?.anchor === routeDay;
-  const dayKey = inStream ? streamView.inView : routeDay;
+  return { dayKey: inStream ? streamView.inView : routeDay, inStream };
+}
+
+export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
+  const { dayStream, weekStart, weekStrip } = useEditorFeatures();
+  useDateRouteAlias();
+  const { dayKey, inStream } = useVisibleDay();
 
   const reduceMotion = useReducedMotion();
   // Ephemeral paging offset from the zoomed day's week (ADR 0054, decision 5):
@@ -142,15 +152,21 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
   if (!weekStrip || !dayKey || !visibleWeek || days.length !== 7) return null;
 
   const today = localDateKey();
-  const monthKey = weekKeyToMonthKey(visibleWeek);
-  const monthYear = monthKey
-    ? `${monthLabel(monthKey)} ${monthKeyToYearKey(monthKey)}`
-    : "";
-  const weekRange = weekLabel(visibleWeek);
   const paged = offset !== 0;
+  // A week can straddle months. Open the picker on the date we're showing.
+  const followDay = dayStream && inStream && !paged;
+  const monthKey = followDay
+    ? dayKey.slice(0, 7)
+    : weekKeyToMonthKey(visibleWeek);
+  const label = followDay
+    ? formatDateFull(dayKey)
+    : monthKey
+      ? `${monthLabel(monthKey)} ${monthKeyToYearKey(monthKey)}`
+      : "";
+  const weekRange = weekLabel(visibleWeek);
 
   const iconBtn =
-    "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground";
+    "flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground max-md:size-11";
 
   return (
     <nav
@@ -163,8 +179,7 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
       {/* Orientation row: paging chevrons flank a quiet month+year label and the
           week range; a snap-back affordance appears while paged. */}
       <div className="flex items-center gap-1">
-        <button
-          type="button"
+        <ActionButton
           aria-label="Previous week"
           className={iconBtn}
           onClick={() => {
@@ -173,11 +188,12 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
           }}
         >
           <ChevronLeftIcon className="size-4" />
-        </button>
+        </ActionButton>
         <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
           {monthKey ? (
             <MonthPickerButton
               monthKey={monthKey}
+              label={label}
               selectedDayKey={dayKey}
               weekStart={weekStart}
               getCtx={getCtx}
@@ -188,21 +204,23 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
               data-testid="week-calendar-month"
               className="truncate text-xs font-medium text-foreground"
             >
-              {monthYear}
+              {label}
             </span>
           )}
           <span
             data-testid="week-calendar-week-range"
-            className="shrink-0 rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[0.65rem] leading-none text-muted-foreground"
+            className={cn(
+              "shrink-0 text-xs text-muted-foreground max-[420px]:hidden",
+              !paged && "max-md:hidden",
+            )}
           >
             {weekRange}
           </span>
           {paged ? (
-            <button
-              type="button"
+            <ActionButton
               aria-label="Back to the current week"
               data-testid="week-calendar-snapback"
-              className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[0.65rem] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              className="flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground max-md:min-h-11"
               onClick={() => {
                 setSelectionHandoff(null);
                 setOffset(0);
@@ -210,11 +228,10 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
             >
               <RefreshIcon className="size-3" />
               This week
-            </button>
+            </ActionButton>
           ) : null}
         </div>
-        <button
-          type="button"
+        <ActionButton
           aria-label="Next week"
           className={iconBtn}
           onClick={() => {
@@ -223,7 +240,7 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
           }}
         >
           <ChevronRightIcon className="size-4" />
-        </button>
+        </ActionButton>
       </div>
 
       {/* The seven day pills. No entrance animation (ADR 0054, decision 4):
@@ -239,8 +256,7 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
           const dayOfMonth = Number(key.slice(8, 10));
           return (
             <li key={key}>
-              <button
-                type="button"
+              <ActionButton
                 aria-label={formatDateFull(key)}
                 aria-pressed={selected}
                 data-day-key={key}
@@ -255,53 +271,26 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
                     setOffset(0);
                     return;
                   }
-                  const request = ++latestSelectionRequest;
+                  // Write-free (issue #608): the day's note, or its date
+                  // while it has none. A PLAIN navigation, not a zoom morph --
+                  // the selection pill IS the transition (ADR 0054).
                   const calendar = event.currentTarget.closest("nav");
-                  const ctx = getCtx();
-                  // Seed-free get-or-create (the date-chip semantics, ADR
-                  // 0038/0041: no seeded entry line, no ?focus=last), but a
-                  // PLAIN navigation (`morph: false`) -- the selection pill IS
-                  // the transition, so a zoom morph would stack a redundant
-                  // title pop-in over it (ADR 0054).
-                  ctx.run(
-                    Effect.promise(async () => {
-                      const dayId = await getOrCreateDay(key, {
-                        failureToast: "Couldn't open that daily note",
-                      });
-                      // Latest click wins. Also drop a late continuation when
-                      // another navigation already detached this calendar.
-                      if (
-                        !dayId ||
-                        request !== latestSelectionRequest ||
-                        !calendar?.isConnected
-                      ) {
-                        return;
-                      }
-                      const paintedSelection =
-                        calendar.querySelector<HTMLElement>(
-                          "[data-week-calendar-selection]",
-                        );
-                      const destinationButton =
-                        calendar.querySelector<HTMLElement>(
-                          `[data-day-key="${key}"]`,
-                        );
-                      pendingSelectionHandoff =
-                        !reduceMotion && paintedSelection && destinationButton
-                          ? {
-                              dayKey: key,
-                              // Measure at commit time, after any resize or
-                              // in-flight prior tween, not at click time.
-                              x:
-                                paintedSelection.getBoundingClientRect().left -
-                                destinationButton.getBoundingClientRect().left,
-                            }
-                          : null;
-                      ctx.nav.open(dayId);
-                    }),
+                  const paintedSelection = calendar?.querySelector<HTMLElement>(
+                    "[data-week-calendar-selection]",
                   );
+                  pendingSelectionHandoff =
+                    !reduceMotion && paintedSelection
+                      ? {
+                          dayKey: key,
+                          x:
+                            paintedSelection.getBoundingClientRect().left -
+                            event.currentTarget.getBoundingClientRect().left,
+                        }
+                      : null;
+                  getCtx().nav.open(dateTarget(key));
                 }}
                 className={cn(
-                  "group relative flex w-full scale-100 flex-col items-center gap-0.5 rounded-md border-2 border-transparent px-1 py-1.5 text-xs transition-[color,background-color,border-color,transform] after:pointer-events-none after:absolute after:-inset-1 after:rounded-md after:border-[3px] after:border-transparent after:content-[''] data-[external-drop-active]:scale-[1.03] data-[external-drop-active]:border-primary data-[external-drop-active]:bg-muted! data-[external-drop-active]:text-foreground! data-[external-drop-active]:after:border-primary/20",
+                  "group relative flex min-h-11 w-full scale-100 flex-col items-center gap-0.5 rounded-2xl border-2 border-transparent px-1 py-1.5 text-xs transition-[color,background-color,border-color,scale] after:pointer-events-none after:absolute after:-inset-1 after:rounded-2xl after:border-3 after:border-transparent after:content-[''] data-[external-drop-active]:scale-[1.03] data-[external-drop-active]:border-primary data-[external-drop-active]:bg-muted data-[external-drop-active]:text-foreground data-[external-drop-active]:after:border-primary/20",
                   selected
                     ? "text-primary-foreground"
                     : isToday
@@ -322,7 +311,7 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
                     data-week-calendar-selection=""
                     style={selectionStyle}
                     className={cn(
-                      "absolute inset-0 rounded-md bg-primary group-data-[external-drop-active]:hidden",
+                      "absolute inset-0 rounded-2xl bg-primary group-data-[external-drop-active]:hidden",
                       !reduceMotion &&
                         selectionInitialX !== 0 &&
                         "week-calendar-selection-slide",
@@ -330,10 +319,10 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
                     onAnimationEnd={() => setSelectionHandoff(null)}
                   />
                 ) : null}
-                <span className="relative text-[0.6rem] leading-none opacity-70 group-data-[external-drop-active]:text-foreground!">
+                <span className="relative text-(length:--text-calendar) leading-none opacity-70 group-data-[external-drop-active]:text-foreground">
                   {WEEKDAY_INITIALS[weekStart][i]}
                 </span>
-                <span className="relative leading-none tabular-nums group-data-[external-drop-active]:text-foreground!">
+                <span className="relative leading-none tabular-nums group-data-[external-drop-active]:text-foreground">
                   {dayOfMonth}
                 </span>
                 {/* Content dot: this day has a mapped node with children. Sits
@@ -346,7 +335,7 @@ export function WeekCalendar({ getCtx }: { getCtx: () => PluginContext }) {
                     hasContent ? "opacity-70" : "opacity-0",
                   )}
                 />
-              </button>
+              </ActionButton>
             </li>
           );
         })}

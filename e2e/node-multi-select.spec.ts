@@ -179,7 +179,13 @@ test("filtered mirror selection uses its own render path for visibility, caret e
   await expect(li(page, "a").nth(1)).not.toHaveAttribute("data-selected", /.*/);
   await expect(li(page, "b")).not.toHaveAttribute("data-selected", /.*/);
   await page.keyboard.press("ArrowDown");
-  await expect(page.getByRole("menuitem", { name: /^Move/ })).toBeFocused();
+  await expect(
+    page.getByRole("menuitem", { name: /^Copy link/ }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    page.getByRole("menuitem", { name: /^Move(?! up| down| to)/ }),
+  ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(text(page, "c").nth(0)).toBeFocused();
   await page.keyboard.press("ArrowDown");
@@ -747,10 +753,15 @@ test("selection menu keyboard navigation preserves the slab, IME, and caret rest
   await page.keyboard.press(`${MOD}+a`);
   const menu = page.getByRole("menu", { name: "Selection actions" });
   const copy = menu.getByRole("menuitem", { name: /^Copy as Markdown/ });
-  const move = menu.getByRole("menuitem", { name: /^Move/ });
+  const move = menu.getByRole("menuitem", { name: /^Move(?! up| down| to)/ });
   await expect(copy).toBeFocused();
   await page.keyboard.press("ArrowDown");
+  await expect(
+    page.getByRole("menuitem", { name: /^Copy link/ }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
   await expect(move).toBeFocused();
+  await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
   await expect(copy).toBeFocused();
   await page.keyboard.press("End");
@@ -789,6 +800,10 @@ test("selection menu keyboard navigation preserves the slab, IME, and caret rest
   await expect(page.locator("body")).not.toHaveClass(/dragging-active/);
   await page.mouse.up();
   await expect(copy).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    page.getByRole("menuitem", { name: /^Copy link/ }),
+  ).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(move).toBeFocused();
   await page.keyboard.press("Home");
@@ -888,7 +903,13 @@ test("actions menu: Move relocates the whole run under one destination", async (
     menu.getByRole("menuitem", { name: /^Copy as Markdown/ }),
   ).toBeFocused();
   await page.keyboard.press("ArrowDown");
-  await expect(menu.getByRole("menuitem", { name: /^Move/ })).toBeFocused();
+  await expect(
+    page.getByRole("menuitem", { name: /^Copy link/ }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    menu.getByRole("menuitem", { name: /^Move(?! up| down| to)/ }),
+  ).toBeFocused();
   await page.keyboard.press("Space");
 
   // The destination picker opens; pick delta (not in the moved subtrees).
@@ -1121,6 +1142,31 @@ test("a gutter drag selects the sibling run and survives the release click", asy
   await expect(li(page, "a")).not.toHaveAttribute("data-selected", /.*/);
 });
 
+test("drags from either outer margin preview the range until release", async ({
+  page,
+}) => {
+  await load(page);
+  const viewport = (await page.locator(".outline-scroll").boundingBox())!;
+  const marquee = page.locator(".selection-marquee");
+  for (const x of [viewport.x + 24, viewport.x + viewport.width - 24]) {
+    const start = await center(page, "c");
+    const end = await center(page, "b");
+    await page.mouse.move(x, start.y);
+    await page.mouse.down();
+    await expect(marquee).toBeHidden();
+    await page.mouse.move(end.x, end.y, { steps: 6 });
+    await expect(li(page, "b")).toHaveAttribute("data-selected", "top");
+    await expect(marquee).toBeVisible();
+    const box = (await marquee.boundingBox())!;
+    expect(box.x).toBeCloseTo(Math.min(x, end.x), 0);
+    expect(box.width).toBeCloseTo(Math.abs(x - end.x), 0);
+    await page.mouse.up();
+    await expect(marquee).toBeHidden();
+    await expect(li(page, "c")).toHaveAttribute("data-selected", "bottom");
+    await page.keyboard.press("Escape");
+  }
+});
+
 test("a drag across parents snaps to the common parent's children, and shrinks back", async ({
   page,
 }) => {
@@ -1130,6 +1176,8 @@ test("a drag across parents snaps to the common parent's children, and shrinks b
   await page.mouse.down();
   const bank = await gutter(page, "k");
   await page.mouse.move(bank.x, bank.y, { steps: 6 });
+  const count = page.getByText(/^\d+ selected$/);
+  await expect(count).toHaveText("5 selected");
   // The slab's bottom edge is r's last descendant row.
   await expect(li(page, "g")).toHaveAttribute("data-selected", "top");
   await expect(li(page, "r")).toHaveAttribute("data-selected", "middle");
@@ -1138,7 +1186,9 @@ test("a drag across parents snaps to the common parent's children, and shrinks b
 
   const eggs = await gutter(page, "e");
   await page.mouse.move(eggs.x, eggs.y, { steps: 6 });
+  await expect(count).toHaveText("2 selected");
   await page.mouse.up();
+  await expect(count).toBeHidden();
   await expect(li(page, "m")).toHaveAttribute("data-selected", "top");
   await expect(li(page, "e")).toHaveAttribute("data-selected", "bottom");
   await expect(li(page, "r")).not.toHaveAttribute("data-selected", /.*/);

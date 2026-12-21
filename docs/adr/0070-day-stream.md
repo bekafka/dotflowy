@@ -4,6 +4,42 @@ status: accepted
 
 # The day stream replaces the single-day page
 
+## December 19 amendment: opt-in experiment
+
+Daily notes open one day at a time by default. Settings → Experiments →
+Day Stream is the only way to opt in. It uses a new account preference,
+`experiment:day-stream`, off until loaded. We neither read nor rewrite the old
+`daily:day-stream` choice. The experiment includes Show, Fold and Skip for Empty
+days. Week strip and Week start stay with Daily notes. Daily notes must be on
+to use the experiment.
+
+In a multi-day stream, the sticky week strip's calendar button names the day
+in view, including its weekday, and opens that date's month even when the week
+spans two months. Paging away restores the month and year until the strip
+returns to the visible day. Single-day navigation keeps the month label.
+
+Browsing stays write-free in either mode. Only a date route can stand in for
+a missing node: a stale mapping for a deleted note must not hide the missing
+bullet notice. When someone starts an Empty day and then types elsewhere while
+its claim is pending, new-day creation waits for earlier writes and their sync
+echo before taking the sequence guard for the calendar plan (ADR 0068). If
+the cursor advances, reload the day mappings before sorting siblings. Repeat
+the check after each wait, never replay the write. A failed claim or batch
+leaves the draft in the mounted editor for the next input to retry. Fold and
+Skip also track peers filling or clearing a seeded entry without moving it.
+
+The stream owns scroll anchoring. Native browser anchoring can otherwise
+apply a second correction when a synced branch opens above a focused row.
+Keep a visible editor in place, or the reading position when focus has scrolled
+away, including through embed growth, structural changes and viewport resize.
+An upward wheel gesture loads earlier pages as it approaches the edge. Wait
+for touch momentum and pointer drags to settle before inserting earlier days.
+If a swipe stops at the top of the loaded days, load as soon as the finger
+lifts so the next swipe can continue. Swiping an editor fully out of view
+ends editing. Tap a row to resume; scrolling never chooses a new text target.
+The November report did not identify a gesture or device, so testing these
+cases cannot establish whether they account for every reported jump.
+
 ## November 8 amendment: temporary suspension
 
 The Day stream shipped prematurely and scrolling between days can jump or skip.
@@ -22,9 +58,19 @@ Today retains write-intent seeding; date browsing remains seed-free. The Week
 strip and Week start options remain available. CLI, MCP, and capture are unchanged.
 An old `/$nodeId?day=...` URL opens the anchor node named in the path, ignoring
 the stream-only day parameter, as the existing stream-off fallback already did.
-Visiting an empty day through date navigation may create its dated node and
-scaffold, but does not seed a child. Unlike streaming, browsing those dates is
-not a placeholder-only preview.
+Browsing to a day with no note writes nothing (issue
+[#608](https://github.com/cameronapak/dotflowy/issues/608)). Date chips, week-strip
+pills, and the month picker open the date itself at `/YYYY-MM-DD`. With the
+stream off, that route gets a one-day stream: the Empty day placeholder, whose
+first keystroke creates the day, its scaffold, and the typed entry through the
+existing get-or-create. Once the day has a note, those surfaces open the node.
+Today, `/today`, and Cmd+K's Go to Today still create and seed the day. Existing
+empty days are left as they are.
+A date route whose day already has a note resolves to the note's address,
+except on the page where that note was just written, so the caret stays; a
+`?q=` filter resolves it there too. Before re-enabling the stream, check that a
+deleted day's old `/<dayId>` URL still shows "doesn't exist" rather than an
+Empty day placeholder: the editor skips that notice for any root a stream claims.
 
 This is a client release, not a remote kill switch: an already-open old bundle
 keeps its old behavior until reloaded. Re-enabling the stream requires a code

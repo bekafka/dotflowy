@@ -16,18 +16,21 @@ Rotation is an explicit replacement, not a permission change or automatic renewa
 
 The existing daily 09:00 UTC cron sends an expiration reminder when a live, verified owner's key has at most seven days remaining. Migration 0016 records delivery per expiration and adds a bounded, token-fenced claim so concurrent sweeps do not normally duplicate a send. Failed sends release the claim; interrupted sends can retry after five minutes. Rotation gives the new expiration its own reminder eligibility. Messages contain the key's name, permission, expiration, and a canonical Settings link, never a secret. Revoked, expired, deleted-owner, unverified-email, and password-invalidated keys are excluded. Missing email configuration skips without marking delivery. Provider acceptance followed by interruption before the database stamp can still cause a duplicate; the email binding has no idempotency guarantee. Reminder work runs on `ctx.waitUntil`, independently of the awaited backup sweep.
 
+Each reminder sweep uses two workers that take the next key in expiration order as soon as either finishes. One stalled send leaves the other worker free to continue. If both stall, the sweep cannot advance. The sweep waits for both workers, and the five-minute lease limits claim ownership, not send duration.
+
 The existing `capture_key` table remains the one store, with an added permission column defaulting to capture. Existing `dfc_` secrets remain valid; newly issued secrets use `dfk_`. Secrets contain 256 random bits, are revealed once, and are stored only as SHA-256 digests. Authentication reads live identity, permission, expiration, and password version on every request. Revocation, account deletion, and password change/reset invalidate keys; sign-out does not. Management stays cookie-session authenticated with origin checks and a fresh-session requirement for creation. `/api/keys` is canonical; `/api/capture-keys` is a compatibility alias whose creation contract remains capture-only.
 
 ## MCP and CLI
 
 Incoming capture connections share this lifecycle, not a parallel token store.
 Their source, fixed Daily note timezone and last successful receipt are optional
-key metadata. Rotation preserves that configuration and the connection's URL.
-Expiration reminders link to connection setup and remind users to replace the
-authorization header in the sending app. The first adapter is Sandbar Stream;
-see [ADR 0097](./0097-stream-capture-connection.md) for its payload and limits.
+key metadata. Rotation preserves that configuration. Expiration reminders link
+to connection setup and tell users what to replace in the sending app:
+[Sandbar Stream](./0097-stream-capture-connection.md) keeps the same URL and
+needs a new authorization header. [Voicenotes](./0105-voicenotes-summaries.md)
+needs a new private webhook URL because the URL contains the key.
 
-API keys and OAuth use the same MCP handler, per-user Durable Object routing through `resolveUserId`, paid-plan gate, node limits, and spoiler redaction. Read-only discovery publishes only the registry's read-only tools. The dispatcher independently rejects direct calls to write tools before validation or execution, including import, mirror, move, and daily-note operations. New tools must declare their read-only status in the registry; metadata is server-owned, not a client assertion.
+API keys and OAuth use the same MCP handler, per-user Durable Object routing through `resolveUserId`, paid-plan gate, node limits, and spoiler redaction. Read-only discovery publishes only the registry's read-only tools. The dispatcher independently rejects direct calls to write tools before validation or execution, including import, mirror, move, and daily-note operations. New tools must declare the permissions they require in the registry; a tool that does not require `outline.write` is published read-only ([ADR 0100](./0100-one-permission-table.md)). Metadata is server-owned, not a client assertion.
 
 Feedback extends this surface without a new permission preset or grant. Read and write keys may submit user-directed feedback, with the same kind-based membership rules as the app. Read-only and Read and write keys can view their owner's submitted feedback on every plan, including exact reference lookup; server-owned identity always scopes the query. An admin's Read-only or Read and write key may read the bounded inbox, but only while its owner passes the existing server admin policy. Discovery and direct calls both enforce that role; non-admin keys never gain access to other accounts' feedback. Capture only remains unchanged. See [ADR 0087](./0087-membership-experience.md#agent-feedback-access).
 

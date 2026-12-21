@@ -15,7 +15,7 @@ fast follow-up edit computed against the half-applied state, persists a fan/dang
 — moves, indent/outdent — were always one PATCH = one frame, which is why _reordering_ never
 corrupted; the damage clustered in create/delete-heavy areas.)
 
-**The cure — `runStructural` (`structural.ts`), two properties, both required:**
+**The guarantees of `runStructural` (`structural.ts`):**
 
 - **P1 (atomic):** wrap every tree-shape edit so all its `nodesCollection.insert/update/delete`
   calls join ONE `createTransaction`, whose `mutationFn` ships them as a single `persistBatchE` →
@@ -27,19 +27,38 @@ corrupted; the damage clustered in create/delete-heavy areas.)
   completion unless its echo has already landed** (`recomputeOptimisticState`, `state.js`). Without
   the wait the view would briefly revert to pre-op, and a fast follow-up edit would re-create a fan.
 - **P3 (serialize on the wire):** `persistBatchE` (`api.ts`) chains every batch POST off the previous
-  one's response (`batchTail`) so the DO receives rapid batches in client-call order. P1/P2 keep the
+  one's response (`writeTail`) so the DO receives rapid batches in client-call order. P1/P2 keep the
   _local_ state consistent, but two quick edits open independent transactions whose `mutationFn`s
   fire **concurrent** fetches — and separate requests have no ordering guarantee (HTTP/2 muxing). The
   DO stamps each frame's `seq` in arrival order, so a later batch landing first would let its repoint
   of a shared follower be overwritten by the earlier batch's stale one — a persisted fan, the exact
   bug, despite atomic frames. Serializing makes logical order == persisted order; the overlay is
   already on screen so the added round-trip is invisible.
+- **P4 (reject stale plans):** two devices can split the same bullet offline and each send a
+  valid batch. Accepting both gives two successors the same predecessor. Ordinary browser batches
+  keep the applied `baseSeq` from before the first mutation, even through retries. Inside the write
+  transaction the DO requires every intervening frame to be retained. The page already sees its
+  own queued edits. Across peer edits, accept a simple split only if the halves still reconstruct
+  the saved source and its immediate follower has not moved. Relink that follower using its live
+  text. Other stale structural edits roll back. History still requires an exact `expectedSeq` match. Older
+  clients that omit both preconditions retain the previous behavior.
+- **P5 (recognize retries):** ordinary browser batches keep a `batchId` UUID across transport
+  attempts. The final frame stores `batch:<uuid>` in the same indexed receipt column as PATCH
+  (ADR 0010). Return its sequence before checking whether a split still fits: a peer may have
+  joined the halves after the original commit. With no receipt, require replay coverage from
+  `baseSeq` so eviction cannot turn a retry into a new write. Guarded history stays single-attempt.
 
 Field generations and structural writes now share that send order. Each structural submission
 closes the open field generation before reserving its position. Otherwise an earlier PATCH could
 overwrite a split, or fields from opposite sides of a split could merge into the same PATCH.
 The queue releases on the HTTP response, not the echo; each field generation keeps its shared
 success or failure result.
+
+The named exports in `api.ts` share one queue for the active outline. Keep collection writes,
+structural edits and undo on that same queue. `createWriteQueue(fetch)` binds a separate
+`NodesFetch` transport to an independent lane, including its field flushes. Each lane owns its
+field acknowledgement listener and undo barrier: the barrier waits only for that lane and returns
+its highest acknowledged field or batch sequence (zero before the first acknowledgement).
 
 **The structural-vs-field split is deliberate.** Only tree-shape ops route through `runStructural`
 (insert/indent/outdent/move/reparent/remove, history undo/redo restore, the daily get-or-create).

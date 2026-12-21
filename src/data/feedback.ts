@@ -6,7 +6,7 @@ export const FeedbackKind = Schema.Literals(["bug", "idea", "question"]);
 export type FeedbackKind = typeof FeedbackKind.Type;
 
 /** Only coarse categories cross the boundary, never a URL or node identifier. */
-export const FeedbackRoute = Schema.Literals(["outline", "settings", "other"]);
+const FeedbackRoute = Schema.Literals(["outline", "settings", "other"]);
 
 export const FeedbackContext = Schema.Struct({
   appVersion: Schema.String.check(
@@ -61,7 +61,7 @@ export const FeedbackHistory = Schema.Struct({
 });
 export type FeedbackHistory = typeof FeedbackHistory.Type;
 
-export class FeedbackClientError extends Schema.TaggedError<FeedbackClientError>()(
+class FeedbackClientError extends Schema.TaggedError<FeedbackClientError>()(
   "FeedbackClientError",
   { message: Schema.String },
 ) {}
@@ -69,8 +69,9 @@ export class FeedbackClientError extends Schema.TaggedError<FeedbackClientError>
 /** Errors are fixed, safe copy: never echo the request or server diagnostics. */
 export const submitFeedback = Effect.fn("Feedback.submit")(
   function* (submission: FeedbackSubmission) {
+    const signal = yield* Effect.abortSignal;
     const response = yield* Effect.tryPromise({
-      try: (signal) => {
+      try: () => {
         // Don't transmit a node path or filter query through the Referer header.
         const options = {
           method: "POST",
@@ -87,6 +88,15 @@ export const submitFeedback = Effect.fn("Feedback.submit")(
         }),
     });
     if (!response.ok) {
+      if (response.status === 429) {
+        const retryAt = Date.parse(response.headers.get("Retry-After") ?? "");
+        const when = Number.isFinite(retryAt)
+          ? `starting ${new Date(retryAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" })}`
+          : "later";
+        return yield* new FeedbackClientError({
+          message: `You've reached the feedback limit. Retry your draft ${when}.`,
+        });
+      }
       const messages = new Map([
         [401, "Sign in again, then retry your draft."],
         [
@@ -98,10 +108,6 @@ export const submitFeedback = Effect.fn("Feedback.submit")(
           "This attempt conflicts with an earlier report. Edit your draft to start a new attempt.",
         ],
         [413, "This report is too large. Please shorten it and try again."],
-        [
-          429,
-          "You've reached the feedback limit. Wait 24 hours and retry your draft.",
-        ],
       ]);
       return yield* Effect.fail(
         new FeedbackClientError({
@@ -143,7 +149,6 @@ export const submitFeedback = Effect.fn("Feedback.submit")(
         new FeedbackClientError({
           message: "Delivery timed out. Retry this draft safely.",
         }),
-      false,
     ),
 );
 

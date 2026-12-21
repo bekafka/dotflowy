@@ -14,14 +14,20 @@ on:
 permissions:
   contents: read
 
-# Only superseded PR validation is disposable. A reusable production call uses
-# its caller's run ID and must never cancel the parent deployment or another run.
+# Never cancel the parent deployment. Production lanes stop their own work
+# when main moves, leaving the required gate and release lock intact.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  QUALITY_REF: ${{ inputs.ref }}
+
 jobs:
   checks:
+    defaults: &qualitySteps
+      run:
+        shell: bash scripts/ci-current-main.sh {0}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -38,7 +44,7 @@ jobs:
           node-version: "24"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.2"
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Format check
         run: bun run fmt:check
@@ -58,9 +64,14 @@ jobs:
           bun run check:effect
       - name: Unit tests
         run: bun run test
+      # The real Worker MCP handler serves the built CLI, so a wire
+      # change on either side fails here. Needs cli/ dependencies from above.
+      - name: Worker and CLI search and move contracts
+        run: bun run test:contract
       - name: Release automation tests
         run: |
-          bunx --no-install oxlint scripts/release.ts scripts/release.test.ts scripts/shortcut.ts scripts/shortcut.test.ts scripts/heavy-lane.ts scripts/heavy-lane.test.ts scripts/e2e-shards.ts scripts/e2e-shards.test.ts scripts/cf-dev.ts
+          bun lint --no-script scripts/release.ts scripts/release.test.ts scripts/check-source-changesets.ts scripts/lint-promises.ts scripts/pre-push.ts scripts/pre-push.test.ts scripts/shortcut.ts scripts/shortcut.test.ts scripts/heavy-lane.ts scripts/heavy-lane.test.ts scripts/e2e-shards.ts scripts/e2e-shards.test.ts scripts/cf-dev.ts
+          bun test scripts/pre-push.test.ts
           bun test scripts/release.test.ts
           bun test scripts/shortcut.test.ts
           bun test scripts/heavy-lane.test.ts
@@ -83,8 +94,30 @@ jobs:
         run: |
           git fetch --no-tags origin "$GITHUB_BASE_REF"
           bun run check:changeset
+      - name: Warn on fixed waits in tests
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          git diff -U0 --no-color "origin/$GITHUB_BASE_REF...HEAD" -- '*.test.ts' '*.test.tsx' '*.spec.ts' '*.spec.tsx' |
+            awk '
+              /^diff --git / { inHunk = 0 }
+              !inHunk && /^\+\+\+ b\// { file = substr($0, 7) }
+              /^@@ / { inHunk = 1; line = substr($3, 2) + 0 }
+              inHunk && /^\+/ {
+                if (/waitForTimeout[[:space:]]*\(|Bun\.sleep[[:space:]]*\(/)
+                  printf "::warning file=%s,line=%d::Wait on state instead of a fixed delay (CONTRIBUTING.md#testing).\n", file, line
+                line++
+              }
+            '
+      - name: Floating promises in changed files (report only)
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/deploy/validated-source' }}
+        run: time bun run lint:promises "$BASE_REF"
 
   worker:
+    defaults: *qualitySteps
     # The real-Worker browser suite needs nothing from checks. Its own runner
     # keeps a browser install and a Miniflare run off the nonbrowser lane.
     runs-on: ubuntu-latest
@@ -98,12 +131,11 @@ jobs:
           node-version: "24"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.2"
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Install Worker browser
         run: |
-          # Use the same mirror workaround as the app shards below.
-          sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+          bash scripts/ci-apt-sources.sh
           bunx playwright install --with-deps chromium
       - name: Real Worker browser persistence
         run: bun run test:e2e:worker-browser
@@ -117,6 +149,7 @@ jobs:
           retention-days: 7
 
   app:
+    defaults: *qualitySteps
     # Independent runners need no output from checks. The quality gate below
     # still requires every lane, including failed or skipped prerequisites.
     runs-on: ubuntu-latest
@@ -135,13 +168,11 @@ jobs:
           node-version: "24"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.2"
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Install Chromium
         run: |
-          # Slow Azure mirror downloads can exhaust the job before tests start.
-          # https://github.com/actions/runner-images/issues/14823
-          sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+          bash scripts/ci-apt-sources.sh
           # These shards run headless Chromium only. WebKit's 185 system
           # packages install once, in the app-webkit job.
           bunx playwright install --with-deps --only-shell chromium
@@ -174,6 +205,7 @@ jobs:
           retention-days: 7
 
   app-webkit:
+    defaults: *qualitySteps
     # Every WebKit project, on the two runners that install WebKit.
     # `check:e2e-lanes` proves this lane and the Chromium shards together run
     # each app test exactly once. Playwright's `--shard` splits the lane in two.
@@ -193,11 +225,11 @@ jobs:
           node-version: "24"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.2"
+          bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: Install WebKit
         run: |
-          sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+          bash scripts/ci-apt-sources.sh
           bunx playwright install --with-deps webkit
       # One worker. Two workers have five green runs here; raising it is its
       # own measured change. The one failure seen at two was the editor race

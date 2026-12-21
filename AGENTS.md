@@ -11,7 +11,7 @@ Keep this file brief. Put task-specific guidance behind a pointer.
 ## Guardrails
 
 - **Own technical decisions.** New plugin, route, seam, `Node` field, side-collection, or ADR-worthy behavior: read the matching ADRs, then make and document technical decisions independently. Update affected ADRs, docs, tests, and contracts in the same change. Ask Cam only for unresolved product, policy, irreversible, security, or materially ambiguous decisions. Existing delivery approvals and verification requirements still apply.
-- **Grilling is optional.** Use `/grill-with-docs` when Cam requests it; recommend it when you identify a genuinely consequential unresolved tradeoff. It remains user-invoked, not a prerequisite for technical decisions. An agent can invoke `/domain-modeling`, `/code-review`, and `/security-review`.
+- **Grilling is optional.** Use `/grill-with-docs` when Cam requests it; recommend it when you identify a genuinely consequential unresolved tradeoff. Use [domain-modeling](./.agents/skills/domain-modeling/SKILL.md) independently for terminology and ADRs.
 - **There is no client-side data migration.**
 - **Key the DO through `resolveUserId`**, never the email. The one exception is the owner-continuity bridge to `'default'`.
 - **The `/api` session check trusts the server session.**
@@ -25,6 +25,8 @@ Keep this file brief. Put task-specific guidance behind a pointer.
 - **Run the app before calling an observable change done.** Drive it in `bun run cf:dev` or an e2e spec.
 
 ## Design
+
+For app UI changes and reviews, read [DESIGN.md](./DESIGN.md) for tokens, interaction patterns and responsive checks.
 
 New feature or design: `ls docs/adr/` and read the ADRs that match the surface. Filenames name their surface except:
 
@@ -44,37 +46,32 @@ New feature or design: `ls docs/adr/` and read the ADRs that match the surface. 
 
 Find owners and tests by task: [`architecture task map`](./docs/architecture.md#task-map). Data model, new `Node` field, tree reads: [`docs/architecture.md`](./docs/architecture.md). **`rootId` is route-owned.** Setup and local dev: [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
-## Editor
+## Task guidance
 
-**A node renders in three places.** Caret, folding tokens, keymaps: [`docs/plugins.md`](./docs/plugins.md).
+Use the matching local skills together when a change crosses boundaries. If a skill isn't listed by your agent, read its linked file directly. Use Intent for package guidance the local skills don't cover.
 
-## Plugins
+- Browser, Worker, MCP or CLI operation: [add-a-capability](./.agents/skills/add-a-capability/SKILL.md). Trace each affected caller to the shared rule and check permissions at the server.
+- Lost edits, retries, Undo or reconnects: [durability](./.agents/skills/durability/SKILL.md). Distinguish server commit, HTTP acknowledgement, sync cursor and visible rows.
+- Worker SQL, pagination or slow reads: [query-design](./.agents/skills/query-design/SKILL.md). For browser collections use [db-core](./.agents/skills/db-core/SKILL.md).
+- Editor modes and transitions: [ADR 0020](./docs/adr/0020-node-selection-as-an-xstate-machine.md). Keep selection transitions in XState and socket lifetime in Effect.
+- Plugin, seam, token, kit UI, caret or keymap: [plugins guide](./docs/plugins.md). **A node renders in three places.**
 
-Plugin, seam, token, or kit UI: read [`docs/plugins.md`](./docs/plugins.md).
+## Verification
 
-## Testing
-
-Writing, reviewing, or pruning a test: read [`CONTRIBUTING.md#testing`](./CONTRIBUTING.md#testing). **A perf guard asserts a countable invariant.**
-
-## Effect
-
-**The typed-error channel in Effect is the error model.** Opensrc path and `kv-api.ts` throw: [`CONTRIBUTING.md`](./CONTRIBUTING.md).
-
-When changing Effect code, use [focused Effect feedback](./CONTRIBUTING.md#focused-effect-feedback) for before/after diagnostics, coverage checks, and the verification handoff. Keep `check:effect` as the errors-only gate.
+- Reproducing failures or writing, reviewing or pruning tests: [test-behaviour](./.agents/skills/test-behaviour/SKILL.md) and [testing rules](./CONTRIBUTING.md#testing). **A perf guard asserts a countable invariant.**
+- Test a user-visible failure no cheaper check catches, especially auth, destructive writes, retries, resolution and external formats. Extend an existing case first. Cover each behavior at the lowest layer that can reproduce it. For bug fixes, watch the regression test fail without the fix.
+- Effect code: load [effect](./.agents/skills/effect/SKILL.md) and read `$(bun run effect:src)/AGENTS.md` before editing. Use Effect for effectful work, including unstable APIs when they fit (ADR 0021). **The typed-error channel is the error model.** Run [effect:review before and after](./CONTRIBUTING.md#focused-effect-feedback), then `bun run check:effect`.
+- Code review: use `/code-review` when available. For auth, SSRF, Worker-to-DO trust or signup gates, use `/security-review` when available and check the [security model](./SECURITY_MODEL.md) directly.
 
 ## Billing
 
 Entitlements and checkout: [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 
-## Review
-
-Review: `/code-review`. Auth, SSRF, Worker-to-DO trust, or signup gate: `/security-review`.
-
 ## Release
 
-Every PR needs a root changeset, including an empty one for changes that are not news. App version bump or changelog: [ADR 0046](./docs/adr/0046-changelog-and-release-versioning.md). CLI version or npm release: [ADR 0062](./docs/adr/0062-automated-cli-releases.md). Commands: [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+Every direct push to `main` or PR needs a new root changeset, including an empty one for changes that are not news. Follow [local checks and shipping](./CONTRIBUTING.md#before-you-ship-or-open-a-pr). App version bump or changelog: [ADR 0046](./docs/adr/0046-changelog-and-release-versioning.md). CLI version or npm release: [ADR 0062](./docs/adr/0062-automated-cli-releases.md).
 
-- **CLI delivery:** after merging packaged CLI changes, follow the [CLI release handoff](./CONTRIBUTING.md#cli-release-handoff). Report either the verified npm version or the release PR awaiting publish approval; an app deploy or green version job is not CLI publication.
+- **CLI delivery:** shipping packaged CLI changes to `main` starts automatic npm publication. Follow the [CLI release handoff](./CONTRIBUTING.md#cli-release-handoff) and report the verified npm version or the failed stage; an app deploy or green version job is not CLI publication.
 
 ## Landing
 
@@ -86,7 +83,6 @@ Landing site (`landing/`, dotflowy.com): Geist only, no mono. Accents match the 
 and CodeGraph when their tools are available in this session. If absent, use
 scoped `rg` / `rg --files` for exact searches. Use Finder for behavior-level
 discovery when available. A `.codegraph/` directory alone does not provide an MCP tool.
-Use skills already listed in context before running Intent discovery.
 
 Apple Shortcut authoring: load the repo-local
 [Cherri skill](./.agents/skills/cherri/SKILL.md) and follow
@@ -96,7 +92,6 @@ Apple-only signing workflow.
 The three blocks below are written by their own tools. The `:start` and `:end`
 markers are how each tool finds its block to replace. Never hand-edit inside
 them, and never drop the markers: without them the next run appends a duplicate.
-Neither fff nor codegraph reaches `~/.opensrc/`.
 
 <!-- intent-skills:start -->
 

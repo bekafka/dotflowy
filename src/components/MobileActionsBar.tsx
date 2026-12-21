@@ -1,7 +1,5 @@
 import {
   Fragment,
-  lazy,
-  Suspense,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -9,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { ActionButton } from "@/components/ui/action-button";
 import {
   IndentIcon,
   OutdentIcon,
@@ -26,7 +25,6 @@ import {
   softwareKeyboardOpen,
   useKeyboardViewport,
 } from "../hooks/use-keyboard-viewport";
-import { useOpaqueChrome } from "../hooks/use-opaque-chrome";
 import { caretPosition } from "./caret-menu-utils";
 import { useHistoryState } from "./history-restore";
 import {
@@ -39,13 +37,6 @@ import {
   type SelectionSnapshot,
   snapshotSelection,
 } from "./wrap";
-
-// Like the header and dock, keep package glass out of desktop's editor graph.
-const Glass = lazy(() =>
-  import("@onlymoein/liquidglass").then((module) => ({
-    default: module.Glass,
-  })),
-);
 
 /**
  * The zero-arg command surface the bar drives. Each method resolves the focused
@@ -206,7 +197,8 @@ const TAP_MOVE_THRESHOLD = 10;
  * `TAP_MOVE_THRESHOLD` of where it landed — firing on `pointerdown` meant a
  * horizontal scroll of the pill triggered the button under your finger. The
  * `preventDefault` stays on `pointerdown` (that's what preserves focus; it does
- * NOT block the overflow scroll, which is governed by `touch-action`).
+ * NOT block the overflow scroll, which is governed by `touch-action`). The
+ * tap's own click is suppressed on `touchend`, so it cannot pass through.
  */
 function BarButton({
   label,
@@ -225,8 +217,7 @@ function BarButton({
   const start = useRef<{ x: number; y: number } | null>(null);
   const moved = useRef(false);
   return (
-    <button
-      type="button"
+    <ActionButton
       aria-label={label}
       aria-pressed={active}
       data-active={active || undefined}
@@ -235,7 +226,7 @@ function BarButton({
         "flex h-11 min-w-11 shrink-0 items-center justify-center rounded-full text-foreground/80",
         "transition-transform duration-100 ease-out active:scale-[0.96]",
         "active:bg-accent active:text-accent-foreground",
-        // Lit = re-press removes it (ADR 0069), so it must clear 3:1 on the glass.
+        // Lit = re-press removes it (ADR 0069), so it must clear 3:1 on the bar.
         "data-[active]:bg-foreground data-[active]:text-background",
         "disabled:opacity-35 disabled:active:scale-100",
       )}
@@ -261,9 +252,15 @@ function BarButton({
       onPointerCancel={() => {
         start.current = null;
       }}
+      // The action already ran on pointerup. Chromium hit-tests a tap's click
+      // afterward, so it would land on what the action just opened under the
+      // finger (the `/` palette's first command, the selection dock). Cancelling
+      // touchend suppresses that synthesized click; a scroll's touchend is not
+      // cancelable, so the pill still scrolls.
+      onTouchEnd={(e) => e.preventDefault()}
     >
       {children}
-    </button>
+    </ActionButton>
   );
 }
 
@@ -276,10 +273,10 @@ function Divider() {
  * pointer and shows ONLY while an editable bullet has DOM focus and the software
  * keyboard reduces the visual viewport. Position still follows useKeyboardViewport.
  *
- * Styled as a floating Liquid Glass capsule, not a full-width edge bar, so it
- * reads as a sibling of iOS's own keyboard accessory pill (which the web can't
- * remove) rather than a second bar fighting it: same shape grammar (inset, big
- * radius, translucent, soft shadow), our app-action tier above their system tier.
+ * Styled as a floating solid capsule, not a full-width edge bar, so it reads as
+ * a sibling of iOS's own keyboard accessory pill (which the web can't remove)
+ * rather than a second bar fighting it: same shape grammar (inset, big radius,
+ * soft shadow), our app-action tier above their system tier.
  * We match the FAMILY, not iOS's exact tokens (those drift per OS version).
  */
 export function MobileActionsBar({
@@ -292,7 +289,6 @@ export function MobileActionsBar({
   findFocusedId: () => string | null;
 }) {
   const coarse = useCoarsePointer();
-  const opaque = useOpaqueChrome();
   const editing = useOutlineEditing(coarse, findFocusedId);
   const { height, offsetTop } = useKeyboardViewport();
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -362,14 +358,17 @@ export function MobileActionsBar({
       // React commit. Wait for that commit rather than chase stale geometry.
       if (
         viewport &&
-        (Math.abs(parseFloat(frame.style.top) - viewport.offsetTop) > 1 ||
+        (frameRect.top < -1 ||
+          Math.abs(parseFloat(frame.style.top) - viewport.offsetTop) > 1 ||
           Math.abs(frameRect.height - viewport.height) > 1)
       )
         return;
       // Safari can report offsetTop in layout coordinates while client rects
       // are relative to the visible band. Keep both bounds in rendered coords.
-      let bottom = Math.min(frameRect.bottom, bar.getBoundingClientRect().top);
-      let top = Math.max(
+      const bottom = frame.hasAttribute("data-alongside")
+        ? frameRect.bottom
+        : Math.min(frameRect.bottom, bar.getBoundingClientRect().top);
+      const top = Math.max(
         frameRect.top,
         document.querySelector(".outline-chrome")?.getBoundingClientRect()
           .bottom ?? 0,
@@ -382,20 +381,19 @@ export function MobileActionsBar({
       // A landscape Safari keyboard can leave barely one line above the bar.
       // Reduce breathing room before giving up on revealing that line.
       const gap = Math.min(8, Math.max(0, (bottom - top - caretHeight) / 2));
-      top += gap;
-      bottom -= gap;
       // The last row needs real scroll range, not just a scroll request. Keep
       // the reservation for this editing session so Safari cannot clamp it away.
       scroller.style.setProperty(
         "--outline-keyboard-space",
-        `${Math.max(0, scroller.getBoundingClientRect().bottom - bottom)}px`,
+        `${Math.max(0, scroller.getBoundingClientRect().bottom - bottom + gap)}px`,
       );
       if (bottom - top < caretHeight) return;
+      // Don't nudge a line that Safari already exposed just to add padding.
       const delta =
         y > bottom
-          ? y - bottom
+          ? y - bottom + gap
           : y - caretHeight < top
-            ? y - caretHeight - top
+            ? y - caretHeight - top - gap
             : 0;
       if (Math.abs(delta) >= 1)
         scroller.scrollBy({ top: delta, behavior: "instant" });
@@ -449,8 +447,35 @@ export function MobileActionsBar({
     };
   }, [editing, findFocusedId]);
   useLayoutEffect(() => {
-    reconcileCaret.current?.();
-  }, [height, offsetTop]);
+    // WebKit pans fixed elements before publishing visualViewport.offsetTop.
+    // Don't paint the bar above the caret while the two disagree.
+    const frame = barRef.current?.parentElement;
+    if (!frame) return;
+    // With only one line, put controls in the opposite half of the screen.
+    // Narrowing the outline would rewrap and remeasure every virtual row.
+    const place = () => {
+      const editor = document.activeElement;
+      if (height < 76 && editor instanceof HTMLElement) {
+        frame.dataset.alongside =
+          caretPosition(editor).x < window.innerWidth / 2 ? "right" : "left";
+      } else delete frame.dataset.alongside;
+    };
+    place();
+    if (height < 76) document.addEventListener("selectionchange", place);
+    if (frame.getBoundingClientRect().top < -1)
+      frame.removeAttribute("data-aligned");
+    const raf = requestAnimationFrame(() => {
+      frame.toggleAttribute(
+        "data-aligned",
+        frame.getBoundingClientRect().top >= -1,
+      );
+      reconcileCaret.current?.();
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener("selectionchange", place);
+    };
+  }, [editing, height, offsetTop]);
 
   // Presence gate: a mouse user never mounts the bar. Visibility gate: no bar
   // without a focused bullet, so every action has a valid target by construction.
@@ -462,20 +487,24 @@ export function MobileActionsBar({
     // Follow viewport changes directly, without a second CSS animation lagging
     // behind the keyboard's own animation.
     <div
-      className="pointer-events-none fixed inset-x-0 z-40 flex items-end justify-center px-3"
+      data-short-keyboard={
+        height < 140 ? (offsetTop >= 60 ? "panned" : "collapse") : undefined
+      }
+      className="pointer-events-none invisible fixed inset-x-0 z-40 flex items-end justify-center px-3 data-aligned:visible"
       style={{
         top: offsetTop,
         height,
         paddingLeft: "max(12px, env(safe-area-inset-left))",
         paddingRight: "max(12px, env(safe-area-inset-right))",
         paddingBottom:
-          height + offsetTop >= window.innerHeight
+          height >= 140 && height + offsetTop >= window.innerHeight
             ? "env(safe-area-inset-bottom)"
             : undefined,
       }}
     >
       <div
         ref={barRef}
+        hidden={height < 44}
         role="toolbar"
         aria-label={formatActive ? "Format selection" : "Editing actions"}
         data-mobile-bar
@@ -486,18 +515,8 @@ export function MobileActionsBar({
           setHeld(formatActive);
         }}
       >
-        {opaque ? (
-          <div className="mobile-actions-solid" aria-hidden="true" />
-        ) : (
-          <Suspense
-            fallback={
-              <div className="mobile-actions-solid" aria-hidden="true" />
-            }
-          >
-            <Glass aria-hidden="true" />
-          </Suspense>
-        )}
-        {/* Scroll controls without clipping the glass. Buttons keep 44px targets
+        <div className="mobile-actions-solid" aria-hidden="true" />
+        {/* Scroll controls without clipping the surface. Buttons keep 44px targets
             and left alignment so both ends remain reachable on narrow screens. */}
         <div className="relative flex max-w-full scroll-fade-x items-center gap-1 overflow-x-auto rounded-full px-1.5 py-1">
           {formatActive ? (

@@ -12,26 +12,34 @@ Use current Effect v4 APIs and the production defaults in this skill. Establishe
 
 ## Source Rule
 
-Check these before guessing:
-
-- the nearest `AGENTS.md` and any project-local Effect practices doc
-- the project-pinned `effect` package source and version
-- current upstream Effect source when the installed package does not answer the question
+- From the repo root, `root=$(bun run effect:src)` locates the installed release. Read `$root/AGENTS.md` and follow the relevant example into `$root/ai-docs/src/`. Check signatures and stability in `$root/src/` and public paths in `$root/package.json`. These read-only references take precedence over recipes here or upstream main. Import through public package exports only.
+- Look for an Effect module before adding a dependency or writing custom async machinery. Use public `@stability unstable` APIs when they fit. Keep version-sensitive calls at the owning boundary and test its behavior. For example, the socket producer uses `effect/socket`; stability labels do not imply an `effect/unstable/` import path.
 
 ## Branch Chooser
 
 Read only the branch references that match the task.
 
-- Data models, schemas, brands, variants, optional keys, or decoders: read `references/SCHEMA.md`.
-- Services, module surfaces, layers, runtime wiring, errors, `Effect.fn`, or test services: read `references/SERVICES_LAYERS.md`.
-- Runtime config, env variables, `ConfigProvider`, or `layerConfig`: read `references/CONFIG.md`.
-- Retry, repeat, polling, backoff, jitter, rate-limit-aware policies, or pass loops: read `references/SCHEDULING.md`.
-- Memoization, per-key TTL caches, deduplicating concurrent lookups, or request batching: read `references/CACHING.md`.
-- Streams, event sources, async iterables, queues/pubsubs, pagination, backpressure, or stream consumers: read `references/STREAMS.md`.
-- Outgoing HTTP calls, Effect HttpClient, status handling, or HTTP rate limiting: read `references/HTTP_CLIENTS.md`.
-- Effect tests, time, sleeps, concurrency synchronization, or fakes: read `references/TESTING.md`.
+- [Schemas](./references/SCHEMA.md): data models, brands, variants, optional keys, decoders.
+- [Services and layers](./references/SERVICES_LAYERS.md): module surfaces, runtime wiring, errors, `Effect.fn`, test services.
+- [Configuration](./references/CONFIG.md): environment variables, `ConfigProvider`, `layerConfig`.
+- [Scheduling](./references/SCHEDULING.md): retry, repeat, polling, backoff, jitter, rate limits, pass loops.
+- [Caching](./references/CACHING.md): memoization, per-key TTL, deduplication, request batching.
+- [Streams](./references/STREAMS.md): event sources, async iterables, queues, pub/sub, pagination, backpressure.
+- [HTTP clients](./references/HTTP_CLIENTS.md): outgoing calls, status handling, rate limiting.
+- [Testing](./references/TESTING.md): time, sleeps, concurrency synchronization, fakes.
 
 If a task spans several branches, read all matching files before editing.
+
+## Dotflowy conventions
+
+Apply [ADR 0021](../../../docs/adr/0021-effect-first-one-schema-language.md) and the installed Effect version before the generic recipes below. Follow [focused Effect feedback](../../../CONTRIBUTING.md#focused-effect-feedback) before and after editing Effect code. Advisory findings need investigation; `bun run check:effect` remains the errors-only gate.
+
+- Keep pure planners pure. When one effect needs an earlier result, name each `yield*` result in `Effect.gen`. Keep short independent transformations in a pipe.
+- Tag failures by the recovery decision. In `src/data/nodes-client-effect.ts`, a transport failure, a received refusal and an expired deadline require different handling. Preserve existing `Data.TaggedError` families. Use schema-backed errors where encoding or decoding matters. Branch on tags and typed fields, never message wording.
+- Use `Option` for internal lookups where absence is expected. Preserve meaningful wire distinctions: a node's `parentId: null` means top level. Do not collapse an omitted patch field into an explicit clear.
+- Represent mutually exclusive phases with tagged variants. Handle every variant explicitly using the local exhaustive matcher or switch. In `src/data/sync-supervision.ts`, only `Reestablish` carries a delay; `Stop` and `GiveUp` have different user-visible consequences.
+
+Adapted from [Ratstack's Effect style](https://ratstack.sh/skills/effect-style).
 
 ## Core Defaults
 
@@ -41,7 +49,7 @@ If a task spans several branches, read all matching files before editing.
 - Prefer `Context.Service` for application services when the codebase has not standardized on another current service-tag style.
 - Build real service implementations with `Layer.effect(Service, Effect.gen(...))` and return `Service.of({ ... })`.
 - Model records with `Schema.Struct(...)` plus a same-name `interface`.
-- Model typed Effect errors with `Schema.TaggedErrorClass`.
+- Model schema-backed errors with `Schema.TaggedError`.
 - Read runtime config through `Config`, not direct `process.env` access in application logic.
 - Use `Schedule` for retry, repeat, polling, pacing, and backoff policies.
 - Use `Stream` for effectful sources that emit many values over time and need pull, backpressure, interruption, or transformation.
@@ -57,7 +65,6 @@ If a task spans several branches, read all matching files before editing.
 - Reusable boundary-crossing tagged variant: `Schema.TaggedStruct(...)` plus same-name `interface`.
 - Boundary-crossing tagged union: `Schema.TaggedUnion(...)` with `.cases`, `.guards`, and `.match`.
 - External/custom discriminator such as `type`: `Schema.Struct({ type: Schema.tag("variant"), ... })` plus `Schema.toTaggedUnion("type")` when union helpers are needed.
-- Expected typed failure: `Schema.TaggedErrorClass`.
 - Unknown boundary payload: `Schema.decodeUnknownEffect(...)`.
 - Service boundary: `Context.Service<Service, Interface>()(...)` plus `Layer.effect(...)` plus `Service.of(...)`.
 - Public or non-trivial internal service method: `Effect.fn("Domain.operation")`.
@@ -90,7 +97,7 @@ If a task spans several branches, read all matching files before editing.
 
 - Do not use `as any`, non-null assertions, or unchecked casts to silence Effect typing problems.
 - Do not introduce `Schema.Class` or `Schema.TaggedClass` as default app data-modeling patterns.
-- Do not hand-roll `_tag` error classes when `Schema.TaggedErrorClass` fits.
+- Do not hand-roll `_tag` error classes when `Data.TaggedError` or `Schema.TaggedError` fits.
 - Do not use cause-level recovery when typed-error recovery is enough.
 - Do not use `Layer.mergeAll(...)` or `provideMerge(...)` as blind make-it-compile tools.
 - Do not hide required application authority, credentials, persistence, transports, or external services behind `Context.Reference` defaults.

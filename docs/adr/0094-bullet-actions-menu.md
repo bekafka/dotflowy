@@ -12,11 +12,18 @@ chose the ⋯ button.
 
 ## Decisions
 
-1. **One menu, two ways in.** A ⋯ button at the row's end and `Mod+Shift+.`
+1. **One action list.** Right-clicking the bullet on desktop, the ⋯ button at the row's end, and `Mod+Shift+.`
    while a bullet holds the caret open the same per-editor `NodeActionsMenu`.
+   On desktop, View → Node actions shares those items for the zoomed node,
+   even when a child holds the caret. Omit Zoom in because the node is already
+   open. Wait for the outer menu to close before opening a picker.
+   The menu shows the instance's local creation and update times above the
+   actions. A recorded origin identifies the creating app only (ADR 0081).
+   Updates include structural changes and carry no last-editor attribution.
 2. **Cmd+K's action list, not a new registry.** The menu renders
-   `buildNodeActions`, the "Acting on" list, for the row's instance id, the
-   id Cmd+K's ambient target reads from `data-node-id`. Plugin `CommandSpec`s
+   `buildNodeActions`, the "Acting on" list, for the row's render key. As in
+   Cmd+K, position verbs use the instance id and view commands can retain the
+   full mirror path for filtered subtrees. Plugin `CommandSpec`s
    appear without new opt-ins (0034's bridge). The only change is order:
    Delete moves to the end behind a separator.
 3. **Row end, not the left gutter.** The issue proposed a button left of the
@@ -54,7 +61,22 @@ chose the ⋯ button.
    without navigating or changing access permissions. It also appears in
    Find through the shared action list.
 
+## Move to sibling edges
+
+Move to top and Move to bottom sit beside Move up/down in the row menu, Find,
+`/`, and the selection menu. They use their own double-chevron icons so they
+read apart from the one-step moves. They relink the selected instance, or a
+selection's whole sibling run in order, to the first or last position among
+all stored siblings, including filtered or hidden siblings. They never cross a
+parent boundary and preserve content and every subtree. The selection stays
+active afterwards, as it does for Move up/down.
+
+`moveNodesToEdge` runs the moves through `moveNode` inside one structural
+transaction and undo step. Existing parent-lock guards still apply; a run
+already at its edge creates no history entry. Quick-add excludes both
+commands, like the other structural row verbs.
+
 ## Not changed
 
-Selection (0018) keeps its own multi-node menu. Right-click on text stays
+Selection (0018) keeps its own menu. Right-click on text stays
 with the browser and the plugin `onContextMenu` seam.

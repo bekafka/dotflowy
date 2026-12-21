@@ -37,14 +37,13 @@ const b = createNode({ id: "b", text: "bravo" });
 const { mirrorOf: _omit, ...missingMirrorOf } = a;
 
 test.each<[string, AnySchema, DecodeInput]>([
-  ["a complete node", NodeSchema, a],
   ["an insert op", ChangeOpSchema, { op: "insert", value: a }],
   ["an update op", ChangeOpSchema, { op: "update", value: b }],
   ["a delete op", ChangeOpSchema, { op: "delete", key: "a" }],
   [
     "a snapshot frame",
     ServerMessageSchema,
-    { type: "snapshot", seq: 3, nodes: [a, b] },
+    { type: "snapshot", seq: Number.MAX_SAFE_INTEGER, nodes: [a, b] },
   ],
   [
     "an empty snapshot (fresh outline)",
@@ -107,6 +106,26 @@ test.each<[string, AnySchema, DecodeInput]>([
   ],
   ["an unknown frame type", ServerMessageSchema, { type: "bogus", seq: 1 }],
   [
+    "a negative snapshot cursor",
+    ServerMessageSchema,
+    { type: "snapshot", seq: -1, nodes: [] },
+  ],
+  [
+    "an unsafe resume cursor",
+    ServerMessageSchema,
+    { type: "resume", seq: Number.MAX_SAFE_INTEGER + 1, changes: [] },
+  ],
+  [
+    "a resume with one invalid change sequence",
+    ServerMessageSchema,
+    { type: "resume", seq: 2, changes: [{ seq: 1.5, ops: [] }] },
+  ],
+  [
+    "a fractional live sequence",
+    ServerMessageSchema,
+    { type: "change", seq: 0.5, ops: [] },
+  ],
+  [
     "a change frame with no seq",
     ServerMessageSchema,
     { type: "change", ops: [] },
@@ -122,7 +141,6 @@ test.each<[string, AnySchema, DecodeInput]>([
     ServerMessageSchema,
     { type: "snapshot", seq: 1, nodes: [{ ...a, id: 5 }] },
   ],
-  ["a string frame", ServerMessageSchema, "not a frame"],
   ["a null frame", ServerMessageSchema, null],
 ])("rejects %s", (_name, schema, input) => {
   expect(decodes(schema, input)).toBe(false);

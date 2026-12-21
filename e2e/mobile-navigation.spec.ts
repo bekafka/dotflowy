@@ -8,6 +8,80 @@ test.use({
   isMobile: true,
 });
 
+test("the install invitation waits for three distinct days, an edit and a quiet editor, then stays dismissed", async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date(2026, 3, 1, 12) });
+  await seedOutline(page, STANDARD_TREE);
+  const invite = page.getByRole("region", { name: "Install Dotflowy" });
+  for (const day of [1, 1, 4]) {
+    await page.clock.setSystemTime(new Date(2026, 3, day, 12));
+    await openSeededOutline(page, { anchorId: "alpha" });
+    await page.clock.fastForward(8000);
+    await expect(invite).toHaveCount(0);
+  }
+  const row = page.locator(
+    'li[data-node-id="alpha"] > .outline-row .node-text',
+  );
+  await row.tap();
+  await page.keyboard.insertText("edited");
+  await row.blur();
+  await page.clock.fastForward(8000);
+  await expect(invite).toHaveCount(0);
+  await page.clock.setSystemTime(new Date(2026, 3, 7, 12));
+  await openSeededOutline(page, { anchorId: "alpha" });
+  await row.tap();
+  await page.clock.fastForward(8000);
+  await expect(invite).toHaveCount(0);
+  await row.blur();
+  await page.clock.fastForward(8000);
+  await expect(invite).toBeVisible();
+  await invite.getByRole("button", { name: "Not now" }).tap();
+  await expect(invite).toHaveCount(0);
+  await openSeededOutline(page, { anchorId: "alpha" });
+  await page.clock.fastForward(8000);
+  await expect(invite).toHaveCount(0);
+});
+
+test("More uses a deferred install prompt once, then opens help after the sheet closes", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "install", { value: undefined });
+  });
+  await seedOutline(page, STANDARD_TREE);
+  await openSeededOutline(page, { anchorId: "alpha" });
+  const more = page.getByRole("button", { name: "More", exact: true });
+  const install = page.getByRole("menuitem", { name: "Install Dotflowy" });
+  const help = page.getByRole("dialog", { name: "Install Dotflowy" });
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      Object.assign(new Event("beforeinstallprompt"), {
+        prompt() {
+          console.log("install prompt");
+          return Promise.resolve({ outcome: "dismissed" });
+        },
+      }),
+    );
+  });
+  const prompted = page.waitForEvent(
+    "console",
+    (msg) => msg.text() === "install prompt",
+  );
+  await more.tap();
+  await install.tap();
+  await prompted;
+  await expect(help).toBeHidden();
+  await more.tap();
+  await install.tap();
+  await expect(help).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("appinstalled")));
+  await expect(help).toBeHidden();
+  await more.tap();
+  await expect(page.getByRole("menuitem", { name: "Settings" })).toBeVisible();
+  await expect(install).toHaveCount(0);
+});
+
 test("mobile destinations, search, capture, and filter use existing app behavior", async ({
   page,
 }) => {
@@ -16,11 +90,8 @@ test("mobile destinations, search, capture, and filter use existing app behavior
   await expect(
     page.locator(".outline-header").getByText("Home", { exact: true }),
   ).toHaveCount(0);
-  const nav = page.getByRole("navigation", { name: "Outline navigation" });
-  await expect(nav.getByRole("link")).toHaveCount(2);
-  await expect(
-    nav.getByRole("link", { name: "Home", exact: true }),
-  ).toHaveAttribute("aria-current", "page");
+  const today = page.getByRole("button", { name: "Today's daily note" });
+  await expect(today).toBeVisible();
   await page.getByRole("button", { name: "Search", exact: true }).tap();
   const search = page.getByRole("combobox");
   await search.fill("Alpha");
@@ -30,16 +101,15 @@ test("mobile destinations, search, capture, and filter use existing app behavior
     .getByText("Alpha", { exact: true })
     .tap();
   await expect(page).toHaveURL(/\/alpha$/);
-  await expect(nav.locator("[aria-current=page]")).toHaveCount(0);
-
-  await nav.getByRole("link", { name: "Today", exact: true }).tap();
-  await expect(
-    nav.getByRole("link", { name: "Today", exact: true }),
-  ).toHaveAttribute("aria-current", "page");
+  await expect(today).not.toHaveAttribute("aria-current", "page");
+  await today.tap();
+  await expect(today).toHaveAttribute("aria-current", "page");
   const todayUrl = page.url();
-  await nav.getByRole("link", { name: "Home", exact: true }).tap();
+  await page.getByRole("button", { name: "Show breadcrumbs" }).tap();
+  await page.getByText("Home", { exact: true }).tap();
   await expect(page).toHaveURL(/\/$/);
-  await page.getByRole("button", { name: "Quick add", exact: true }).tap();
+  await page.getByRole("button", { name: /^More/ }).tap();
+  await page.getByRole("menuitem", { name: "Quick add", exact: true }).tap();
   const capture = page.getByRole("textbox", { name: "Quick add", exact: true });
   await expect(capture).toBeFocused();
   await page.keyboard.insertText("Captured from the mobile toolbar");
@@ -47,7 +117,7 @@ test("mobile destinations, search, capture, and filter use existing app behavior
   await expect(
     page.getByRole("dialog", { name: "Quick add", exact: true }),
   ).toBeHidden();
-  await nav.getByRole("link", { name: "Today", exact: true }).tap();
+  await today.tap();
   await expect(page).toHaveURL(todayUrl);
   await expect(
     page.locator("li[data-node-id] > .outline-row", {
@@ -63,7 +133,7 @@ test("mobile destinations, search, capture, and filter use existing app behavior
   await expect
     .poll(() =>
       page
-        .locator(".lg-sheet")
+        .locator(".menu-sheet")
         .evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
     )
     .toBe(836);
@@ -98,14 +168,21 @@ test("Find menus and overlay handoffs work inside the native phone sheet", async
   });
   await searchButton.tap();
   const find = page.getByRole("combobox", { name: "Find nodes and actions" });
-  await page.getByRole("button", { name: "Completed", exact: true }).tap();
-  await page
-    .getByRole("menuitemradio", { name: "Not completed", exact: true })
-    .tap();
+  const filters = page.getByRole("button", { name: /^Filters/ });
+  await expect(filters).toHaveAttribute("aria-expanded", "false");
+  await filters.tap();
+  const incomplete = page
+    .getByRole("group", { name: "Completed" })
+    .getByRole("button", { name: "No" });
+  await incomplete.tap();
   await expect(find).toHaveValue("-is:complete");
-  await page.getByRole("button", { name: "Not completed", exact: true }).tap();
-  await page.getByRole("menuitemradio", { name: "Any", exact: true }).tap();
+  await filters.tap();
+  await expect(filters).toHaveText("Filters (1)");
+  await expect(page.getByText("Completed: No", { exact: true })).toBeVisible();
+  await filters.tap();
+  await incomplete.tap();
   await expect(find).toHaveValue("");
+  await filters.tap();
   await find.fill("quick add");
   await page.getByRole("option", { name: /Quick add/ }).tap();
   const capture = page.getByRole("textbox", { name: "Quick add", exact: true });
@@ -122,7 +199,7 @@ test("Find menus and overlay handoffs work inside the native phone sheet", async
     .locator('[data-result-id="alpha"]')
     .getByRole("button", { name: "Node actions" })
     .tap();
-  await page.getByRole("option", { name: /^Move to/ }).tap();
+  await page.getByRole("option", { name: /^Move to…/ }).tap();
   const move = page.getByRole("dialog", { name: "Move node", exact: true });
   await expect(move.getByRole("combobox")).toBeFocused();
   await move.getByRole("combobox").fill("Bravo");
@@ -138,26 +215,49 @@ test("Find menus and overlay handoffs work inside the native phone sheet", async
   );
 });
 
-test("dock respects keyboard geometry, accessibility preferences, feature settings and desktop boundary", async ({
+test("header actions keep their normal padding inside the safe area", async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== "chromium", "Safe area emulation requires CDP");
+  await page.setViewportSize({ width: 466, height: 678 });
+  await seedOutline(page, STANDARD_TREE);
+  await openSeededOutline(page, { anchorId: "alpha" });
+  const actions = page.getByRole("group", { name: "Actions", exact: true });
+  const session = await page.context().newCDPSession(page);
+  for (const right of [0, 83]) {
+    await session.send("Emulation.setSafeAreaInsetsOverride", {
+      insets: { right },
+    });
+    const gap = await actions.evaluate(
+      (el) => innerWidth - el.getBoundingClientRect().right,
+    );
+    expect(gap).toBe(right + 12);
+  }
+});
+
+test("Today respects Daily preferences and the calendar makes room for the keyboard", async ({
   page,
 }) => {
-  await seedOutline(page, STANDARD_TREE, {
-    kv: {
-      "account-prefs": [
-        {
-          key: "editor-feature:daily",
-          value: { key: "editor-feature:daily", enabled: false },
-        },
-      ],
-    },
-  });
+  await seedOutline(page, STANDARD_TREE);
   await openSeededOutline(page, { anchorId: "alpha" });
-  const nav = page.getByRole("navigation", { name: "Outline navigation" });
-  await expect(nav.getByRole("link")).toHaveCount(1);
+  const today = page.getByRole("button", { name: "Today's daily note" });
+  await expect(today).toBeVisible();
+  const setDaily = async (label: string) => {
+    await page.getByRole("button", { name: "Search", exact: true }).tap();
+    await page
+      .getByRole("combobox", { name: "Find nodes and actions" })
+      .fill("Daily notes");
+    await page.getByRole("option", { name: label }).tap();
+  };
+  await setDaily("Turn off Daily notes");
+  await expect(today).toHaveCount(0);
+  await setDaily("Turn on Daily notes");
+  await expect(today).toBeVisible();
   for (const width of [320, 767]) {
     await page.setViewportSize({ width, height: 844 });
     const targets = await page
-      .locator(".outline-header button, .mobile-navigation a")
+      .locator(".outline-header button")
       .evaluateAll((elements) =>
         elements.map((el) => {
           const { width, height, left, right } = el.getBoundingClientRect();
@@ -169,17 +269,18 @@ test("dock respects keyboard geometry, accessibility preferences, feature settin
     expect(targets.every(Boolean)).toBe(true);
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await expect(page.locator(".mobile-navigation .lg-glass")).toHaveCount(0);
-  await expect(page.locator(".mobile-glass-header .lg-glass")).toHaveCount(0);
   await expect(
     page.locator(".mobile-glass-header .glass-header-solid-group"),
   ).toHaveCount(1);
   await page.goto("/alpha");
-  await expect(nav.locator("[aria-current=page]")).toHaveCount(0);
-  const home = nav.getByRole("link", { name: "Home", exact: true });
+  const home = page.getByRole("button", { name: "Back to Home" });
   await home.focus();
   await page.keyboard.press("Enter");
   await expect(page).toHaveURL(/\/$/);
+  await today.tap();
+  const calendar = page.locator("[data-week-calendar]");
+  await expect(calendar).toBeVisible();
+  await page.locator(".outline-row .node-text").first().tap();
   await page.evaluate(() => {
     Object.defineProperty(visualViewport, "height", {
       configurable: true,
@@ -187,7 +288,8 @@ test("dock respects keyboard geometry, accessibility preferences, feature settin
     });
     visualViewport!.dispatchEvent(new Event("resize"));
   });
-  await expect(nav).toBeHidden();
+  await expect(page.locator("[data-mobile-bar]")).toBeVisible();
+  await expect(calendar).toBeHidden();
   await page.evaluate(() => {
     Object.defineProperty(visualViewport, "height", {
       configurable: true,
@@ -195,9 +297,9 @@ test("dock respects keyboard geometry, accessibility preferences, feature settin
     });
     visualViewport!.dispatchEvent(new Event("resize"));
   });
-  await expect(nav).toBeVisible();
+  await expect(calendar).toBeVisible();
   await page.setViewportSize({ width: 768, height: 844 });
-  await expect(nav).toHaveCount(0);
+  await expect(page.locator(".outline-header-desktop")).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Search", exact: true }),
   ).toBeVisible();
@@ -206,4 +308,26 @@ test("dock respects keyboard geometry, accessibility preferences, feature settin
       .locator(".outline-header")
       .getByRole("button", { name: "Quick add", exact: true }),
   ).toHaveCount(0);
+});
+
+test("arrow keys, Home, and End move across the whole toolbar, past the More trigger", async ({
+  page,
+}) => {
+  await seedOutline(page, STANDARD_TREE);
+  await openSeededOutline(page);
+  const search = page.getByRole("button", { name: "Search", exact: true });
+  const today = page.getByRole("button", { name: "Today's daily note" });
+  await expect(today).toBeVisible();
+  await search.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("button", { name: /^More/ })).toBeFocused();
+  // The More trigger is a React Aria button, which stops key propagation.
+  await page.keyboard.press("ArrowRight");
+  await expect(today).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(search).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(today).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(page.getByRole("button", { name: /^More/ })).toBeFocused();
 });

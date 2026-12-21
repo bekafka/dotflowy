@@ -20,7 +20,14 @@ import { getTreeIndex, useNode, useSyncReady } from "../../data/tree-store";
 import { getViewFilter, getViewIsHidden } from "../../data/view-state";
 import { useSession as useAccount } from "../../lib/auth-client";
 import { cn } from "../../lib/utils";
-import { Button, Checkbox, Field, FieldLabel, Input } from "../kit";
+import {
+  ActionButton,
+  Button,
+  Checkbox,
+  Field,
+  FieldLabel,
+  Input,
+} from "../kit";
 import {
   endSession,
   returnToFocus,
@@ -85,8 +92,17 @@ async function popOut() {
     if (!popup) return;
     pipWindow = popup;
     popup.document.title = "Focus session";
-    popup.document.documentElement.className =
-      document.documentElement.className;
+    // The page's root carries the theme as classes and settings such as the
+    // Allo font's knobs as CSS variables; mirror both.
+    const mirrorRoot = () => {
+      const from = document.documentElement;
+      const to = popup.document.documentElement;
+      to.className = from.className;
+      for (const name of Array.from(from.style))
+        if (name.startsWith("--"))
+          to.style.setProperty(name, from.style.getPropertyValue(name));
+    };
+    mirrorRoot();
     // The page's root reserves a scrollbar gutter. The card never scrolls, so
     // with classic scrollbars that gutter is an empty strip down the window.
     popup.document.documentElement.style.scrollbarGutter = "auto";
@@ -103,13 +119,10 @@ async function popOut() {
     root.render(<FocusSurface card />);
     publishPip();
     // Keep theme changes in step without inventing a second theme provider.
-    const observer = new MutationObserver(() => {
-      popup.document.documentElement.className =
-        document.documentElement.className;
-    });
+    const observer = new MutationObserver(mirrorRoot);
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["class"],
+      attributeFilter: ["class", "style"],
     });
     popup.addEventListener(
       "pagehide",
@@ -122,7 +135,7 @@ async function popOut() {
       { once: true },
     );
   } catch {
-    toast.error("Couldn't open picture-in-picture. Try Chrome on a desktop.");
+    toast.error("Couldn’t open picture-in-picture. Try Chrome on a desktop.");
   }
 }
 
@@ -184,7 +197,7 @@ function Reflection({
   const save = () => {
     setSaving(true);
     void saveReflection(session.id, text)
-      .catch(() => toast.error("Couldn't save your reflection. Try again."))
+      .catch(() => toast.error("Couldn’t save your reflection. Try again."))
       .finally(() => setSaving(false));
   };
   return (
@@ -207,7 +220,7 @@ function Reflection({
       >
         <FieldLabel
           htmlFor={card ? "focus-reflect-pip" : "focus-reflect"}
-          className="flex-none! whitespace-nowrap"
+          className="flex-none whitespace-nowrap"
         >
           How did it go?
         </FieldLabel>
@@ -343,6 +356,7 @@ function FocusSurface({
   const primary = fill ? fillPrimary : undefined;
   const rounds = session.pomodoro && (
     <span
+      role="img"
       aria-label={`Round ${session.round}; ${session.settings.rounds} ${session.settings.rounds === 1 ? "round" : "rounds"} before a long break`}
       className="flex shrink-0 gap-1"
     >
@@ -491,7 +505,7 @@ function FocusSurface({
         <div
           aria-hidden="true"
           className={cn(
-            "absolute inset-y-0 left-0 transition-[width] duration-1000 ease-linear motion-reduce:transition-none",
+            "absolute inset-y-0 inset-s-0 transition-[width] duration-1000 ease-linear motion-reduce:transition-none",
             breaking ? "bg-primary-foreground/5" : "bg-primary-foreground/9",
           )}
           style={{ width: `${progress * 100}%` }}
@@ -512,9 +526,10 @@ function FocusSurface({
             </p>
             {rounds}
             <span
+              role="timer"
               aria-label="Focus time remaining"
               className={cn(
-                "max-w-[60%] shrink-0 truncate rounded-full border border-primary-foreground/30 px-2 py-0.5 text-xs tabular-nums",
+                "max-w-3/5 shrink-0 truncate rounded-full border border-primary-foreground/30 px-2 py-0.5 text-xs tabular-nums",
                 up && "bg-primary-foreground/15 font-medium",
               )}
             >
@@ -535,7 +550,7 @@ function FocusSurface({
                   }}
                 />
               )}
-              <button
+              <ActionButton
                 // dir="auto" clamps a right-to-left title at its end.
                 dir="auto"
                 title={title}
@@ -548,7 +563,7 @@ function FocusSurface({
                 <span className="line-clamp-3 [@media(max-height:150px)]:line-clamp-2 [@media(min-height:230px)]:line-clamp-4 [@media(min-height:320px)]:line-clamp-5">
                   {quietTags(title)}
                 </span>
-              </button>
+              </ActionButton>
             </div>
           </div>
           {/* Below 280px, a break's Back to focus, Done, pause, and end would clip,
@@ -558,7 +573,7 @@ function FocusSurface({
               <Button
                 size="sm"
                 variant="ghost"
-                className={cn(ghost, "mr-auto -ml-2 px-2 opacity-80")}
+                className={cn(ghost, "-ms-2 me-auto px-2 opacity-80")}
                 onClick={returnToFocus}
               >
                 Back to focus
@@ -581,7 +596,9 @@ function FocusSurface({
           ? "flex min-h-dvh flex-col p-3"
           : cn(
               "w-full transition-colors duration-200 motion-reduce:transition-none",
-              fill ? "bg-primary text-primary-foreground" : "bg-muted/30",
+              fill
+                ? "overflow-hidden bg-primary text-primary-foreground max-md:mx-3 max-md:mb-1 max-md:w-auto max-md:rounded-3xl"
+                : "bg-muted/30",
             ),
       )}
     >
@@ -590,7 +607,7 @@ function FocusSurface({
           "flex min-w-0 gap-2",
           card
             ? "flex-col gap-1.5"
-            : "relative mx-auto max-w-[720px] flex-wrap items-center px-6 py-2 max-sm:px-4",
+            : "relative mx-auto max-w-180 flex-wrap items-center px-6 py-2 max-md:gap-1 max-md:py-1 max-md:ps-3 max-md:pe-1",
         )}
       >
         {card && (
@@ -602,7 +619,12 @@ function FocusSurface({
           <>
             {/* A floor for the title: crowded controls wrap to a second line
                 instead of squeezing what you set out to do away. */}
-            <div className="flex min-w-0 flex-1 basis-72 items-center gap-2 max-sm:basis-full">
+            <div
+              className={cn(
+                "flex min-w-0 flex-1 basis-72 items-center gap-2",
+                !card && !up && !breaking && "max-md:basis-12",
+              )}
+            >
               {task && (
                 <Checkbox
                   aria-label="Complete focused task"
@@ -613,7 +635,13 @@ function FocusSurface({
                   }}
                 />
               )}
-              <span className={cn("shrink-0 font-medium", !up && "opacity-75")}>
+              <span
+                className={cn(
+                  "shrink-0 font-medium",
+                  !up && "opacity-75",
+                  !card && !up && !breaking && "max-md:sr-only",
+                )}
+              >
                 {session.phase === "ready"
                   ? "Next"
                   : breaking
@@ -624,7 +652,7 @@ function FocusSurface({
                         ? "Time is up"
                         : "Now"}
               </span>
-              <button
+              <ActionButton
                 // dir="auto" truncates a right-to-left title at its end.
                 dir="auto"
                 title={display(node?.text)}
@@ -632,23 +660,24 @@ function FocusSurface({
                 onClick={returnToFocus}
               >
                 {display(node?.text)}
-              </button>
+              </ActionButton>
             </div>
             {rounds}
             <span
+              role="timer"
               className="shrink-0 font-medium tabular-nums"
               aria-label="Focus time remaining"
             >
               {session.phase === "ready" ? "Ready" : timer(ms)}
               {session.pausedAt !== null && (
-                <span className="ml-2 text-xs opacity-75">Paused</span>
+                <span className="ms-2 text-xs opacity-75">Paused</span>
               )}
             </span>
             {away && (
               <Button
                 variant="outline"
                 size="sm"
-                className={outline}
+                className={cn(outline, !card && "max-md:hidden")}
                 onClick={returnToFocus}
               >
                 Return
@@ -659,6 +688,9 @@ function FocusSurface({
         <div
           className={cn(
             "flex items-center gap-1",
+            !card &&
+              session.phase !== "reflect" &&
+              "max-md:flex-wrap max-md:gap-0 max-md:[&_button]:min-h-11 max-md:[&_button]:min-w-11",
             session.phase === "reflect" && "w-full",
             card && "flex-wrap",
           )}
@@ -672,7 +704,7 @@ function FocusSurface({
         <div
           aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute inset-y-0 left-0 transition-[width] duration-1000 ease-linear motion-reduce:transition-none",
+            "pointer-events-none absolute inset-y-0 inset-s-0 transition-[width] duration-1000 ease-linear motion-reduce:transition-none",
             breaking ? "bg-primary-foreground/5" : "bg-primary-foreground/9",
           )}
           style={{ width: `${progress * 100}%` }}

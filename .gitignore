@@ -1,4 +1,5 @@
 node_modules
+*.bun-check.tsbuildinfo
 dist
 .output
 .vinxi
@@ -7,6 +8,8 @@ dist
 *.log
 .env
 .env.local
+.env.production
+.env.production.local
 .routeTree.gen.tmp*
 
 # Local Worker secrets (wrangler dev)
@@ -22,14 +25,11 @@ dist
 # Playwright artifacts
 test-results/
 
-# Cursor continual-learning hook state (local index, not shared)
-.cursor/hooks/state/continual-learning*.json
-
-# Riptide artifacts (cloud-synced)
-.humanlayer/tasks/
-
-# Riptide workspace machine-local overrides
-.humanlayer/workspace.local.json
+# Local editor and agent state
+.cursor/
+.humanlayer/
+.codex/
+.zed/
 
 # Amp orb portal runtime files
 .amp/portals/*

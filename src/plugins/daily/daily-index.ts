@@ -49,7 +49,7 @@ export const DAILY_CONTAINER_TEXT = "Daily";
 const dailyRowSchema = Schema.Struct({
   /** `YYYY-MM-DD` (local) for a day, or {@link CONTAINER_KEY}. */
   key: Schema.String,
-  nodeId: Schema.String,
+  nodeId: Schema.NonEmptyString,
 });
 
 export type DailyRow = Schema.Schema.Type<typeof dailyRowSchema>;
@@ -61,7 +61,7 @@ export const dailyIndexCollection = createCollection(
     id: "daily-index",
     queryKey: ["kv", KV],
     queryClient,
-    queryFn: () => kvFetch<DailyRow>(KV),
+    queryFn: () => kvFetch(KV, dailyRowSchema),
     getKey: (row: DailyRow) => row.key,
     schema: Schema.toStandardSchemaV1(dailyRowSchema),
     // Insert and update both upsert the whole row (tiny key->value items).
@@ -134,11 +134,6 @@ function findRow(pred: (r: DailyRow) => boolean): DailyRow | undefined {
   return getRows().find(pred);
 }
 
-/** The container node id, or null if it hasn't been created yet. */
-export function getContainerId(): string | null {
-  return findRow((r) => r.key === CONTAINER_KEY)?.nodeId ?? null;
-}
-
 /** The node id mapped to any scaffold key, including a day's local date key. */
 export function getMappedId(key: string): string | null {
   return findRow((r) => r.key === key)?.nodeId ?? null;
@@ -172,10 +167,9 @@ export async function claimMapping(
   // A pending initial snapshot must settle before adopting its newer claim.
   await dailyIndexCollection.preload();
   const row = await Effect.runPromise(
-    kvGetOrCreateE<unknown>(KV, key, { key, nodeId: candidate }).pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(dailyRowSchema)),
+    kvGetOrCreateE(KV, key, { key, nodeId: candidate }, dailyRowSchema).pipe(
       Effect.filterOrFail(
-        (row) => row.key === key && row.nodeId.length > 0,
+        (row) => row.key === key,
         () => new Error("daily claim returned an invalid identity"),
       ),
     ),
@@ -281,17 +275,21 @@ export function getDailyRows(): DailyRow[] {
  *    sorted insertion silently skipping it. `utils.refetch()` re-pulls the kv.
  * A new-day creation is rare (~once/day), so one kv GET on that path is cheap.
  */
-export async function refreshDailyIndex(): Promise<void> {
+export async function refreshDailyIndex(opts?: {
+  strict: boolean;
+}): Promise<void> {
   ensureStarted();
-  // Best-effort: a network failure here must NOT block day creation (the caller
-  // proceeds with whatever mappings it has), but a silent swallow hid the cause
-  // of a misplaced day (finding 2) -- so warn, don't rethrow.
+  // Initial lookup is best-effort. After a cursor change we cannot sort new
+  // siblings safely with cached mappings, so propagate a failed refresh.
   await dailyIndexCollection
     .toArrayWhenReady()
     .catch((err) => console.warn("daily: index readiness failed", err));
   await dailyIndexCollection.utils
-    .refetch()
-    .catch((err) => console.warn("daily: index refetch failed", err));
+    .refetch({ throwOnError: true })
+    .catch((err) => {
+      if (opts?.strict) throw err;
+      console.warn("daily: index refetch failed", err);
+    });
 }
 
 function getRows(): DailyRow[] {

@@ -2,7 +2,6 @@ import type { Socket } from "effect/socket";
 
 import { createCollection } from "@tanstack/react-db";
 import { Cause, Duration, Effect, Fiber, Schema, Stream } from "effect";
-import { toast } from "sonner";
 
 import type { ChangeOp, ServerMessage, SyncEvent } from "./realtime";
 import type { Node } from "./schema";
@@ -11,18 +10,20 @@ import { hasWindow } from "../env";
 import {
   createNodes,
   deleteNodes,
+  rewindWrites,
   setFieldAckListener,
   updateNodes,
 } from "./api";
 import { noteServerVersion } from "./app-version";
 import { publishCalendarSync } from "./calendar-sync";
 import { isMirrorsEnabled } from "./flags";
-import { clearHistory, sameAuthoring } from "./history";
+import { clearHistory } from "./history";
 import { createSyncStream } from "./realtime";
 import { appRuntime } from "./runtime";
 import { persistOrNotify } from "./save-failure";
 import { nodeSchema } from "./schema";
 import { chainDisagreements } from "./sibling-chain";
+import { publishSourceLinks } from "./source-links";
 import { logSyncDiagnostic } from "./sync-diagnostics";
 import {
   decideSyncRecovery,
@@ -30,6 +31,7 @@ import {
   notifySyncInterrupted,
 } from "./sync-supervision";
 import { buildTreeIndex, childrenOf, now } from "./tree";
+import { sameAuthoring } from "./wire-schema";
 import { getWriteClientId } from "./write-origin";
 
 /**
@@ -136,19 +138,16 @@ export function getAppliedSeq(): number {
   return appliedSeq;
 }
 
+/** Silent: Undo explains the clear if the user reaches for it. */
 function resetExternalHistory(): void {
-  if (clearHistory())
-    toast("History cleared", {
-      id: "history-cleared",
-      description: "Your outline changed in another tab, device, or app.",
-    });
+  clearHistory(true);
 }
-type SeqWaiter = { seq: number; resolve: () => void };
+type SeqWaiter = { seq: number; resolve: () => void; rewind: () => void };
 const seqWaiters = new Set<SeqWaiter>();
 
 /**
- * The last `text` value the SYNC channel applied for each node id (a live change
- * or resume frame -- i.e. the server's echo of some edit). The focused bullet
+ * The last synced text per node, only while it came from this page. A peer's
+ * edit must repaint even a focused row after a rejected save. The focused bullet
  * uses this to tell an echo-driven store change from a local one: while you are
  * typing, the contentEditable DOM is authoritative, so a store change whose text
  * equals the echo we just received is the network reflecting your own (possibly
@@ -164,23 +163,28 @@ export function echoedTextFor(id: string): string | undefined {
 
 /**
  * Field PATCHes from this tab that the server acknowledged but whose own echo
- * has not landed, merged per node with the newest acknowledged seq. TanStack DB
+ * has not landed. Each field expires at its own sequence. TanStack DB
  * drops a completed direct update's overlay at the next sync commit, so the
  * synced row must already hold these values. Otherwise the echo of an older
  * keystroke shows the row from before them until the newer echo lands: `[]`
  * makes a task, then the checkbox blinks out a moment later (ADR 0010).
  */
-const ackedFields = new Map<string, { seq: number; changes: Partial<Node> }>();
+const ackedFields = new Map<
+  string,
+  Map<string, { seq: number; value: Node[keyof Node] }>
+>();
 
 /** A synced row with any newer acknowledged field changes on top. */
 function withAckedFields(value: Node, seq: number): Node {
   const acked = ackedFields.get(value.id);
   if (!acked) return value;
-  if (acked.seq <= seq) {
-    ackedFields.delete(value.id);
-    return value;
+  const merged = { ...value };
+  for (const [key, field] of acked) {
+    if (field.seq <= seq) acked.delete(key);
+    else Object.assign(merged, { [key]: field.value });
   }
-  return { ...value, ...acked.changes };
+  if (!acked.size) ackedFields.delete(value.id);
+  return merged;
 }
 
 /** Advance the applied cursor and release any waiters it satisfies. Monotonic:
@@ -188,25 +192,20 @@ function withAckedFields(value: Node, seq: number): Node {
  *  frame is applied (live change, resume). Snapshots use `resetAppliedSeq`. */
 function advanceAppliedSeq(seq: number): void {
   if (seq <= appliedSeq) return;
-  appliedSeq = seq;
-  // Deleting the current entry mid-iteration is safe for a Set.
-  for (const w of seqWaiters) {
-    if (appliedSeq >= w.seq) {
-      seqWaiters.delete(w);
-      w.resolve();
-    }
-  }
+  resetAppliedSeq(seq);
 }
 
 /** A snapshot replaces the cursor, including a lower authoritative sequence.
  *  Only release writes covered by that snapshot: one captured before a later
  *  write committed cannot replace that write's optimistic state. */
 function resetAppliedSeq(seq: number): void {
+  const rewound = seq < appliedSeq;
   appliedSeq = seq;
   for (const w of seqWaiters) {
-    if (seq >= w.seq) {
+    if (rewound || seq >= w.seq) {
       seqWaiters.delete(w);
-      w.resolve();
+      if (rewound) w.rewind();
+      else w.resolve();
     }
   }
 }
@@ -227,7 +226,7 @@ export function waitForSeqE(
   seq: number,
   timeoutMs = 8000,
 ): Effect.Effect<void> {
-  return waitForSeqStrictE(seq, timeoutMs).pipe(
+  return waitForSeqStrictE(seq, timeoutMs, true).pipe(
     Effect.catchTag("TimeoutError", () =>
       Effect.sync(() => {
         logSyncDiagnostic({ event: "resync", reason: "echo-timeout" });
@@ -245,13 +244,23 @@ export function waitForSeqE(
 export function waitForSeqStrictE(
   seq: number,
   timeoutMs = 8000,
+  releaseOnRestore = false,
 ): Effect.Effect<void, Cause.TimeoutError> {
-  return Effect.callback<void>((resume) => {
+  return Effect.callback<void, Cause.TimeoutError>((resume) => {
     if (appliedSeq >= seq) {
       resume(Effect.void);
       return;
     }
-    const waiter: SeqWaiter = { seq, resolve: () => resume(Effect.void) };
+    const waiter: SeqWaiter = {
+      seq,
+      resolve: () => resume(Effect.void),
+      rewind: () =>
+        resume(
+          releaseOnRestore
+            ? Effect.void
+            : Effect.fail(new Cause.TimeoutError("Outline restored")),
+        ),
+    };
     seqWaiters.add(waiter);
     return Effect.sync(() => {
       seqWaiters.delete(waiter);
@@ -474,8 +483,9 @@ export const nodesCollection = createCollection({
         seq: number,
         clientId?: string,
       ): void => {
+        const fromThisPage = clientId === getWriteClientId();
         if (
-          clientId !== getWriteClientId() &&
+          !fromThisPage &&
           ops.some((op) => {
             if (op.op === "delete") return syncedNodes.has(op.key);
             const previous = syncedNodes.get(op.value.id);
@@ -496,7 +506,8 @@ export const nodesCollection = createCollection({
             const value = withNodeDefaults(op.value);
             write({ type: op.op, value: withAckedFields(value, seq) });
             syncedNodes.set(value.id, value);
-            echoedText.set(op.value.id, op.value.text);
+            if (fromThisPage) echoedText.set(value.id, value.text);
+            else echoedText.delete(value.id);
           }
         }
         metadata?.collection.set("cursor", seq);
@@ -513,9 +524,11 @@ export const nodesCollection = createCollection({
         for (const { id, changes } of updates) {
           const synced = syncedNodes.get(id);
           if (!synced) continue;
-          const merged = { ...ackedFields.get(id)?.changes, ...changes };
-          ackedFields.set(id, { seq, changes: merged });
-          write({ type: "update", value: { ...synced, ...merged } });
+          const fields = ackedFields.get(id) ?? new Map();
+          for (const [key, value] of Object.entries(changes))
+            fields.set(key, { seq, value });
+          ackedFields.set(id, fields);
+          write({ type: "update", value: withAckedFields(synced, appliedSeq) });
         }
         commit();
       });
@@ -549,16 +562,27 @@ export const nodesCollection = createCollection({
         // Publish it first so date semantics and mappings cross the boundary
         // before migrated nodes become visible to render and event handlers.
         if (msg.calendar) publishCalendarSync(msg.calendar);
+        publishSourceLinks(msg);
         if (msg.type === "snapshot") {
+          if (msg.seq < appliedSeq) {
+            rewindWrites(msg.seq);
+            ackedFields.clear();
+          }
+          // The server knows which page committed each change, even if its
+          // HTTP reply is still in flight. Older servers only supply rows.
           if (
             !ready ||
-            msg.nodes.length !== syncedNodes.size ||
-            msg.nodes.some((node) => {
-              const previous = syncedNodes.get(node.id);
-              return (
-                !previous || !sameAuthoring(previous, withNodeDefaults(node))
-              );
-            })
+            msg.seq < appliedSeq ||
+            (msg.historyFloor !== undefined
+              ? appliedSeq < msg.historyFloor
+              : msg.nodes.length !== syncedNodes.size ||
+                msg.nodes.some((node) => {
+                  const previous = syncedNodes.get(node.id);
+                  return (
+                    !previous ||
+                    !sameAuthoring(previous, withNodeDefaults(node))
+                  );
+                }))
           )
             resetExternalHistory();
           // Replace the whole collection: truncate, then write the full set.
@@ -567,14 +591,16 @@ export const nodesCollection = createCollection({
           begin();
           truncate();
           syncedNodes.clear();
+          // A peer can restore the text of a much older local echo. It must
+          // repaint the focused editor before the next keystroke (ADR 0010).
+          echoedText.clear();
           for (const node of msg.nodes) {
             const value = withNodeDefaults(node);
             write({ type: "insert", value: withAckedFields(value, msg.seq) });
             syncedNodes.set(value.id, value);
           }
-          for (const [id, acked] of ackedFields)
-            if (acked.seq <= msg.seq || !syncedNodes.has(id))
-              ackedFields.delete(id);
+          for (const id of ackedFields.keys())
+            if (!syncedNodes.has(id)) ackedFields.delete(id);
           metadata?.collection.set("cursor", msg.seq);
           commit();
           // Reset to this snapshot's cursor, releasing only writes it covers.
@@ -701,9 +727,8 @@ export const nodesCollection = createCollection({
   // upstream.
   onInsert: async ({ transaction }) => {
     // SAFETY: insert mutations on this collection always carry the full Node row that was inserted.
-    await persistOrNotify(
-      createNodes(transaction.mutations.map((m) => m.modified as Node)),
-    );
+    const nodes = transaction.mutations.map((m) => m.modified as Node);
+    await persistOrNotify(createNodes(nodes));
     return { refetch: false };
   },
   onUpdate: async ({ transaction }) => {
@@ -713,16 +738,17 @@ export const nodesCollection = createCollection({
         transaction.mutations.map((m) => ({
           id: m.key as string,
           changes: m.changes as Partial<Node>,
+          expectedText: "text" in m.changes ? m.original.text : undefined,
         })),
+        appliedSeq,
       ),
     );
     return { refetch: false };
   },
   onDelete: async ({ transaction }) => {
     // SAFETY: delete mutation keys are node ids (getKey: node.id).
-    await persistOrNotify(
-      deleteNodes(transaction.mutations.map((m) => m.key as string)),
-    );
+    const ids = transaction.mutations.map((m) => m.key as string);
+    await persistOrNotify(deleteNodes(ids));
     return { refetch: false };
   },
 });

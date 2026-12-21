@@ -1,7 +1,3 @@
-// The custom theme picker in Settings → Appearance (ADR 0088): drag a color
-// across a field of dots (across is the color, up is how vivid), optionally
-// add a second color, and set how much color fills the page. Everything else
-// is derived in custom-theme.ts. Drags paint a draft; a release saves.
 import {
   useEffect,
   useRef,
@@ -9,6 +5,12 @@ import {
   type CSSProperties,
   type PointerEvent,
 } from "react";
+
+// The custom theme picker in Settings → Appearance (ADR 0088): drag a color
+// across a field of dots (across is the color, up is how vivid), optionally
+// add a second color, and set how much color fills the page. Everything else
+// is derived in custom-theme.ts. Drags paint a draft; a release saves.
+import { ActionButton } from "@/components/ui/action-button";
 
 import {
   formatCustomTheme,
@@ -182,9 +184,9 @@ export function CustomThemePicker({
     const p = toPoint(h, c);
     const name = customThemeName({ h, c, tint: 0 });
     return (
-      <button
+      <ActionButton
         key={dot}
-        type="button"
+
         data-dot={dot}
         disabled={disabled}
         aria-label={`${dot === "first" ? "First" : "Second"} color, ${name}. Arrow keys change it.`}
@@ -204,7 +206,7 @@ export function CustomThemePicker({
         <span
           className={cn(
             "block rounded-full transition-transform group-focus-visible/dot:outline-3 group-focus-visible/dot:outline-offset-8 group-focus-visible/dot:outline-ring/50 group-active/dot:scale-110",
-            dot === "first" ? "size-[18px]" : "size-3",
+            dot === "first" ? "size-4.5" : "size-3",
           )}
           style={{
             background: seedColor(h, c, dark),
@@ -220,7 +222,7 @@ export function CustomThemePicker({
         >
           {name}
         </span>
-      </button>
+      </ActionButton>
     );
   };
 
@@ -252,13 +254,13 @@ export function CustomThemePicker({
       <div className="flex items-center gap-2.5 max-sm:flex-col max-sm:items-start">
         <div
           role="group"
-          aria-label="Palette colors"
+          aria-label="Palette"
           className="flex min-w-0 flex-1 flex-wrap gap-1.5"
         >
           {PALETTE_HUES.map((p) => (
-            <button
+            <ActionButton
               key={p.name}
-              type="button"
+
               disabled={disabled}
               aria-label={p.name}
               aria-pressed={activeColor.h === p.h && activeColor.c === p.c}
@@ -270,7 +272,7 @@ export function CustomThemePicker({
                     : { ...seed, ...color },
                 );
               }}
-              className="size-[22px] shrink-0 rounded-full ring-1 ring-foreground/15 transition outline-none hover:scale-110 focus-visible:ring-3 focus-visible:ring-ring/50 aria-pressed:ring-2 aria-pressed:ring-foreground aria-pressed:ring-offset-2 aria-pressed:ring-offset-card"
+              className="size-5.5 shrink-0 rounded-full ring-1 ring-foreground/15 transition outline-none hover:scale-110 focus-visible:ring-3 focus-visible:ring-ring/50 aria-pressed:ring-2 aria-pressed:ring-foreground aria-pressed:ring-offset-2 aria-pressed:ring-offset-card"
               style={{ background: seedColor(p.h, p.c, dark) }}
             />
           ))}
@@ -303,7 +305,7 @@ export function CustomThemePicker({
         </Button>
       </div>
       <label className="flex items-center justify-between gap-3 pt-1 text-sm">
-        <span className="font-medium">Page</span>
+        <span className="font-medium">Page color</span>
         <span className="flex w-56 items-center gap-2.5 text-xs text-muted-foreground max-sm:w-auto max-sm:flex-1">
           Paper
           <input
@@ -311,7 +313,7 @@ export function CustomThemePicker({
             min={0}
             max={100}
             disabled={disabled}
-            aria-label="How much color fills the page"
+            aria-label="Page color"
             value={Math.round(seed.tint * 100)}
             onChange={(e) =>
               draft({ ...seed, tint: Number(e.currentTarget.value) / 100 })

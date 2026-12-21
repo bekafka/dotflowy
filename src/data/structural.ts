@@ -7,7 +7,7 @@ import type { Node } from "./schema";
 
 import { openSettings } from "../components/settings-nav";
 import { persistBatchE } from "./api";
-import { nodesCollection, waitForSeqE } from "./collection";
+import { getAppliedSeq, nodesCollection, waitForSeqE } from "./collection";
 import { NodesLimitError, runPromise } from "./nodes-client-effect";
 import { notifySaveFailed } from "./save-failure";
 import { chainDisagreements } from "./sibling-chain";
@@ -22,11 +22,12 @@ import { buildTreeIndex, childrenOf } from "./tree";
  */
 async function persistStructuralBatch(
   ops: ChangeOp[],
+  baseSeq: number,
   expectedSeq?: number,
 ): Promise<void> {
   try {
     await runPromise(
-      persistBatchE(ops, expectedSeq).pipe(
+      persistBatchE(ops, expectedSeq, baseSeq).pipe(
         Effect.flatMap(({ seq }) => waitForSeqE(seq)),
       ),
     );
@@ -119,6 +120,7 @@ export function runStructuralTracked<T>(
     return { result: body(), persisted: Promise.resolve() };
 
   let result!: T;
+  const baseSeq = getAppliedSeq();
   const tx = createTransaction({
     mutationFn: async ({ transaction }) => {
       const ops = transaction.mutations.map(toChangeOp);
@@ -131,7 +133,7 @@ export function runStructuralTracked<T>(
       // rolls the transaction back — comes from the batch send (incl. the free
       // node-ceiling 403, which also toasts). A chunked >500-op batch replies
       // with its FINAL seq (worker/outline-do.ts), so the wait spans every frame.
-      await persistStructuralBatch(ops, expectedSeq);
+      await persistStructuralBatch(ops, baseSeq, expectedSeq);
     },
   });
   tx.mutate(() => {
@@ -169,12 +171,13 @@ export async function runStructuralSliced(
     for (const slice of slices) slice();
     return;
   }
+  const baseSeq = getAppliedSeq();
   const tx = createTransaction({
     autoCommit: false,
     mutationFn: async ({ transaction }) => {
       const ops = transaction.mutations.map(toChangeOp);
       if (ops.length === 0) return;
-      await persistStructuralBatch(ops, expectedSeq);
+      await persistStructuralBatch(ops, baseSeq, expectedSeq);
     },
   });
   try {

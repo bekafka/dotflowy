@@ -5,6 +5,7 @@ import "../instrument.client";
 import "../demo/install";
 import type { ReactNode } from "react";
 
+import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import {
   Outlet,
   createRootRoute,
@@ -20,8 +21,10 @@ import { AuthScreen } from "../components/auth-screen";
 import { ChangelogDialog } from "../components/changelog-dialog";
 import { ColorThemeSync } from "../components/color-theme";
 import { DeleteConfirmDialog } from "../components/delete-confirm-dialog";
+import { EmbedGate } from "../components/embed-gate";
 import { FeedbackDialog } from "../components/feedback-dialog";
 import { HistoryRestoreDialog } from "../components/history-restore";
+import { InstallProvider } from "../components/install-app";
 import { MembershipDialog } from "../components/membership-dialog";
 import { MembershipWelcome } from "../components/membership-welcome";
 import { MirrorPlaces } from "../components/mirror-places";
@@ -31,15 +34,19 @@ import { OAuthCallbackErrorToast } from "../components/oauth-callback-error";
 import { OpmlImportDialog } from "../components/opml-import-dialog";
 import { PluginEditorAppearance } from "../components/plugin-editor-appearance";
 import { QuickAdd } from "../components/quick-add";
+import { RecoveryDrafts } from "../components/recovery-drafts";
 import { SettingsNavRegistrar } from "../components/settings-nav-registrar";
 import { ShowCompletedProvider } from "../components/show-completed-provider";
+import { Toaster } from "../components/sonner";
 import { SpotlightController } from "../components/spotlight-mode";
 import { TextSizeProvider } from "../components/text-size-provider";
 import { ThemeProvider } from "../components/theme-provider";
-import { Toaster } from "../components/ui/sonner";
+import { TypefaceSync } from "../components/typeface";
 import { UpdateAvailableToast } from "../components/update-available";
 import { AdminAccessProvider } from "../data/admin-access";
 import { MembershipProvider } from "../data/membership";
+import { embedded } from "../data/outline-api";
+import { isDemoBoot } from "../demo/backend";
 import { isBrowser } from "../env";
 import { hardReset, useSession } from "../lib/auth-client";
 import { FAVICON_DARK, FAVICON_LIGHT } from "../lib/favicon";
@@ -156,8 +163,7 @@ export const Route = createRootRoute({
       { charSet: "utf-8" },
       {
         name: "viewport",
-        content:
-          "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover",
+        content: "width=device-width, initial-scale=1, viewport-fit=cover",
       },
       { title: APP_TITLE },
       { name: "description", content: APP_DESCRIPTION },
@@ -212,47 +218,63 @@ function RootComponent() {
   return (
     <RootDocument>
       <ThemeProvider>
-        {isPublicRoute ? (
+        {embedded ? (
+          <EmbedGate opening={<Opening />}>
+            <TextSizeProvider>
+              <ShowCompletedProvider>
+                <Outlet />
+                <MoveDialog />
+                <DeleteConfirmDialog />
+                <MirrorPlaces />
+                <TagColorStyles />
+                <PluginEditorAppearance />
+              </ShowCompletedProvider>
+            </TextSizeProvider>
+          </EmbedGate>
+        ) : isPublicRoute ? (
           // Bare Outlet: a public page leaves only via hardReset, so no
           // editor state can leak across.
           <Outlet />
         ) : (
           <TextSizeProvider>
-            <AuthGate>
-              <ShowCompletedProvider>
-                <Outlet />
-                {isBrowser() &&
-                  "modelContext" in document &&
-                  window.top === window && (
-                    <Suspense fallback={null}>
-                      <WebMcp />
-                    </Suspense>
-                  )}
-                <NodeSwitcher />
-                <QuickAdd />
-                {/* Registers openSettings() so the node-limit toast's "Upgrade"
+            <InstallProvider>
+              <AuthGate>
+                <ShowCompletedProvider>
+                  <Outlet />
+                  {isBrowser() &&
+                    "modelContext" in document &&
+                    window.top === window && (
+                      <Suspense fallback={null}>
+                        <WebMcp />
+                      </Suspense>
+                    )}
+                  <NodeSwitcher />
+                  <QuickAdd />
+                  {/* Registers openSettings() so the node-limit toast's "Upgrade"
                     action can SPA-navigate to /settings from non-React code. */}
-                <SettingsNavRegistrar />
-                <MoveDialog />
-                <OpmlImportDialog />
-                <DeleteConfirmDialog />
-                <HistoryRestoreDialog />
-                <ChangelogDialog />
-                <AppleShortcutDialog />
-                <MirrorPlaces />
-                <TagColorStyles />
-                <ColorThemeSync />
-                <SpotlightController />
-                <PluginEditorAppearance />
-                {/* A distinct mechanism from the changelog (ADR 0046): the
+                  <SettingsNavRegistrar />
+                  <MoveDialog />
+                  <OpmlImportDialog />
+                  <DeleteConfirmDialog />
+                  <HistoryRestoreDialog />
+                  <ChangelogDialog />
+                  <AppleShortcutDialog />
+                  <MirrorPlaces />
+                  <TagColorStyles />
+                  <ColorThemeSync />
+                  <TypefaceSync />
+                  <SpotlightController />
+                  <PluginEditorAppearance />
+                  {/* A distinct mechanism from the changelog (ADR 0046): the
                     changelog says WHAT changed; this says THIS TAB is stale. */}
-                <UpdateAvailableToast />
-                {/* Inside the gate: surfaces a failed "Connect Google" round
+                  <UpdateAvailableToast />
+                  {/* Inside the gate: surfaces a failed "Connect Google" round
                     trip (signed-in). Signed-out failures render inline in
                     AuthScreen via the same consume helper. */}
-                <OAuthCallbackErrorToast />
-              </ShowCompletedProvider>
-            </AuthGate>
+                  <OAuthCallbackErrorToast />
+                </ShowCompletedProvider>
+              </AuthGate>
+            </InstallProvider>
           </TextSizeProvider>
         )}
         {/* Outside the gate so auth-screen errors can still toast. */}
@@ -276,25 +298,28 @@ function RootComponent() {
  */
 let firstUserId: string | null = null;
 
+function Opening() {
+  return (
+    <div id="dotflowy-opening" role="status" aria-label="Opening Dotflowy">
+      <svg
+        aria-hidden="true"
+        width="24"
+        height="24"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+      >
+        <circle cx="12" cy="12" r="9" opacity=".2" />
+        <path d="M12 3a9 9 0 0 1 9 9" strokeLinecap="round" />
+      </svg>
+    </div>
+  );
+}
+
 function AuthGate({ children }: Readonly<{ children: ReactNode }>) {
   const { data: session, isPending } = useSession();
-  if (isPending)
-    return (
-      <div id="dotflowy-opening" role="status" aria-label="Opening Dotflowy">
-        <svg
-          aria-hidden="true"
-          width="24"
-          height="24"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-        >
-          <circle cx="12" cy="12" r="9" opacity=".2" />
-          <path d="M12 3a9 9 0 0 1 9 9" strokeLinecap="round" />
-        </svg>
-      </div>
-    );
+  if (isPending) return <Opening />;
   if (!session) return <AuthScreen />;
   // Identity guard: the per-call-site reloads (signOutAndReload, AuthScreen)
   // only fire in the tab where the auth action happened. If the account is
@@ -314,6 +339,7 @@ function AuthGate({ children }: Readonly<{ children: ReactNode }>) {
       <MembershipProvider>
         <AdminAccessProvider>
           <MembershipWelcome />
+          {!isDemoBoot() && <RecoveryDrafts userId={session.user.id} />}
           {children}
           <MembershipDialog />
           <FeedbackDialog />
@@ -327,6 +353,13 @@ function RootDocument({ children }: Readonly<{ children: ReactNode }>) {
   return (
     <html lang="en" className="[scrollbar-gutter:stable]">
       <head>
+        <link
+          rel="preload"
+          href={geistLatin}
+          as="font"
+          type="font/woff2"
+          crossOrigin="anonymous"
+        />
         {/* SVG tab icon — theme-swapped in place by noFlashThemeScript. */}
         <link
           rel="icon"

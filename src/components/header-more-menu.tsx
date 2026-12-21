@@ -1,6 +1,5 @@
 import type { ComponentProps, ReactElement } from "react";
 
-import { Avatar } from "@base-ui/react/avatar";
 import { useNavigate, useParams } from "@tanstack/react-router";
 
 import {
@@ -8,11 +7,15 @@ import {
   CircleCheckIcon,
   CollapseIcon,
   CopyIcon,
+  DownloadIcon,
   ExpandIcon,
   FileIcon,
   FocusIcon,
+  InfoIcon,
   LogoutIcon,
   MessageWarningIcon,
+  MoreIcon,
+  PlusIcon,
   SearchIcon,
   SettingsIcon,
   ShieldCheckIcon,
@@ -31,6 +34,7 @@ import {
   copyOutlineAsMarkdown,
   setViewCollapsed,
 } from "../data/outline-actions";
+import { embedded } from "../data/outline-api";
 import { PLAN_LABELS } from "../data/plans";
 import { useTree } from "../data/useTree";
 import { getViewRootId } from "../data/view-state";
@@ -38,11 +42,21 @@ import { useIsMobile } from "../hooks/use-mobile";
 import { signOutAndReload, useSession } from "../lib/auth-client";
 import { usePluginChrome } from "../plugins/registry";
 import { openChangelog } from "./changelog-opener";
+import { useInstallApp } from "./install-app";
 import { openMembership } from "./membership-opener";
+import { NodeActionItems, useNodeActionSelection } from "./node-actions-menu";
 import { openFilterInput } from "./query-filter-nav";
+import { openQuickAdd } from "./quick-add-opener";
 import { useShowCompleted } from "./show-completed-provider";
 import { setSpotlightEnabled, useSpotlightEnabled } from "./spotlight-mode";
+import { Avatar } from "./ui/avatar";
 import { Button } from "./ui/button";
+import {
+  DropdownMenu as DesktopMenu,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from "./ui/dropdown-menu";
 import {
   ResponsiveMenu as DropdownMenu,
   ResponsiveMenuCheckboxItem as DropdownMenuCheckboxItem,
@@ -71,14 +85,21 @@ function GitHubIcon() {
 }
 
 /** Current-view actions and display toggles, separate from account/help (ADR 0072). */
-function ViewMenuItems() {
+function ViewMenuItems({
+  onNodeAction,
+  actionNodeId,
+}: {
+  onNodeAction?: ComponentProps<typeof NodeActionItems>["onChoose"];
+  actionNodeId?: string | null;
+}) {
   const mobile = useIsMobile();
   const { globalActions } = usePluginChrome();
   const { showCompleted, setShowCompleted } = useShowCompleted();
   const spotlight = useSpotlightEnabled();
   const { index } = useTree();
   const rootId = useParams({ strict: false }).nodeId ?? null;
-  const current = rootId ? index.byId.get(rootId) : null;
+  const pageId = actionNodeId === undefined ? rootId : actionNodeId;
+  const current = pageId ? index.byId.get(pageId) : null;
 
   return (
     <>
@@ -88,6 +109,26 @@ function ViewMenuItems() {
       >
         This view
       </div>
+      {current && onNodeAction && (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>
+            <MoreIcon />
+            Node actions
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent
+            aria-label="Node actions"
+            sideOffset={14}
+            appearance="desktop"
+            className="w-64"
+          >
+            <NodeActionItems
+              rowKey={current.id}
+              zoomed
+              onChoose={onNodeAction}
+            />
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      )}
       {mobile && (
         <DropdownMenuItem onAfterClose={openFilterInput}>
           <SearchIcon />
@@ -104,6 +145,13 @@ function ViewMenuItems() {
         </DropdownMenuCheckboxItem>
       )}
 
+      <DropdownMenuItem
+        onClick={() => void copyOutlineAsMarkdown(getViewRootId())}
+      >
+        <CopyIcon />
+        Copy as Markdown
+      </DropdownMenuItem>
+
       <DropdownMenuItem onClick={() => setViewCollapsed(getViewRootId(), true)}>
         <CollapseIcon />
         Collapse all
@@ -114,13 +162,6 @@ function ViewMenuItems() {
       >
         <ExpandIcon />
         Expand all
-      </DropdownMenuItem>
-
-      <DropdownMenuItem
-        onClick={() => void copyOutlineAsMarkdown(getViewRootId())}
-      >
-        <CopyIcon />
-        Copy as Markdown
       </DropdownMenuItem>
 
       <DropdownMenuSeparator />
@@ -147,39 +188,47 @@ function ViewMenuItems() {
         Spotlight mode
       </DropdownMenuCheckboxItem>
 
-      {globalActions
-        .filter(
-          (action) => action.menuLabel && (action.available?.(rootId) ?? true),
-        )
-        .map((action) =>
-          action.checked === undefined ? (
-            <DropdownMenuItem
-              key={action.id}
-              disabled={action.disabled}
-              onAfterClose={() => action.run(rootId)}
-            >
-              <action.icon />
-              {action.menuLabel}
-            </DropdownMenuItem>
-          ) : (
-            <DropdownMenuCheckboxItem
-              key={action.id}
-              checked={action.checked}
-              disabled={action.disabled}
-              onCheckedChange={() => action.run(rootId)}
-            >
-              <action.icon />
-              {action.menuLabel}
-            </DropdownMenuCheckboxItem>
-          ),
-        )}
+      {globalActions.map((action) => {
+        const label =
+          action.menuLabel ?? (mobile ? action.mobileMenuLabel : undefined);
+        if (!label || action.available?.(rootId) === false) return null;
+        return action.checked === undefined ? (
+          <DropdownMenuItem
+            key={action.id}
+            disabled={action.disabled}
+            onAfterClose={() => action.run(rootId)}
+          >
+            <action.icon />
+            {label}
+          </DropdownMenuItem>
+        ) : (
+          <DropdownMenuCheckboxItem
+            key={action.id}
+            checked={action.checked}
+            disabled={action.disabled}
+            onCheckedChange={() => action.run(rootId)}
+          >
+            <action.icon />
+            {label}
+          </DropdownMenuCheckboxItem>
+        );
+      })}
     </>
   );
 }
 
-export function HeaderViewMenu() {
+export function HeaderViewMenu({
+  actionNodeId,
+}: {
+  actionNodeId: string | null;
+}) {
+  const { choose, afterClose } = useNodeActionSelection();
   return (
-    <DropdownMenu title="View options">
+    <DesktopMenu
+      onOpenChangeComplete={(open) => {
+        if (!open) afterClose();
+      }}
+    >
       <DropdownMenuTrigger
         render={
           <Button variant="ghost" size="icon-sm" title="View options">
@@ -188,10 +237,15 @@ export function HeaderViewMenu() {
           </Button>
         }
       />
-      <DropdownMenuContent align="end" className="min-w-52">
-        <ViewMenuItems />
+      <DropdownMenuContent
+        align="end"
+        sideOffset={12}
+        appearance="desktop"
+        className="min-w-60"
+      >
+        <ViewMenuItems actionNodeId={actionNodeId} onNodeAction={choose} />
       </DropdownMenuContent>
-    </DropdownMenu>
+    </DesktopMenu>
   );
 }
 
@@ -218,13 +272,19 @@ function AccountAvatar() {
 }
 
 function AppMenuItems() {
+  const mobile = useIsMobile();
   const navigate = useNavigate();
+  const install = useInstallApp();
   const unseen = useUnseenReleaseCount();
   const { plan } = useMembership();
   const { access } = useAdminAccess();
   const paid = plan !== null && plan !== "free";
   return (
     <>
+      <DropdownMenuItem onAfterClose={() => void navigate({ to: "/settings" })}>
+        <SettingsIcon />
+        Settings
+      </DropdownMenuItem>
       <DropdownMenuItem
         onAfterClose={() =>
           plan === "free"
@@ -232,17 +292,21 @@ function AppMenuItems() {
             : void navigate({ to: "/settings", hash: "billing" })
         }
       >
-        <SparklesIcon />
+        <UserIcon />
         {paid ? `${PLAN_LABELS[plan]} member` : "Membership"}
         {!paid && plan === "free" && (
-          <span className="ml-auto text-xs text-muted-foreground">Free</span>
+          <span className="ms-auto text-xs text-muted-foreground">Free</span>
         )}
       </DropdownMenuItem>
-      <DropdownMenuSeparator />
-      <DropdownMenuItem onAfterClose={() => void navigate({ to: "/settings" })}>
-        <SettingsIcon />
-        Settings
-      </DropdownMenuItem>
+      {install && (
+        <DropdownMenuItem
+          onClick={install.prompt}
+          onAfterClose={install.prompt ? undefined : install.open}
+        >
+          <DownloadIcon />
+          Install Dotflowy
+        </DropdownMenuItem>
+      )}
 
       {/* Only when the server says this session is an admin (ADR 0090). */}
       {access === "admin" && (
@@ -252,23 +316,19 @@ function AppMenuItems() {
         </DropdownMenuItem>
       )}
 
+      <DropdownMenuSeparator />
       {/* The permanent home for the changelog (ADR 0046). While releases
         are unread, it's emphasized -- bolder text + a solid count pill --
         so the eye lands here once the trigger's dot draws the menu open. */}
       <DropdownMenuItem
         onAfterClose={openChangelog}
         data-unseen={unseen > 0 ? "" : undefined}
-        className={unseen > 0 ? "font-medium" : undefined}
+        appearance={unseen > 0 ? "emphasis" : undefined}
       >
         <SparklesIcon />
-        What's new
+        What’s new
         {unseen > 0 && (
-          // `text-primary-foreground!` is deliberate: the DropdownMenuItem's
-          // `focus:**:text-accent-foreground` recolors EVERY descendant on
-          // hover, which would flip this number to near-white on the near-
-          // white pill (an unreadable white circle). The bang shields it so
-          // the chip stays legible at rest and on hover, both themes.
-          <span className="ml-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold text-primary-foreground! tabular-nums">
+          <span className="ms-auto flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-(length:--text-micro) font-semibold text-primary-foreground tabular-nums">
             {unseen}
           </span>
         )}
@@ -279,6 +339,37 @@ function AppMenuItems() {
         {paid ? "Send feedback" : "Report a bug"}
       </DropdownMenuItem>
 
+      {mobile ? (
+        <AboutLinks />
+      ) : (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>
+            <InfoIcon />
+            About Dotflowy
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent
+            aria-label="About Dotflowy"
+            sideOffset={14}
+            appearance="desktop"
+            className="min-w-44"
+          >
+            <AboutLinks />
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      )}
+
+      <DropdownMenuSeparator />
+      <DropdownMenuItem onClick={() => signOutAndReload()}>
+        <LogoutIcon />
+        Sign out
+      </DropdownMenuItem>
+    </>
+  );
+}
+
+function AboutLinks() {
+  return (
+    <>
       <DropdownMenuItem
         onClick={() =>
           window.open(
@@ -292,8 +383,6 @@ function AppMenuItems() {
         GitHub
       </DropdownMenuItem>
 
-      {/* Legal pages (#285/#286): read-only links, so they live with the
-        other link items (What's new, GitHub) rather than /settings. */}
       <DropdownMenuItem
         onClick={() => window.open("/terms", "_blank", "noopener,noreferrer")}
       >
@@ -306,16 +395,6 @@ function AppMenuItems() {
       >
         <ShieldCheckIcon />
         Privacy Policy
-      </DropdownMenuItem>
-
-      <DropdownMenuSeparator />
-
-      <DropdownMenuItem
-        variant="destructive"
-        onClick={() => signOutAndReload()}
-      >
-        <LogoutIcon />
-        Sign out
       </DropdownMenuItem>
     </>
   );
@@ -338,20 +417,25 @@ export function HeaderAppMenu() {
                 ? "Account and help (new releases available)"
                 : "Account and help"
             }
-            className="relative rounded-full"
+            className="relative"
           >
             <AccountAvatar />
             {unseen > 0 && (
               <span
                 data-changelog-dot=""
                 aria-hidden="true"
-                className="absolute top-0 right-0 size-2 rounded-full bg-primary ring-2 ring-background"
+                className="absolute inset-e-0 top-0 size-2 rounded-full bg-primary ring-2 ring-background"
               />
             )}
           </Button>
         }
       />
-      <DropdownMenuContent align="end" className="min-w-44">
+      <DropdownMenuContent
+        align="end"
+        sideOffset={12}
+        appearance="desktop"
+        className="min-w-56"
+      >
         <AppMenuItems />
       </DropdownMenuContent>
     </DropdownMenu>
@@ -372,15 +456,29 @@ export function HeaderMoreMenu({
     <DropdownMenu title="More">
       <DropdownMenuTrigger render={trigger} />
       <DropdownMenuContent align="end" className="min-w-52">
+        {!embedded && (
+          <>
+            <DropdownMenuItem onClick={openQuickAdd}>
+              <PlusIcon />
+              Quick add
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+          </>
+        )}
         <ViewMenuItems />
-        <DropdownMenuSeparator />
-        <div
-          role="presentation"
-          className="px-1.5 py-1 text-xs font-medium text-muted-foreground"
-        >
-          Account and help
-        </div>
-        <AppMenuItems />
+        {/* The ChatGPT frame's session reaches only the outline (ADR 0101). */}
+        {!embedded && (
+          <>
+            <DropdownMenuSeparator />
+            <div
+              role="presentation"
+              className="px-1.5 py-1 text-xs font-medium text-muted-foreground"
+            >
+              Account and help
+            </div>
+            <AppMenuItems />
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

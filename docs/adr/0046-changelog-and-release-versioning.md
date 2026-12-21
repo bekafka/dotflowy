@@ -61,9 +61,11 @@ compiles the same archive directly (not by fetching that asset).
 
 ## The cursor is `lastSeenVersion`. There is no `seq`
 
-Releases live in a build-time array, newest first. **Array order is release order.** "Is there
-news" is `releases[0].version !== lastSeenVersion`; "how many did I miss" is a `findIndex`. No
-integer compare, no semver parser in the client bundle.
+Releases live in a build-time array, newest first. **Array order is release order.**
+`findIndex` locates the cursor. Only releases before a known cursor are unread.
+An unknown cursor may belong to a newer bundle, so show no dot and skip the write.
+The Durable Object also checks manifest order before replacing the cursor: a stale
+tab may still hold an old value when another device advances it.
 
 A monotonic `seq` was proposed and rejected: with semver present it is **redundant state that can
 desync**, and two identities for one release is a bug waiting for a bad merge.
@@ -77,16 +79,23 @@ the `/` prerender (see `src/data/tag-colors.ts`). The unread signal rides the he
 (a quiet notification dot on the avatar, and emphasis on the "What's new" item when the menu opens
 — not a standalone header CTA, which read as too loud), and the header renders during that prerender.
 
-**`getServerSnapshot` returns `null`, and `null` is ambiguous** — it means both "the collection
-hasn't loaded" and "this user has no cursor row." Distinguish them via the collection's `status`,
-or ship one of two bugs:
+Wait for the collection to load before marking anything read. The `cadence` row in
+the same collection syncs independently of the cursor, including on tab focus.
 
-| state             | badge                                          |
-| ----------------- | ---------------------------------------------- |
-| not ready         | hidden                                         |
-| ready, **no row** | hidden — **seed `lastSeen = latest` silently** |
-| ready, `= latest` | hidden                                         |
-| ready, `< latest` | shown                                          |
+| state                     | badge                                              |
+| ------------------------- | -------------------------------------------------- |
+| not ready                 | hidden                                             |
+| ready, **no row**         | hidden — **seed `lastSeen = latest` silently**     |
+| ready, `= latest`         | hidden                                             |
+| ready, known older cursor | count qualifying unread releases, once per release |
+
+**Daily summary** (missing preference) includes minor entries from completed America/Chicago
+days. Open tabs check the day each minute and on visibility changes. A missed day
+stays eligible until read. Today's features and patch-only releases stay quiet.
+**Every update** includes all unread releases immediately. **Important only**
+keeps just the changes that require action (stored as `off` for compatibility).
+**Major entries always qualify immediately** under every setting.
+The avatar dot and menu pill use the same count and disappear at zero.
 
 **Seeding silently is the load-bearing choice.** The first badge a user ever sees defines what the
 badge means. Firing it for a release they already lived through teaches them, on day one, that it
@@ -100,7 +109,14 @@ module-singleton opener (the `move-dialog-opener.ts` pattern). Entry points: the
 (its "What's new" item, emphasized while unread) and a Cmd+K global action. MAJOR renders a
 neutral "Updates to how things work" note derived from the bump type already in the data,
 without warning colors or an alert icon. It points readers to Changed entries and any steps
-they need to take, not to danger. No louder badge, and **no new state**.
+they need to take, not to danger. Check the entire unread range for that note.
+
+Opening the dialog marks every bundled release read regardless of cadence. Group
+the full feed by Chicago date with versions in small print. Settings → Account
+shows **Update notifications** as three radio choices with explanations. The
+dialog footer offers the same preference under **Notify me** so readers can
+change it without leaving the feed. The GitHub Releases link sits in the header
+to keep the footer on one row, including on phones.
 
 It is **not** the Tier-3 panel: `openPanel` is the containment boundary
 ([ADR 0031](./0031-two-lane-plugin-trust.md)) for plugin and Lane-B UI, and core chrome must not
@@ -164,11 +180,12 @@ accepted (do not fetch live from the app origin).
 GitHub Releases remain the **feed + permanent per-version URL** backup (`gh release create`, Atom
 at `/releases.atom`). The in-app dialog stays the primary surface for signed-in users.
 
-## Merging approves app release and deployment
+## Shipping to main approves app release and deployment
 
 The app now releases automatically on `main`. This replaces the original manual
-release choice below. A merge approves publication and deployment without a
-second release PR. The CLI keeps its independent release-PR approval model.
+release choice below. A direct push or merge approves publication and deployment without a
+second release PR. The CLI publishes the same way: shipping a CLI change approves
+its release ([ADR 0062](./0062-automated-cli-releases.md)).
 
 The production workflow validates current `main`, prepares the version through
 the existing archive-before-consume script, and builds both sites. It pushes a
@@ -176,8 +193,9 @@ temporary candidate branch and explicitly dispatches the seven real CLI checks
 on that exact SHA. Only after they succeed does it push the identical release
 commit/tag atomically, publish the GitHub Release, deploy landing, apply pending
 D1 migrations, and deploy
-the app. Empty or absent changesets use the same checks and still deploy without
-a version bump. Release dates use America/Chicago. Candidate identity and
+the app. Every source batch needs a new root fragment. An empty fragment
+declares no news. A retry of an already promoted commit needs no new fragment.
+Release dates use America/Chicago. Candidate identity and
 protection rollout follow
 [ADR 0073](./0073-exact-sha-checked-app-release-candidates.md).
 
@@ -209,7 +227,7 @@ approved operations. Setup and recovery are in
 - **Parsing `CHANGELOG.md` at build time.** Product data hostage to prose formatting.
 - **A second release PR for the app.** Originally rejected in favor of manual releases.
   Automatic deployment now treats the ordinary merge as release approval and keeps the
-  archive invariant. The independently published CLI uses a release PR;
+  archive invariant. The independently versioned CLI shares that candidate;
   see [ADR 0062](./0062-automated-cli-releases.md).
 - **A branded page fed by fetching the app's `changelog.json` at runtime.** Cross-origin fetch +
   deploy-ordering hazard; rejected in favor of compiling `changelog/**` into the landing bundle

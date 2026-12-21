@@ -39,15 +39,21 @@ const PERMISSIONS = {
   },
   read: {
     label: "Read-only",
+    adminNotice: "This admin key can also read the feedback inbox.",
     description:
       "Read, search, and export through MCP or the CLI. View feedback you've sent. Cannot change your outline.",
   },
   write: {
     label: "Read and write",
+    adminNotice:
+      "This admin key can also read the feedback inbox, mark reports complete, and reopen them.",
     description:
       "Read, edit, and delete your outline. Capture notes, send feedback when you ask, and view what you've sent.",
   },
-} satisfies Record<Permission, { label: string; description: string }>;
+} satisfies Record<
+  Permission,
+  { label: string; description: string; adminNotice?: string }
+>;
 
 const APPLE_SHORTCUT_URL =
   "https://www.icloud.com/shortcuts/c9d3481547fb4d57be5699460fc93f9d";
@@ -93,7 +99,7 @@ interface CaptureDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-export function ApiKeysDialog(props: CaptureDialogProps) {
+function ApiKeysDialog(props: CaptureDialogProps) {
   return <CaptureDialog {...props} setup={false} />;
 }
 
@@ -132,7 +138,7 @@ export function ApiKeysSettings(props: CaptureDialogProps) {
         }
       })
       .catch(() => {
-        if (current) setError("Couldn't load your API keys.");
+        if (current) setError("Couldn’t load API keys.");
       });
     return () => {
       current = false;
@@ -152,7 +158,7 @@ export function ApiKeysSettings(props: CaptureDialogProps) {
       setKeys((current) => current?.filter((key) => key.id !== id) ?? null);
       toast.success("Key revoked");
     } catch {
-      setError("Couldn't revoke the API key. Try again.");
+      setError("Couldn’t revoke the key. Try again.");
     } finally {
       setBusy(null);
     }
@@ -169,12 +175,12 @@ export function ApiKeysSettings(props: CaptureDialogProps) {
             disabled={busy !== null}
             onClick={() => props.onOpenChange(true)}
           >
-            Manage
+            Manage API keys
           </Button>
         </div>
         <p className="text-sm text-muted-foreground">
-          Personal keys for shortcuts, MCP, and the CLI. Choose capture-only,
-          read-only, or read and write access.
+          Create keys for shortcuts, MCP apps, and the CLI. Choose what each key
+          can do: capture only, read only, or read and write.
         </p>
         {error && (
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -187,19 +193,19 @@ export function ApiKeysSettings(props: CaptureDialogProps) {
               disabled={busy !== null}
               onClick={() => setRevision((value) => value + 1)}
             >
-              Retry
+              Try again
             </Button>
           </div>
         )}
         {keys === null ? (
           !error && (
             <p role="status" className="text-sm text-muted-foreground">
-              Loading keys…
+              Loading API keys…
             </p>
           )
         ) : keys.length === 0 ? (
           <p role="status" className="text-sm text-muted-foreground">
-            No API keys yet.
+            No API keys yet. Choose Manage API keys to create one.
           </p>
         ) : (
           <ul className="flex flex-col divide-y divide-border">
@@ -219,18 +225,18 @@ export function ApiKeysSettings(props: CaptureDialogProps) {
                 <Button
                   variant="outline"
                   size="sm"
-                  aria-label={`Revoke ${key.name}`}
+                  aria-label={`Revoke key ${key.name}`}
                   disabled={busy !== null}
                   onClick={() => {
                     if (
                       window.confirm(
-                        `Revoke API key ${key.name}? The connection using this key will stop working.`,
+                        `Revoke the API key “${key.name}”? Anything using this key will stop working until you give it a new one.`,
                       )
                     )
                       void revoke(key.id);
                   }}
                 >
-                  {busy === key.id ? "Revoking…" : "Revoke"}
+                  {busy === key.id ? "Revoking key…" : "Revoke key"}
                 </Button>
               </li>
             ))}
@@ -527,7 +533,7 @@ function CaptureDialog({
           </DialogTitle>
           <DialogDescription>
             {setup
-              ? "Add text and links to today's note from the share sheet or by running a shortcut. Available on every plan."
+              ? "Add text and links to today’s note from the share sheet or by running a shortcut. Available on every plan."
               : "Create personal API keys for shortcuts, MCP, and the CLI. Give each connection only the access it needs. Existing capture keys remain capture only."}
           </DialogDescription>
         </DialogHeader>
@@ -585,7 +591,7 @@ function CaptureDialog({
                 </p>
                 {access === "admin" && permission !== "capture" && (
                   <p className="text-xs text-muted-foreground">
-                    This admin key can also read the feedback inbox.
+                    {PERMISSIONS[permission].adminNotice}
                   </p>
                 )}
               </Field>
@@ -645,7 +651,7 @@ function CaptureDialog({
               {setup ? "2. Copy your key" : "Copy your new key now"}
             </h3>
             <p className="text-xs text-muted-foreground">
-              This key won't be shown again after you close this dialog.
+              This key won’t be shown again after you close this dialog.
             </p>
             <p className="text-xs text-muted-foreground">
               {PERMISSIONS[secret.permission].label} · Expires{" "}
@@ -682,8 +688,8 @@ function CaptureDialog({
             </div>
             {copyError && (
               <p role="alert" className="text-sm text-muted-foreground">
-                Couldn't copy automatically. Select the key above and use your
-                device's Copy command.
+                Couldn’t copy automatically. Select the key above and use your
+                device’s Copy command.
               </p>
             )}
           </section>
@@ -724,7 +730,7 @@ function CaptureDialog({
                 Add to Apple Shortcuts
               </a>
               <p className="text-xs text-muted-foreground">
-                If the Home Screen app doesn't open Shortcuts, copy the
+                If the Home Screen app doesn’t open Shortcuts, copy the
                 installation link and open it in Safari.
               </p>
               <Button variant="outline" onClick={() => void copyInstallLink()}>
@@ -753,7 +759,7 @@ function CaptureDialog({
                   download the Dotflowy icon
                 </a>
                 , then choose that file as the icon when using Add to Home
-                Screen in Shortcuts. The shortcut collection uses Apple's
+                Screen in Shortcuts. The shortcut collection uses Apple’s
                 built-in glyphs.
               </p>
               {linkCopyError && (
@@ -769,8 +775,8 @@ function CaptureDialog({
                     onClick={(event) => event.currentTarget.select()}
                   />
                   <p role="alert" className="text-xs text-muted-foreground">
-                    Couldn't copy automatically. Select this link and use your
-                    device's Copy command, then paste it into Safari.
+                    Couldn’t copy automatically. Select this link and use your
+                    device’s Copy command, then paste it into Safari.
                   </p>
                 </Field>
               )}
@@ -886,21 +892,35 @@ function CaptureDialog({
                         </div>
                       ) : (
                         <div className="flex shrink-0 items-center gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            aria-label={`Rotate ${key.name}`}
-                            disabled={busy || !!secret}
-                            onClick={() => {
-                              setConfirmRevoke(null);
-                              setRotateError(null);
-                              setRotateExpiry("30d");
-                              setConfirmRotate(key.id);
-                            }}
-                          >
-                            Rotate
-                          </Button>
+                          {key.captureSource === "voicenotes" ? (
+                            <Link
+                              to="/settings"
+                              hash="voicenotes"
+                              aria-disabled={busy}
+                              onClick={(event) => {
+                                if (busy) event.preventDefault();
+                                else onOpenChange(false);
+                              }}
+                            >
+                              Manage in Experiments
+                            </Link>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              aria-label={`Rotate ${key.name}`}
+                              disabled={busy || !!secret}
+                              onClick={() => {
+                                setConfirmRevoke(null);
+                                setRotateError(null);
+                                setRotateExpiry("30d");
+                                setConfirmRotate(key.id);
+                              }}
+                            >
+                              Rotate
+                            </Button>
+                          )}
                           <Button
                             type="button"
                             variant="ghost"
@@ -927,7 +947,7 @@ function CaptureDialog({
                           {access === "admin" &&
                             key.permission !== "capture" && (
                               <p className="text-sm text-muted-foreground">
-                                This admin key can also read the feedback inbox.
+                                {PERMISSIONS[key.permission].adminNotice}
                               </p>
                             )}
                           <Field>

@@ -22,6 +22,7 @@ import type { CaptureKeyEntry } from "./capture-keys";
 import type { FixtureInput } from "./capture-real-fixture";
 import type { KvClaimBody, KvUpsertBody } from "./wire";
 
+import { createNode } from "../src/data/tree";
 import { captureDigest } from "./capture-input";
 
 let mf: Miniflare;
@@ -405,6 +406,7 @@ beforeAll(async () => {
     "0022_pro_rewards.sql",
     "0023_better_auth_1_7.sql",
     "0024_stream_capture.sql",
+    "0027_outline_embed.sql",
   ]) {
     const sql = await readFile(`migrations/${migration}`, "utf8");
     await db.exec(sql.replace(/--[^\n]*/g, "").replaceAll("\n", " "));
@@ -475,6 +477,20 @@ test("membership gates theme writes, keeps the launch exception narrow, and scop
     value: { key: "appearance:color-theme", theme: name },
   });
   const kvPath = "/api/kv?collection=account-prefs";
+  const changelog = "/api/kv?collection=changelog";
+  // The older tab finishes last. Its read must not undo the newer version.
+  for (const lastSeenVersion of ["0.1.0", "3.10.0", "3.9.0"]) {
+    expect(
+      (
+        await request(freeCookie, changelog, {
+          rows: [{ key: "cursor", value: { id: "cursor", lastSeenVersion } }],
+        })
+      ).status,
+    ).toBe(200);
+  }
+  expect(await (await request(freeCookie, changelog)).json()).toEqual([
+    { id: "cursor", lastSeenVersion: "3.10.0" },
+  ]);
   expect(
     (await request(freeCookie, "/api/membership")).headers.get("cache-control"),
   ).toBe("private, no-store");
@@ -2384,7 +2400,7 @@ test("HTTP PATCH rejects an invalid batch without partial writes, then clears nu
     .getSetCookie()
     .map((value) => value.split(";")[0])
     .join("; ");
-  const patch = (updates: unknown[]) =>
+  const patch = (updates: unknown[], receipt?: { id: string; since: number }) =>
     mf.dispatchFetch("http://localhost/api/nodes", {
       method: "PATCH",
       headers: {
@@ -2392,7 +2408,7 @@ test("HTTP PATCH rejects an invalid batch without partial writes, then clears nu
         origin: "http://localhost",
         cookie,
       },
-      body: JSON.stringify({ updates }),
+      body: JSON.stringify({ updates, receipt }),
     });
   const before = (await fixture<Inspection>("inspect", { userId })).snapshot;
   const rejected = await patch([
@@ -2437,6 +2453,67 @@ test("HTTP PATCH rejects an invalid batch without partial writes, then clears nu
     origin: null,
   });
   expect(after.some((node) => node.id === "forged-id")).toBe(false);
+
+  // Lose the reply, then let a peer reverse either field before the retry.
+  for (const peer of [{ text: "Updated content" }, { completed: false }]) {
+    const start = (await fixture<Inspection>("inspect", { userId })).snapshot;
+    const receipt = { id: randomUUID(), since: start.seq };
+    const updates = [
+      {
+        id: nodeId,
+        expectedText: "Updated content",
+        changes: { text: "Edited", completed: true },
+      },
+    ];
+    const original = await patch(updates, receipt);
+    expect(original.status).toBe(200);
+    expect((await patch([{ id: nodeId, changes: peer }])).status).toBe(200);
+    const retry = await patch(updates, receipt);
+    expect(await retry.json()).toEqual(await original.json());
+    const saved = (await fixture<Inspection>("inspect", { userId })).snapshot;
+    expect(saved.seq).toBe(start.seq + 2);
+    expect(saved.nodes.find((n) => n.id === nodeId)).toMatchObject(peer);
+  }
+
+  // The first attempt finds no row. A peer restores the same ID before retry.
+  const restored = after.find((node) => node.id === nodeId)!;
+  await fixture("delete", { userId, nodeId });
+  const missing = (await fixture<Inspection>("inspect", { userId })).snapshot;
+  const receipt = { id: randomUUID(), since: missing.seq };
+  const updates = [{ id: nodeId, changes: { completed: true } }];
+  const first = await patch(updates, receipt);
+  expect(first.status).toBe(200);
+  const batchId = randomUUID();
+  const restore = () =>
+    mf.dispatchFetch("http://localhost/api/nodes", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost",
+        cookie,
+      },
+      body: JSON.stringify({
+        ops: [{ op: "insert", value: restored }],
+        clientId: userId,
+        baseSeq: missing.seq + 1,
+        batchId,
+      }),
+    });
+  const original = await restore();
+  expect(original.status).toBe(200);
+  const ack = await original.json();
+  expect(await (await restore()).json()).toEqual(ack);
+  expect(await (await patch(updates, receipt)).json()).toEqual(
+    await first.json(),
+  );
+  const saved = (await fixture<Inspection>("inspect", { userId })).snapshot;
+  expect(saved.nodes.find((node) => node.id === nodeId)?.completed).toBe(false);
+  await fixture("delete", { userId, nodeId });
+  const deleted = (await fixture<Inspection>("inspect", { userId })).snapshot;
+  expect(await (await restore()).json()).toEqual(ack);
+  const retried = (await fixture<Inspection>("inspect", { userId })).snapshot;
+  expect(retried.seq).toBe(deleted.seq);
+  expect(retried.nodes).toEqual(deleted.nodes);
 });
 
 test("feedback widget config requires the pinned real session, not email, admin status or a claimed identity", async () => {
@@ -2896,6 +2973,34 @@ test("unfurl rejects X before cache reads and on redirect hops, while ordinary p
   expect(outboundUrls).toEqual(["https://fixture.unfurl.test/ordinary"]);
 });
 
+test("a re-paste refresh skips a stale cached title and replaces it for everyone", async () => {
+  const page = `https://fixture.unfurl.test/pull/${randomUUID()}`;
+  const unfurl = (input: { cachedTitle?: string; refresh?: boolean }) =>
+    fixture<{ title: string | null }>("unfurl", {
+      userId: "unfurl",
+      text: page,
+      ...input,
+    });
+  outboundUrls.length = 0;
+  expect(await unfurl({ cachedTitle: "Old PR title" })).toEqual({
+    title: "Old PR title",
+  });
+  expect(outboundUrls).toEqual([]);
+  expect(await unfurl({ refresh: true })).toEqual({ title: "Ordinary page" });
+  expect(outboundUrls).toEqual([page]);
+  expect(await unfurl({})).toEqual({ title: "Ordinary page" });
+  expect(outboundUrls).toEqual([page]);
+  // A refresh still runs the target guard before touching the network.
+  expect(
+    await fixture<{ title: string | null }>("unfurl", {
+      userId: "unfurl",
+      text: "https://x.com/jack/status/20",
+      refresh: true,
+    }),
+  ).toEqual({ title: null });
+  expect(outboundUrls).toEqual([page]);
+});
+
 test.skipIf(!process.env.LIVE_EMBEDS)(
   "live official oEmbed responses return provider descriptors",
   async () => {
@@ -3017,7 +3122,7 @@ test("key storage, expiry boundary, revocation, tenant isolation, and password v
   ).toBe(401);
 });
 
-test("Stream captures stay account-bound, replay safely across days and rotation, and stop on revocation", async () => {
+async function connectionAccount() {
   const userId = randomUUID();
   const password = "disposable-stream-test-password";
   await fixture("seed", { userId, password: await hashPassword(password) });
@@ -3051,6 +3156,169 @@ test("Stream captures stay account-bound, replay safely across days and rotation
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   }
+  return { userId, manage };
+}
+
+test("Voicenotes imports summaries and Main Points once per creation without enriching links", async () => {
+  const { userId, manage } = await connectionAccount();
+  const config: typeof ApiKeyCreateBody.Type = {
+    name: "Voicenotes",
+    captureConnection: { source: "voicenotes", timeZone: "Pacific/Kiritimati" },
+  };
+  expect((await manage("POST", config)).status).toBe(403);
+  const db = await mf.getD1Database("DB");
+  await db
+    .prepare(
+      "INSERT INTO subscription (id, plan, referenceId, status) VALUES (?, 'unlimited', ?, 'trialing')",
+    )
+    .bind(randomUUID(), userId)
+    .run();
+  const created = await manage("POST", config);
+  expect(created.status).toBe(201);
+  // SAFETY: public key issuance contract, exercised by authenticated requests below.
+  const { key, entry } = (await created.json()) as Key;
+  const data = {
+    id: 12345678,
+    title: "Lake\nweekend",
+    type: "summary",
+    content: "- Food\n  - [x] Pack lunch\n- https://example.org/voice-private",
+  };
+  const event = { event: "creation.summary", timestamp: "2000-01-01", data };
+  async function send(
+    body: {
+      event: string;
+      timestamp: string;
+      data: Omit<typeof data, "id" | "content"> & {
+        id: number | string;
+        content: string | readonly string[];
+      };
+    },
+    token = key,
+  ) {
+    const response = await mf.dispatchFetch(
+      `http://localhost/api/integrations/voicenotes?token=${token}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+    return response.status;
+  }
+  expect(await send(event, (await account()).key)).toBe(401);
+  expect(
+    (
+      await mf.dispatchFetch("http://localhost/api/capture", {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+      })
+    ).status,
+  ).toBe(401);
+  expect(await send({ ...event, event: "recording.created" })).toBe(400);
+  for (const change of [
+    { transcript: "private" },
+    { content: " " },
+    { type: "todo" },
+    { id: "" },
+    { id: 0 },
+    { id: 1.5 },
+    { id: Number.MAX_SAFE_INTEGER + 1 },
+  ])
+    expect(await send({ ...event, data: { ...data, ...change } })).toBe(400);
+  expect(await send(event)).toBe(204);
+  expect(await send({ ...event, data: { ...data, id: "12345678" } })).toBe(204);
+  expect(await send({ ...event, data: { ...data, content: "Changed" } })).toBe(
+    409,
+  );
+  const { nodes } = (await fixture<Inspection>("inspect", { userId })).snapshot;
+  const roots = nodes.filter((n) => n.origin === "Voicenotes");
+  expect(roots.map((n) => n.text)).toEqual(["Lake weekend"]);
+  const food = nodes.find((n) => n.text === "Food");
+  expect(food?.parentId).toBe(roots[0]!.id);
+  expect(nodes.find((n) => n.text === "Pack lunch")).toMatchObject({
+    parentId: food!.id,
+    isTask: false,
+    completed: false,
+  });
+  expect(outboundUrls).not.toContain("https://example.org/voice-private");
+  const replacement = await manage("PATCH", { id: entry.id });
+  expect(replacement.status).toBe(200);
+  // SAFETY: Rotation has the same key response contract as issuance.
+  const rotated = (await replacement.json()) as Key;
+  expect(await send(event)).toBe(401);
+  expect(await send(event, rotated.key)).toBe(204);
+  const points = {
+    ...event,
+    event: "creation.points",
+    data: {
+      ...data,
+      type: "points",
+      id: 12345679,
+      content: [
+        "Meet at nine",
+        "1. Pack lunch",
+        "https://example.org/private-point",
+      ],
+    },
+  };
+  for (const change of [
+    { type: "summary" },
+    { transcript: "private" },
+    { content: "Not a list" },
+    { content: [] },
+    { content: ["OK", " "] },
+    { content: ["x".repeat(6000), "y".repeat(4001)] },
+  ])
+    expect(
+      await send(
+        { ...points, data: { ...points.data, ...change } },
+        rotated.key,
+      ),
+    ).toBe(400);
+  expect(await send({ ...points, event: event.event }, rotated.key)).toBe(400);
+  expect(await send(points, rotated.key)).toBe(204);
+  expect(await send(points, rotated.key)).toBe(204);
+  const saved = (await fixture<Inspection>("inspect", { userId })).snapshot
+    .nodes;
+  const pointRoot = saved.find(
+    (n) => n.origin === "Voicenotes" && n.id !== roots[0]!.id,
+  );
+  expect(pointRoot?.text).toBe("Lake weekend");
+  const children = saved.filter((n) => n.parentId === pointRoot!.id);
+  expect(children).toHaveLength(3);
+  let previous: string | null = null;
+  for (const text of points.data.content) {
+    const point = children.find((n) => n.text === text);
+    expect(point).toMatchObject({
+      prevSiblingId: previous,
+      isTask: false,
+      origin: null,
+    });
+    previous = point!.id;
+  }
+  expect(outboundUrls).not.toContain("https://example.org/private-point");
+  expect(
+    await send({ ...event, data: { ...data, id: "regenerated" } }, rotated.key),
+  ).toBe(204);
+  expect(
+    (await fixture<Inspection>("inspect", { userId })).snapshot.nodes.filter(
+      (n) => n.origin === "Voicenotes",
+    ),
+  ).toHaveLength(3);
+  await db
+    .prepare(
+      "UPDATE subscription SET status = 'canceled' WHERE referenceId = ?",
+    )
+    .bind(userId)
+    .run();
+  expect(await send(event, rotated.key)).toBe(403);
+  expect((await manage("PATCH", { id: entry.id })).status).toBe(403);
+  await manage("DELETE", { id: entry.id });
+  expect(await send(event, rotated.key)).toBe(401);
+});
+
+test("Stream captures stay account-bound, replay safely across days and rotation, and stop on revocation", async () => {
+  const { userId, manage } = await connectionAccount();
   const config: typeof ApiKeyCreateBody.Type = {
     name: "Sandbar Stream",
     captureConnection: {
@@ -3631,7 +3899,7 @@ test("stale OAuth clients get fixed remove-and-add guidance without changing oth
 test("OAuth discovery, explicit account-bound consent, refresh rotation and isolated revocation", async () => {
   const db = await mf.getD1Database("DB");
   const origin = "http://localhost";
-  for (const path of ["/mcp", "/api/mcp"]) {
+  for (const path of ["/mcp", "/api/mcp", "/api/mcp/chatgpt"]) {
     for (const authorization of [
       undefined,
       "Bearer invalid-oauth-token",
@@ -3645,7 +3913,9 @@ test("OAuth discovery, explicit account-bound consent, refresh rotation and isol
       expect(await denied.json()).toEqual({
         error: "unauthorized",
         error_description:
-          "Remove the Dotflowy connector in your AI app's settings and add it again with https://app.dotflowy.com/mcp. For the CLI, run `dotflowy login`.",
+          path === "/api/mcp/chatgpt"
+            ? "Reconnect Dotflowy in ChatGPT."
+            : "Remove the Dotflowy connector in your AI app's settings and add it again with https://app.dotflowy.com/mcp. For the CLI, run `dotflowy login`.",
       });
       expect(denied.headers.get("content-type")).toBe("application/json");
       expect(denied.headers.get("access-control-allow-origin")).toBe("*");
@@ -3821,7 +4091,9 @@ test("OAuth discovery, explicit account-bound consent, refresh rotation and isol
       code_verifier: codeVerifier,
       resource: `${origin}/mcp`,
     });
-  const pending = await authorize();
+  const chatQuery = new URLSearchParams(query);
+  chatQuery.set("resource", `${origin}/api/mcp/chatgpt`);
+  const pending = await authorize(cookies[0], chatQuery);
   const withoutPkce = new URLSearchParams(query);
   withoutPkce.delete("code_challenge");
   withoutPkce.delete("code_challenge_method");
@@ -3935,8 +4207,23 @@ test("OAuth discovery, explicit account-bound consent, refresh rotation and isol
     });
   expect((await mcp(first.access_token)).status).toBe(200);
   expect((await mcp(first.access_token, "/api/mcp")).status).toBe(200);
-  const feedbackCall = async (token: string, name: string, args = {}) => {
-    const response = await mf.dispatchFetch(`${origin}/mcp`, {
+  const chatPath = "/api/mcp/chatgpt";
+  const chatTools = await (await mcp(first.access_token, chatPath)).json();
+  expect(chatTools).toMatchObject({
+    result: {
+      tools: expect.arrayContaining([
+        expect.objectContaining({ name: "show_outline" }),
+      ]),
+    },
+  });
+  expect(JSON.stringify(chatTools)).not.toContain("get_pro_trial");
+  const feedbackCall = async (
+    token: string,
+    name: string,
+    args = {},
+    path = "/mcp",
+  ) => {
+    const response = await mf.dispatchFetch(`${origin}${path}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -3951,6 +4238,86 @@ test("OAuth discovery, explicit account-bound consent, refresh rotation and isol
     });
     return response.json();
   };
+  expect(
+    await feedbackCall(first.access_token, "get_pro_trial", {}, chatPath),
+  ).toMatchObject({ error: { code: -32602 } });
+  const chatCall = (name: string, args = {}) =>
+    feedbackCall(first.access_token, name, args, chatPath);
+  expect(await chatCall("unknown_outline_view")).toMatchObject({
+    error: { code: -32602, message: "Unknown tool" },
+  });
+  const unavailable = { outlineAccess: "unavailable" };
+  for (const [name, args] of [
+    ["show_outline", {}],
+    ["show_search", { query: "private query" }],
+    ["show_today", { timeZone: "America/Chicago" }],
+    ["refresh_embed", {}],
+  ] as const) {
+    const response = await chatCall(name, args);
+    expect(response).toMatchObject({
+      result: {
+        structuredContent: unavailable,
+        _meta: unavailable,
+        content: [{ type: "text", text: expect.stringContaining("AI access") }],
+      },
+    });
+    expect(response).not.toHaveProperty("result.isError");
+    expect(response).not.toHaveProperty("result._meta.ticket");
+    expect(JSON.stringify(response)).not.toMatch(
+      /private query|billing|checkout|upgrade/i,
+    );
+  }
+  expect(
+    await db
+      .prepare("SELECT id FROM subscription WHERE referenceId=?")
+      .bind(users[0])
+      .first(),
+  ).toBeNull();
+  for (const name of [
+    "get_outline",
+    "list_sources",
+    "search_nodes",
+    "export_opml",
+    "add_to_today",
+    "add_node",
+    "update_node",
+    "delete_node",
+    "move_nodes",
+    "add_subtree",
+    "mirror_node",
+    "mirror_to_today",
+    "import_opml",
+  ]) {
+    const response = await chatCall(name, {
+      text: "Do not save this",
+      sourceApp: "ChatGPT",
+    });
+    expect(response).toMatchObject({
+      result: {
+        isError: true,
+        content: [{ type: "text", text: expect.stringContaining("AI access") }],
+      },
+    });
+    expect(response).not.toHaveProperty("result._meta");
+  }
+  const subscriptionId = randomUUID();
+  await db
+    .prepare(
+      "INSERT INTO subscription (id,plan,referenceId,status) VALUES (?,'unlimited',?,'trialing')",
+    )
+    .bind(subscriptionId, users[0])
+    .run();
+  expect(await chatCall("show_outline")).toHaveProperty("result._meta.ticket");
+  expect(JSON.stringify(await chatCall("get_outline"))).not.toContain(
+    "Do not save this",
+  );
+  await db
+    .prepare("UPDATE subscription SET status='canceled' WHERE id=?")
+    .bind(subscriptionId)
+    .run();
+  expect(await chatCall("refresh_embed")).toMatchObject({
+    result: { structuredContent: unavailable },
+  });
   const oauthReport = {
     id: randomUUID(),
     kind: "bug",
@@ -4014,11 +4381,174 @@ test("OAuth discovery, explicit account-bound consent, refresh rotation and isol
   expect(await feedbackCall(first.access_token, "list_feedback")).toMatchObject(
     { error: { code: -32602 } },
   );
+  await db
+    .prepare(
+      "INSERT INTO subscription (id,plan,referenceId,status) VALUES (?,'unlimited',?,'active')",
+    )
+    .bind(randomUUID(), users[0])
+    .run();
+  const ticketResult = Schema.Struct({
+    result: Schema.Struct({
+      _meta: Schema.Struct({ ticket: Schema.String }),
+      content: Schema.Array(Schema.Struct({ text: Schema.String })),
+    }),
+  });
+  const show = Schema.decodeUnknownSync(ticketResult)(
+    await feedbackCall(first.access_token, "show_outline", {}, chatPath),
+  );
+  expect(JSON.stringify(show.result.content)).not.toContain(
+    show.result._meta.ticket,
+  );
+  const embedOrigin = (await mf.ready).origin;
+  const base = `${embedOrigin}/api/embed/${randomUUID()}`;
+  const redeem = (ticket: string) =>
+    mf.dispatchFetch(`${base}/redeem`, {
+      method: "POST",
+      headers: { origin: embedOrigin, "content-type": "application/json" },
+      body: JSON.stringify({ ticket }),
+    });
+  await db.prepare("UPDATE outlineEmbed SET expires = 0").run();
+  expect((await redeem(show.result._meta.ticket)).status).toBe(401);
+  const fresh = Schema.decodeUnknownSync(ticketResult)(
+    await feedbackCall(first.access_token, "refresh_embed"),
+  );
+  const attempts = await Promise.all([
+    redeem(fresh.result._meta.ticket),
+    redeem(fresh.result._meta.ticket),
+  ]);
+  expect(attempts.map((r) => r.status).sort()).toEqual([204, 401]);
+  const cookie = attempts.find((r) => r.ok)!.headers.get("set-cookie")!;
+  expect(cookie).toContain("HttpOnly; Secure; SameSite=None; Partitioned");
+  const headers = { origin: embedOrigin, cookie: cookie.split(";")[0]! };
+  expect((await mf.dispatchFetch(`${base}/nodes`, { headers })).status).toBe(
+    200,
+  );
+  const upgrade = await mf.dispatchFetch(`${base}/sync`, {
+    headers: { ...headers, upgrade: "websocket" },
+  });
+  expect(upgrade.status).toBe(101);
+  const socket = upgrade.webSocket!;
+  socket.accept();
+  const message = () =>
+    new Promise<unknown>((resolve) =>
+      socket.addEventListener(
+        "message",
+        (event) => resolve(JSON.parse(String(event.data))),
+        { once: true },
+      ),
+    );
+  const initial = message();
+  socket.send(JSON.stringify({ type: "hello", since: null, numbered: true }));
+  expect(await initial).toMatchObject({ type: "snapshot" });
+  const changed = message();
+  const liveId = randomUUID();
+  const edit = await mf.dispatchFetch(`${base}/nodes`, {
+    headers: { ...headers, "content-type": "application/json" },
+    method: "POST",
+    body: JSON.stringify({
+      ops: [
+        {
+          op: "insert",
+          value: createNode({ id: liveId, text: "Live note" }),
+        },
+      ],
+    }),
+  });
+  expect(edit.status).toBe(200);
+  expect(await changed).toMatchObject({
+    type: "change",
+    ops: [{ op: "insert", value: { text: "Live note" } }],
+  });
+  // A forced snapshot must classify MCP changes just like live Undo does.
+  const snapshot = () => {
+    const frame = message();
+    socket.send(
+      JSON.stringify({
+        type: "hello",
+        since: null,
+        numbered: true,
+        clientId: "reader",
+      }),
+    );
+    return frame;
+  };
+  const { seq } = Schema.decodeUnknownSync(
+    Schema.Struct({ seq: Schema.Number }),
+  )(await snapshot());
+  for (const [changes, historyFloor] of [
+    [{ collapsed: true }, seq],
+    [{ text: "Revised" }, seq + 2],
+  ] as const) {
+    const delta = message();
+    expect(
+      await feedbackCall(first.access_token, "update_node", {
+        nodeId: liveId,
+        ...changes,
+        sourceApp: "test",
+      }),
+    ).not.toHaveProperty("result.isError", true);
+    expect(await delta).toMatchObject({
+      type: "change",
+      ops: [{ value: changes }],
+    });
+    expect(await snapshot()).toMatchObject({ type: "snapshot", historyFloor });
+  }
+  socket.close();
+  expect(
+    (await mf.dispatchFetch(`${origin}/api/nodes`, { headers })).status,
+  ).toBe(401);
+  // Every app's frame in ChatGPT shares one cookie partition. The session is
+  // bound to its frame, so another frame's path cannot use it.
+  expect(
+    (
+      await mf.dispatchFetch(`${embedOrigin}/api/embed/${randomUUID()}/nodes`, {
+        headers,
+      })
+    ).status,
+  ).toBe(401);
+  expect(
+    (await mf.dispatchFetch(`${base}/membership`, { headers })).status,
+  ).toBe(404);
+  // Link titles, embeds and the week start reach the frame's session too.
+  expect((await mf.dispatchFetch(`${base}/unfurl`, { headers })).status).toBe(
+    400,
+  );
+  expect(
+    await (
+      await mf.dispatchFetch(`${base}/embeds?url=https://example.com`, {
+        headers,
+      })
+    ).json(),
+  ).toEqual({ embed: null });
+  expect(
+    (
+      await mf.dispatchFetch(`${base}/daily/week-start`, {
+        headers: { ...headers, "content-type": "application/json" },
+        method: "POST",
+        body: JSON.stringify({ operation: "canonicalize" }),
+      })
+    ).status,
+  ).toBe(200);
+  await db.prepare("UPDATE outlineEmbed SET writable = 0").run();
+  expect(
+    (
+      await mf.dispatchFetch(`${base}/nodes`, {
+        headers,
+        method: "POST",
+        body: "{}",
+      })
+    ).status,
+  ).toBe(403);
   const refreshed = await tokenRequest({
     grant_type: "refresh_token",
     refresh_token: first.refresh_token,
   });
   expect(refreshed.status).toBe(200);
+  // ChatGPT refreshes its token on its own schedule; the open card keeps its
+  // session because the grant is unchanged.
+  expect((await mf.dispatchFetch(`${base}/nodes`, { headers })).status).toBe(
+    200,
+  );
   // SAFETY: The refreshed pair has the same provider contract as the first pair and is used below.
   const current = (await refreshed.json()) as typeof first;
   expect(
@@ -4030,6 +4560,45 @@ test("OAuth discovery, explicit account-bound consent, refresh rotation and isol
     ).status,
   ).not.toBe(200);
   expect((await mcp(current.access_token)).status).toBe(401);
+  // Replaying a spent refresh token revokes the grant, and with it the card.
+  expect((await mf.dispatchFetch(`${base}/nodes`, { headers })).status).toBe(
+    401,
+  );
+  // A client revoking its own token through the OAuth revoke endpoint keeps
+  // the grant's epoch and consent, but still ends its card.
+  const revoking = await issue();
+  const revokingShow = Schema.decodeUnknownSync(ticketResult)(
+    await feedbackCall(revoking.access_token, "show_outline"),
+  );
+  const revokingBase = `${embedOrigin}/api/embed/${randomUUID()}`;
+  const revokingCookie = (
+    await mf.dispatchFetch(`${revokingBase}/redeem`, {
+      method: "POST",
+      headers: { origin: embedOrigin, "content-type": "application/json" },
+      body: JSON.stringify({ ticket: revokingShow.result._meta.ticket }),
+    })
+  ).headers
+    .get("set-cookie")!
+    .split(";")[0]!;
+  const revokingNodes = () =>
+    mf.dispatchFetch(`${revokingBase}/nodes`, {
+      headers: { origin: embedOrigin, cookie: revokingCookie },
+    });
+  expect((await revokingNodes()).status).toBe(200);
+  const selfRevoke = await mf.dispatchFetch(
+    `${origin}/api/auth/oauth2/revoke`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.client_id,
+        token: revoking.refresh_token,
+        token_type_hint: "refresh_token",
+      }).toString(),
+    },
+  );
+  expect(selfRevoke.status).toBe(200);
+  expect((await revokingNodes()).status).toBe(401);
   const racing = await issue();
   const competitors = await Promise.all(
     [0, 1].map(() =>
@@ -4297,7 +4866,11 @@ test("API keys enforce MCP permissions, plan gates, capture scope, and live revo
       "get_outline",
       "get_pro_trial",
       "list_my_feedback",
+      "list_sources",
       "search_nodes",
+      "show_outline",
+      "show_search",
+      "show_today",
     ],
   );
   const captured = await api("/api/capture", captureKey, {
@@ -4314,6 +4887,103 @@ test("API keys enforce MCP permissions, plan gates, capture scope, and live revo
   expect(read.body.result?.isError).not.toBe(true);
   expect(JSON.stringify(read.body)).toContain("Visible");
   expect(JSON.stringify(read.body)).not.toContain("hidden-secret");
+  const namespace = await mf.getDurableObjectNamespace("USER_OUTLINE");
+  const outline = namespace.get(namespace.idFromName(userId));
+  const connect = async (path: string) => {
+    const response = await outline.fetch(`http://localhost/${path}`, {
+      headers: { upgrade: "websocket" },
+    });
+    const socket = response.webSocket!;
+    socket.accept();
+    const receive = () =>
+      new Promise<string>((resolve) =>
+        socket.addEventListener(
+          "message",
+          (event) => resolve(String(event.data)),
+          { once: true },
+        ),
+      );
+    const hello = (since: number | null) => {
+      const pending = receive();
+      socket.send(JSON.stringify({ type: "hello", numbered: true, since }));
+      return pending;
+    };
+    await hello(null);
+    return { socket, hello, receive };
+  };
+  const owner = await connect("sync");
+  const embed = await connect(`embed-sync?expires=${Date.now() + 60000}`);
+  const live = owner.receive();
+  const embedded = embed.receive();
+  const sourceUrl =
+    "https://ampcode.com/threads/T-12345678-1234-4321-8765-123456789abc";
+  const created = await rpc(writer.key, "tools/call", {
+    name: "add_node",
+    arguments: { text: "Linked note", sourceApp: "amp", sourceUrl },
+  });
+  expect(created.body.result?.isError).not.toBe(true);
+  expect(JSON.stringify(created.body)).not.toContain(sourceUrl);
+  const snapshot = (await fixture<Inspection>("inspect", { userId })).snapshot;
+  const linked = snapshot.nodes.find((node) => node.text === "Linked note")!;
+  expect(linked.origin).toBe("Amp");
+  const sourceLinks = [{ nodeId: linked.id, url: sourceUrl }];
+  expect(JSON.parse(await live)).toMatchObject({ type: "change", sourceLinks });
+  expect(JSON.parse(await owner.hello(null))).toMatchObject({
+    type: "snapshot",
+    sourceLinks,
+  });
+  expect(JSON.parse(await owner.hello(snapshot.seq))).toMatchObject({
+    type: "resume",
+    sourceLinks,
+  });
+  expect(await embedded).not.toContain(sourceUrl);
+  expect(await embed.hello(null)).not.toContain(sourceUrl);
+  expect(
+    JSON.stringify(
+      await rpc(reader.key, "tools/call", {
+        name: "get_outline",
+        arguments: {},
+      }),
+    ),
+  ).not.toContain(sourceUrl);
+  const mail = "https://mail.google.com/mail/u/1/#inbox/abcdef0123456789";
+  const newItem = owner.receive();
+  const publicItem = embed.receive();
+  const email = await rpc(writer.key, "tools/call", {
+    name: "add_node",
+    arguments: { text: "Invoice", sourceApp: "Muse", sourceUrl: mail },
+  });
+  expect(email.body.result?.isError).not.toBe(true);
+  expect(JSON.stringify(email.body)).not.toContain(mail);
+  expect(JSON.parse(await newItem)).toMatchObject({
+    sourceLinks: [{ service: "Gmail", url: mail }],
+  });
+  expect(await publicItem).not.toContain(mail);
+  expect(await owner.hello(null)).toContain(mail);
+  expect(await embed.hello(null)).not.toContain(mail);
+  const listed = await rpc(reader.key, "tools/call", {
+    name: "list_sources",
+    arguments: {},
+  });
+  expect(listed.body.result).toMatchObject({
+    structuredContent: {
+      sources: expect.arrayContaining([
+        { name: "Amp", query: "from:amp" },
+        { name: "Muse", query: "from:muse" },
+      ]),
+    },
+  });
+  expect(JSON.stringify(listed.body)).not.toMatch(
+    /Invoice|Linked note|mail\.google\.com|ampcode\.com/,
+  );
+  const matches = await rpc(reader.key, "tools/call", {
+    name: "search_nodes",
+    arguments: { query: "from:muse source:gmail has:source-link" },
+  });
+  expect(matches.body.result?.content?.[0]?.text).toContain('"Invoice"');
+  expect(JSON.stringify(matches.body)).not.toContain(mail);
+  owner.socket.close();
+  embed.socket.close();
   const original = (await fixture<Inspection>("inspect", { userId })).snapshot
     .nodes;
   for (const name of [
@@ -4422,7 +5092,7 @@ test("API keys enforce MCP permissions, plan gates, capture scope, and live revo
   expect(failure.body?.saved).not.toBe(true);
 });
 
-test("MCP feedback shares browser storage and limits, while inbox reads require live admin identity", async () => {
+test("MCP feedback shares browser storage and limits, while inbox triage requires live admin identity and write access", async () => {
   const userId = randomUUID();
   const password = "feedback-fixture-password";
   await fixture("seed", { userId, password: await hashPassword(password) });
@@ -4635,6 +5305,80 @@ test("MCP feedback shares browser storage and limits, while inbox reads require 
   expect(await call(admin.key, "list_feedback", { limit: 101 })).toMatchObject({
     error: { code: -32602 },
   });
+  const editor = await fixture<Key>("key", {
+    userId: adminId,
+    permission: "write",
+  });
+  const id = await db
+    .prepare(
+      "SELECT id FROM feedback_submissions WHERE user_id = ? AND request_id = ?",
+    )
+    .bind(userId, paid.id)
+    .first<number>("id");
+  expect(id).toBeNumber();
+  const readTools = JSON.stringify(await rpc(admin.key, "tools/list"));
+  const actions = ["complete_feedback", "reopen_feedback"];
+  expect(await rpc(editor.key, "tools/list")).toMatchObject({
+    result: {
+      tools: expect.arrayContaining(
+        actions.map((name) =>
+          expect.objectContaining({
+            name,
+            annotations: expect.objectContaining({
+              readOnlyHint: false,
+              destructiveHint: false,
+              openWorldHint: false,
+            }),
+          }),
+        ),
+      ),
+    },
+  });
+  const storedStatus = () =>
+    db
+      .prepare(
+        "SELECT message, completed_at AS completedAt FROM feedback_submissions WHERE id = ?",
+      )
+      .bind(id)
+      .first();
+  for (const name of actions) {
+    expect(discovery).not.toContain(name);
+    expect(readTools).not.toContain(name);
+    expect(await call(writer.key, name, { id })).toMatchObject({
+      error: { code: -32602, message: `unknown tool: ${name}` },
+    });
+    expect(await call(admin.key, name, { id })).toMatchObject({
+      result: { isError: true },
+    });
+    const before = name === "complete_feedback" ? null : expect.any(Number);
+    const completedAt =
+      name === "complete_feedback" ? expect.any(Number) : null;
+    expect(await storedStatus()).toEqual({
+      message: paid.message,
+      completedAt: before,
+    });
+    const result = await call(editor.key, name, { id });
+    expect(await call(editor.key, name, { id })).toEqual(result);
+    expect(result).toMatchObject({
+      result: { structuredContent: { id, completedAt } },
+    });
+    expect(await storedStatus()).toEqual({
+      message: paid.message,
+      completedAt,
+    });
+  }
+  expect(
+    await db
+      .prepare("SELECT id FROM feedback_replies WHERE submission_id = ?")
+      .bind(id)
+      .first(),
+  ).toBeNull();
+  expect(
+    await call(editor.key, "complete_feedback", { id: paid.id }),
+  ).toMatchObject({ error: { code: -32602 } });
+  expect(
+    await call(editor.key, "reopen_feedback", { id: 99999999 }),
+  ).toMatchObject({ result: { isError: true } });
   const stored = await db
     .prepare(
       "SELECT user_id, app_version, browser, route_category FROM feedback_submissions WHERE user_id = ? AND request_id = ?",
@@ -4647,8 +5391,8 @@ test("MCP feedback shares browser storage and limits, while inbox reads require 
     route_category: null,
   });
   expect(stored?.app_version).toMatch(/^\d+\.\d+\.\d+/);
-  // Eight browser reports and the two MCP reports share one rolling quota.
-  for (let i = 0; i < 8; i++) {
+  // The pre-upgrade report and paid question count toward Founding's 50.
+  for (let i = 0; i < 48; i++) {
     const browser = await mf.dispatchFetch("http://localhost/api/feedback", {
       method: "POST",
       headers: { cookie, "content-type": "application/json" },
@@ -4710,7 +5454,7 @@ test("MCP feedback shares browser storage and limits, while inbox reads require 
       limit: 100,
     }),
   );
-  expect(fullHistory.result.structuredContent.submissions).toHaveLength(10);
+  expect(fullHistory.result.structuredContent.submissions).toHaveLength(50);
   expect(fullHistory.result.structuredContent.hasMore).toBe(false);
   expect(
     fullHistory.result.structuredContent.submissions.some(

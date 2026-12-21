@@ -18,10 +18,13 @@ function run(command: string[], options: { allowFailure?: boolean } = {}) {
     stderr: "pipe",
     env: process.env,
   });
-  if (result.exitCode !== 0 && !options.allowFailure) {
+  if (
+    result.exitCode === null ||
+    (result.exitCode !== 0 && !options.allowFailure)
+  ) {
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
-    process.exit(result.exitCode);
+    process.exit(result.exitCode ?? 1);
   }
   return result;
 }
@@ -43,6 +46,10 @@ if (!introducedCommit) {
   throw new Error(
     `cannot find the commit that introduced dotflowy ${manifest.version}`,
   );
+}
+if (process.argv[2] === "--source") {
+  console.log(introducedCommit);
+  process.exit(0);
 }
 
 function publishedVersion(): string | undefined {

@@ -28,6 +28,11 @@ function run(dir: string, command: string[], env: Record<string, string> = {}) {
       ...process.env,
       PATH: `${dir}/.test-bin:${dirname(process.execPath)}:${process.env.PATH}`,
       HUSKY: "0",
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "commit.gpgSign",
+      GIT_CONFIG_VALUE_0: "false",
+      GIT_CONFIG_KEY_1: "tag.gpgSign",
+      GIT_CONFIG_VALUE_1: "false",
       ...env,
     },
   });
@@ -44,6 +49,10 @@ function git(dir: string, ...args: string[]) {
   return result.out;
 }
 
+/** A formatted plugin manifest with a short array. */
+const pluginSource = (version: string) =>
+  `{\n  "name": "dotflowy",\n  "version": "${version}",\n  "countries": ["US"]\n}\n`;
+
 function fixture(fragments: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "dotflowy-release-"));
   fixtures.push(dir);
@@ -51,7 +60,9 @@ function fixture(fragments: Record<string, string> = {}) {
     "scripts",
     "src/data",
     ".changeset",
+    "cli/.changeset",
     "changelog/1.2.3",
+    "chatgpt",
     ".test-bin",
   ]) {
     mkdirSync(join(dir, path), { recursive: true });
@@ -70,6 +81,7 @@ function fixture(fragments: Record<string, string> = {}) {
     join(dir, "package.json"),
     JSON.stringify({ name: "dotflowy", version: "1.2.3", private: true }),
   );
+  writeFileSync(join(dir, "chatgpt/plugin.json"), pluginSource("1.2.3"));
   writeFileSync(
     join(dir, "CHANGELOG.md"),
     "# dotflowy\n\n## 1.2.3\n\nInitial release.\n",
@@ -123,48 +135,136 @@ function workflowStep(file: string, job: string, name: string) {
   return step.run;
 }
 
-test("CLI version success hands off the release PR without claiming publication", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dotflowy-cli-handoff-"));
-  fixtures.push(dir);
-  const summary = join(dir, "summary.md");
-  const script = workflowStep(
-    "cli-release.yml",
-    "release-pr",
-    "Report pending publish approval",
-  );
-  for (const number of ["179", "", "pr/179"]) {
-    writeFileSync(summary, "");
-    const result = run(dir, ["bash", "-e", "-o", "pipefail", "-c", script], {
-      PR_NUMBER: number,
-      GITHUB_SERVER_URL: "https://github.com",
-      GITHUB_REPOSITORY: "owner/outline",
-      GITHUB_STEP_SUMMARY: summary,
-    });
-    const output = readFileSync(summary, "utf8");
-    if (number === "179") {
-      expect(result.code).toBe(0);
-      expect(result.out).toContain("::warning title=CLI not published::");
-      expect(result.out).toContain("https://github.com/owner/outline/pull/179");
-      expect(output).toContain("CLI not published: approval pending");
-      expect(output).toContain(
-        "[Review the CLI release PR](https://github.com/owner/outline/pull/179)",
-      );
-      expect(output).toContain("Merging it approves npm publication.");
-      expect(output).toContain(
-        "verify the publish job and the exact npm version",
-      );
-    } else {
-      expect(result.code).not.toBe(0);
-      expect(result.out).toContain("::error::");
-      expect(output).toBe("");
+test("CLI-only and combined bumps publish the checked commit even if another merge lands", () => {
+  for (const news of [false, true]) {
+    const { dir, base, sha, env } = candidateFixture(news, true);
+    expect(git(dir, "show", "-s", "--format=%P", sha)).toBe(base);
+    expect(git(dir, "tag", "--points-at", sha)).toBe(news ? "v1.3.0" : "");
+    expect(git(dir, "show", "HEAD:cli/CHANGELOG.md")).toContain("## 0.5.0");
+    const promoted = promote(dir, env);
+    expect(promoted.code, promoted.err).toBe(0);
+    expect(git(dir, "rev-parse", "origin/main")).toBe(sha);
+    writeFileSync(
+      join(dir, ".test-bin/gh"),
+      `#!/bin/sh
+echo "$*" >> .test-bin/calls
+`,
+    );
+    const dispatch = workflowStep(
+      "deploy.yml",
+      "deploy",
+      "Publish promoted CLI version",
+    );
+    for (const from of [base, sha]) {
+      expect(
+        run(dir, ["bash", "-eo", "pipefail", "-c", dispatch], {
+          ...env,
+          RELEASE_BASE: from,
+          CANDIDATE_SHA: sha,
+        }).code,
+      ).toBe(0);
     }
+    expect(readFileSync(join(dir, ".test-bin/calls"), "utf8").trim()).toBe(
+      `workflow run cli-release.yml --ref main -f candidate_sha=${sha}`,
+    );
+    writeFileSync(
+      join(dir, "cli/.changeset/next.md"),
+      '---\n"dotflowy": patch\n---\n\nAnother change.\n',
+    );
+    git(dir, "add", "cli");
+    git(dir, "commit", "-m", "Next CLI change");
+    const checkout = workflowStep(
+      "cli-release.yml",
+      "publish",
+      "Check out the commit that introduced the CLI version",
+    );
+    const select = (candidate: string) =>
+      run(join(dir, "cli"), ["bash", "-e", "-c", checkout], {
+        CANDIDATE_SHA: candidate,
+      });
+    expect(select(base).code).not.toBe(0);
+    const result = select(sha);
+    expect(result.code, result.err).toBe(0);
+    expect(git(dir, "rev-parse", "HEAD")).toBe(sha);
+  }
+}, 30000);
+
+test("an interrupted Git lookup fails CLI release selection", () => {
+  const dir = fixture();
+  const gitBin = join(dir, ".test-bin/git");
+  writeFileSync(gitBin, "#!/bin/sh\nkill -TERM $$\n");
+  chmodSync(gitBin, 0o755);
+  const result = run(dir, [
+    process.execPath,
+    join(ROOT, "cli/scripts/reconcile-release.ts"),
+    "--source",
+  ]);
+  expect(result.code).toBe(1);
+});
+
+test("a missing CLI release must finish before another bump", () => {
+  const dir = fixture();
+  writeFileSync(
+    join(dir, "cli/.changeset/next.md"),
+    '---\n"dotflowy": patch\n---\n\nNext CLI change.\n',
+  );
+  git(dir, "add", "cli/.changeset/next.md");
+  writeFileSync(join(dir, "cli/package.json"), '{"version":"0.5.0"}');
+  writeFileSync(join(dir, ".test-bin/sleep"), "#!/bin/sh\n");
+  chmodSync(join(dir, ".test-bin/sleep"), 0o755);
+  writeFileSync(
+    join(dir, ".test-bin/gh"),
+    `#!/bin/sh
+if [ "$*" = 'workflow run cli-release.yml --ref main' ]; then touch .test-bin/dispatched; exit 0; fi
+test "$*" = 'api repos/owner/repo/releases/tags/dotflowy@0.5.0' || exit 2
+if [ "$STATE" = forbidden ]; then exit 1; fi
+if [ "$STATE" = published ] || { [ "$STATE" = recover ] && [ -f .test-bin/dispatched ]; }; then echo '{"draft":false}'; exit 0; fi
+echo 'gh: Not Found (HTTP 404)' >&2; exit 1
+`,
+  );
+  const step = workflowStep(
+    "deploy.yml",
+    "deploy",
+    "Finish any interrupted CLI publication before versioning",
+  );
+  for (const state of ["published", "forbidden", "recover", "stuck"]) {
+    const flag = join(dir, ".test-bin/dispatched");
+    rmSync(flag, { force: true });
+    const result = run(dir, ["bash", "-eo", "pipefail", "-c", step], {
+      GITHUB_REPOSITORY: "owner/repo",
+      STATE: state,
+    });
+    expect(result.code === 0, state).toBe(
+      state === "published" || state === "recover",
+    );
+    expect(existsSync(flag), state).toBe(
+      state === "recover" || state === "stuck",
+    );
   }
 });
 
-function candidateFixture(news = true) {
+function candidateFixture(news = true, cliNews = false) {
   const dir = fixture(
     news ? { "news.md": '---\n"dotflowy": minor\n---\n\nNews.\n' } : {},
   );
+  if (cliNews) {
+    mkdirSync(join(dir, "cli/scripts"));
+    for (const file of [
+      "cli/.changeset/config.json",
+      "cli/scripts/reconcile-release.ts",
+    ])
+      copyFileSync(join(ROOT, file), join(dir, file));
+    writeFileSync(
+      join(dir, "cli/package.json"),
+      '{"name":"dotflowy", "version": "0.4.0"}\n',
+    );
+    writeFileSync(
+      join(dir, "cli/.changeset/news.md"),
+      '---\n"dotflowy": minor\n---\n\nNew CLI command.\n',
+    );
+    git(dir, "add", "cli");
+    git(dir, "commit", "-m", "CLI news");
+  }
   const remote = join(dir, ".test-bin/origin.git");
   git(dir, "init", "--bare", remote);
   git(dir, "remote", "add", "origin", remote);
@@ -198,8 +298,6 @@ function candidateFixture(news = true) {
   const jobs = [
     "test (ubuntu-latest, 22)",
     "test (ubuntu-latest, 24)",
-    "test (macos-latest, 22)",
-    "test (macos-latest, 24)",
     "test (windows-latest, 22)",
     "test (windows-latest, 24)",
     "changeset",
@@ -332,6 +430,10 @@ test("mixed news archives every fragment, uses the highest bump, and retries wit
   expect(
     JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version,
   ).toBe("1.3.0");
+  // Only the version changes, so the formatter's compact arrays survive.
+  expect(readFileSync(join(dir, "chatgpt/plugin.json"), "utf8")).toBe(
+    pluginSource("1.3.0"),
+  );
   for (const [name, source] of Object.entries(fragments)) {
     expect(readFileSync(join(dir, "changelog/1.3.0", name), "utf8")).toBe(
       source,
@@ -369,6 +471,41 @@ test("publish is idempotent but only creates after a confirmed 404", () => {
   expect(call).toContain("--verify-tag");
 });
 
+test.skipIf(process.platform !== "linux")(
+  "only superseded production quality work stops early",
+  () => {
+    const dir = fixture();
+    const shell = ["bash", join(ROOT, "scripts/ci-current-main.sh"), "step.sh"];
+    const ref = { QUALITY_REF: git(dir, "rev-parse", "HEAD") };
+    git(dir, "remote", "add", "origin", ".");
+    writeFileSync(join(dir, "step.sh"), "exit 23\n");
+    expect(run(dir, shell, ref).code).toBe(23);
+
+    // Hold the second poll until the step has advanced the local main ref.
+    const sleep = join(dir, ".test-bin/sleep");
+    writeFileSync(
+      sleep,
+      "#!/bin/sh\ntouch polling\nwhile [ ! -f pushed ]; do /bin/sleep 0.01; done\n",
+    );
+    chmodSync(sleep, 0o755);
+    writeFileSync(
+      join(dir, "step.sh"),
+      `
+while [ ! -f polling ]; do /bin/sleep 0.01; done
+git commit --quiet --allow-empty -m newer
+touch pushed
+/bin/sleep 30
+`,
+    );
+    const stale = run(dir, ["timeout", "3", ...shell], ref);
+    expect(stale.code).toBe(1);
+    expect(stale.out).toContain("Main advanced");
+
+    writeFileSync(join(dir, "step.sh"), "exit 0\n");
+    expect(run(dir, shell, { QUALITY_REF: "" }).code).toBe(0);
+  },
+);
+
 test("deployment builds validated main before atomic push, publishing, and deployment", () => {
   // SAFETY: This is the checked-in workflow validated by actionlint. The
   // assertions below fail if its job/step contract changes.
@@ -388,6 +525,8 @@ test("deployment builds validated main before atomic push, publishing, and deplo
           "working-directory"?: string;
           env?: {
             CI?: string;
+            WRANGLER_OUTPUT_FILE_PATH?: string;
+            RECEIPT?: string;
             CLOUDFLARE_API_TOKEN?: string;
             CLOUDFLARE_ACCOUNT_ID?: string;
           };
@@ -407,6 +546,19 @@ test("deployment builds validated main before atomic push, publishing, and deplo
   expect(workflow.jobs.deploy.steps[0]?.with?.ref).toBe(
     "${{ needs.select.outputs.ref }}",
   );
+  const releaseSteps = [
+    "Check source changesets since the last promotion",
+    "Finish any interrupted CLI publication before versioning",
+    "Prepare release",
+    "Validate exact release candidate",
+    "Push release commit and tag atomically",
+    "Publish promoted CLI version",
+  ];
+  expect(
+    workflow.jobs.deploy.steps
+      .map((step) => step.name)
+      .filter((name) => name && releaseSteps.includes(name)),
+  ).toEqual(releaseSteps);
   const expected = [
     "Build app",
     "Build landing",
@@ -437,6 +589,23 @@ test("deployment builds validated main before atomic push, publishing, and deplo
   expect(workflow.jobs.deploy.steps[appDeployIndex - 1]?.name).toBe(
     "Apply D1 migrations",
   );
+  const report = workflow.jobs.deploy.steps[appDeployIndex + 1];
+  expect(report?.name).toBe("Report app Worker rollout");
+  expect(report?.["continue-on-error"]).toBe(true);
+  expect(report?.env?.RECEIPT).toBeTruthy();
+  expect(report?.env?.RECEIPT).toBe(steps[7]?.env?.WRANGLER_OUTPUT_FILE_PATH);
+  const checks = workflow.jobs.deploy.steps.slice(
+    appDeployIndex + 2,
+    appDeployIndex + 4,
+  );
+  expect(checks.map((step) => step.name)).toEqual([
+    "Check production release",
+    "Check production live demo",
+  ]);
+  for (const check of checks) {
+    expect(check.if).toBeUndefined();
+    expect(check["continue-on-error"]).not.toBe(true);
+  }
   const dir = mkdtempSync(join(tmpdir(), "dotflowy-deploy-"));
   fixtures.push(dir);
   mkdirSync(join(dir, ".test-bin"));
@@ -467,6 +636,106 @@ exit 23
       { PATH: `${dir}/.test-bin:${process.env.PATH}` },
     );
     expect(result.code, step.name).toBe(23);
+  }
+});
+
+test("Worker rollout reports only the app receipt's exact version at full traffic", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dotflowy-rollout-"));
+  fixtures.push(dir);
+  mkdirSync(join(dir, ".test-bin"));
+  symlinkSync(join(ROOT, "scripts"), join(dir, "scripts"));
+  writeFileSync(join(dir, ".test-bin/sleep"), "#!/bin/sh\nexit 0\n", {
+    mode: 0o755,
+  });
+  // GNU timeout is available on the Ubuntu runner, not on stock macOS.
+  writeFileSync(
+    join(dir, ".test-bin/timeout"),
+    `#!/bin/sh
+test "$1 $2 $3" = '-k 1s 8s' || exit 1
+shift 3
+exec "$@"
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    join(dir, ".test-bin/bunx"),
+    `#!/bin/sh
+test "$*" = '--no-install wrangler deployments status --name dotflowy --json' || exit 1
+echo read >> calls
+sed -n "$(wc -l < calls)p" responses
+exit "$STATUS"
+`,
+    { mode: 0o755 },
+  );
+  const report = workflowStep(
+    "deploy.yml",
+    "deploy",
+    "Report app Worker rollout",
+  );
+  const current = "01234567-89ab-4cde-8123-456789abcdef";
+  const old = "01234567-89ab-4cde-8123-456789abcdee";
+  const receipt = {
+    type: "deploy",
+    version: 1,
+    worker_name: "dotflowy",
+    version_id: current,
+  };
+  const traffic = (version_id: string, percentage = 100) => ({
+    version_id,
+    percentage,
+  });
+  const match = [traffic(current)];
+  const stale = [traffic(old)];
+  function observe(
+    reads: (typeof match)[],
+    receipts: object[] = [receipt],
+    status = 0,
+  ) {
+    writeFileSync(join(dir, "calls"), "");
+    writeFileSync(
+      join(dir, "receipt"),
+      [{ type: "wrangler-session" }, ...receipts]
+        .map((r) => JSON.stringify(r))
+        .join("\n"),
+    );
+    writeFileSync(
+      join(dir, "responses"),
+      reads.map((versions) => JSON.stringify({ versions })).join("\n"),
+    );
+    const result = run(dir, ["bash", "-eo", "pipefail", "-c", report], {
+      PATH: `${dir}/.test-bin:${process.env.PATH}`,
+      RECEIPT: "receipt",
+      GITHUB_STEP_SUMMARY: "summary",
+      STATUS: String(status),
+    });
+    expect(result.code, result.err).toBe(0);
+    expect(readFileSync(join(dir, "calls"), "utf8")).toBe(
+      "read\n".repeat(reads.length),
+    );
+    return result.out;
+  }
+  expect(observe([match])).toContain("matched at 100%");
+  expect(observe([stale, match])).toMatch(
+    /Attempt 2 after \d+s: matched at 100%/,
+  );
+  for (const read of [
+    stale,
+    [traffic(current, 99)],
+    [traffic(current, 90), traffic(old, 10)],
+    [traffic(current), traffic(old, 0)],
+  ]) {
+    const out = observe(Array(4).fill(read));
+    expect(out).toContain("unverified");
+    expect(out).not.toContain("matched at 100%");
+  }
+  expect(observe(Array(4).fill(match), [receipt], 1)).toContain("unverified");
+  for (const receipts of [
+    [],
+    [{ ...receipt, version_id: null }],
+    [receipt, receipt],
+    [{ ...receipt, worker_name: "landing" }],
+  ]) {
+    expect(observe([], receipts)).toContain("unverified");
   }
 });
 
@@ -506,6 +775,7 @@ printf '%s' "$SENTRY_RELEASE" > .test-bin/sentry-release
     rmSync(join(dir, ".test-bin/bun"));
     const result = promote(dir, env);
     expect(result.code, result.err).toBe(0);
+    expect(git(dir, "rev-parse", "origin/deploy/validated-source")).toBe(sha);
     expect(git(dir, "ls-remote", "origin", "refs/heads/main")).toBe(
       `${sha}\trefs/heads/main`,
     );
@@ -549,7 +819,7 @@ test("failed or misattributed validation never promotes main or publishes the lo
     if (scenario === "wrong-workflow")
       validation.path = ".github/workflows/other.yml";
     if (scenario === "missing-job") jobs.splice(3, 1);
-    if (scenario === "skipped-job") jobs[6]!.conclusion = "skipped";
+    if (scenario === "skipped-job") jobs[4]!.conclusion = "skipped";
     if (scenario === "wrong-job-sha") jobs[0]!.head_sha = base;
     if (scenario === "lost-dispatch")
       writeFileSync(join(dir, ".test-bin/dispatch.json"), "{}");
@@ -602,6 +872,9 @@ done
     }
     const result = promote(dir, env);
     expect(result.code, `${conflict}: ${result.err}`).not.toBe(0);
+    expect(
+      git(dir, "ls-remote", "origin", "refs/heads/deploy/validated-source"),
+    ).toBe("");
     expect(
       git(dir, "ls-remote", "origin", "refs/heads/main"),
       `${conflict}: ${result.err}`,
@@ -664,7 +937,7 @@ test("validation reruns only jobs no runner acquired, at most twice, and never a
   const unacquired = { conclusion: "cancelled", runner_id: 0, steps: [] };
   const started = { conclusion: "cancelled", runner_id: 7, steps: [{}] };
   const failed = { conclusion: "failure", runner_id: 7, steps: [{}] };
-  // Attempt outcomes by scenario; "ok" is the seven green jobs.
+  // Attempt outcomes by scenario; "ok" is the five green jobs.
   type Outcome = "ok" | "unacquired" | "started" | "failed" | "mixed";
   const cases = {
     "capacity then green": {
@@ -874,6 +1147,58 @@ test("cleanup cancels known unfinished validation but retains a branch when disp
       ),
     ).toBe(`${sha}\trefs/heads/release-candidate/another-attempt`);
   }
+});
+
+test("queued source pushes need new changesets until the exact candidate is promoted", () => {
+  const { dir } = candidateFixture(false);
+  mkdirSync(join(dir, "cli/scripts"));
+  mkdirSync(join(dir, "cli/src"));
+  for (const file of [
+    "scripts/check-source-changesets.ts",
+    "cli/scripts/require-changeset.ts",
+  ])
+    copyFileSync(join(ROOT, file), join(dir, file));
+  function commit(path: string, contents: string) {
+    writeFileSync(join(dir, path), contents);
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", path);
+    return git(dir, "rev-parse", "HEAD");
+  }
+  const empty = "---\n---\n";
+  const news = '---\n"dotflowy": patch\n---\n\nFix output.\n';
+  commit("cli/.changeset/stale.md", news);
+  const initial = commit(".changeset/old.md", empty);
+  const gate = workflowStep(
+    "deploy.yml",
+    "deploy",
+    "Check source changesets since the last promotion",
+  ).replace(/initial=[0-9a-f]{40}/, `initial=${initial}`);
+  function check() {
+    return run(dir, ["bash", "-eo", "pipefail", "-c", gate], {
+      RELEASE_BASE: git(dir, "rev-parse", "HEAD"),
+    });
+  }
+  expect(check().code).toBe(0);
+  commit("cli/src/main.ts", "export {};\n");
+  rmSync(join(dir, ".changeset/old.md"));
+  commit(".changeset/README.md", empty);
+  expect(check().err).toContain("Add a root changeset");
+  commit(".changeset/new.md", empty);
+  commit("cli/.changeset/empty.md", empty);
+  expect(check().err).toContain("Packaged CLI changes");
+  commit("cli/.changeset/fix.md", news.replace("dotflowy", "other"));
+  expect(check().err).toContain("expected a dotflowy bump");
+  const corrected = commit("cli/.changeset/fix.md", news);
+  const result = check();
+  expect(result.code, result.err).toBe(0);
+  git(dir, "push", "origin", `${corrected}:refs/heads/deploy/validated-source`);
+  expect(check().code).toBe(0);
+  commit("README.md", "More docs.\n");
+  expect(check().err).toContain("Add a root changeset");
+  commit(".changeset/docs.md", empty);
+  expect(check().code).toBe(0);
+  git(dir, "checkout", initial);
+  expect(check().code).not.toBe(0);
 });
 
 test("the CLI changeset gate checks real content on PRs and validates the dispatched comparison base", () => {

@@ -1,9 +1,14 @@
 import { queryCollectionOptions } from "@tanstack/query-db-collection";
 import { createCollection } from "@tanstack/react-db";
-import { Data, Effect, Schema } from "effect";
+import { Data, Effect, Option, Schema } from "effect";
 import { useSyncExternalStore } from "react";
 
 import { hasWindow } from "../env";
+import {
+  DEFAULT_ALLO_SETTINGS,
+  decodeAlloSettings,
+  type AlloSettings,
+} from "./allo-font";
 import { subscribeCalendarSync } from "./calendar-sync";
 import { resyncNodes, waitForSeqStrictE } from "./collection";
 import { DEFAULT_WEEK_START, type WeekStart } from "./date-links";
@@ -13,8 +18,14 @@ import {
   type FocusSettings,
 } from "./focus-settings";
 import { kvFetch, kvPut, toKvRows } from "./kv-api";
+import { outlineApi } from "./outline-api";
 import { queryClient } from "./query-client";
-import { WeekStartPreferenceSchema, WeekStartSchema } from "./wire-schema";
+import { withRequestBudget } from "./request-policy";
+import {
+  OutlineSeqSchema,
+  WeekStartPreferenceSchema,
+  WeekStartSchema,
+} from "./wire-schema";
 
 const KEYS = {
   bible: "editor-feature:bible",
@@ -23,25 +34,38 @@ const KEYS = {
   focusSessions: "editor-feature:focus",
   externalEmbeds: "external-embeds",
   weekStart: "daily:week-start",
-  dayStream: "daily:day-stream",
+  // A pre-suspension daily:day-stream opt-in is not consent to the experiment.
+  dayStream: "experiment:day-stream",
   weekStrip: "daily:week-strip",
   emptyDays: "daily:empty-days",
   focus: "focus:settings",
+  presentation: "presentation:display",
   colorTheme: "appearance:color-theme",
   aiAppIcons: "appearance:ai-app-icons",
   indentGuides: "appearance:indent-guides",
   sandbarStream: "experiment:sandbar-stream",
+  alloFont: "experiment:allo-font",
+  alloSettings: "experiment:allo-font-settings",
 } as const;
 export type EditorFeature = "bible" | "daily" | "embeds" | "focusSessions";
 /** An Appearance on/off switch; a missing row means on. */
 export type AppearanceToggle = "aiAppIcons" | "indentGuides";
 /** An opt-in Settings experiment; a missing row means off. */
-export type ExperimentToggle = "sandbarStream";
+export type ExperimentToggle = "sandbarStream" | "alloFont";
 /** A Daily notes option that is a plain on/off switch (ADR 0070). */
 export type DailyToggle = "dayStream" | "weekStrip";
 export const EMPTY_DAYS_MODES = ["show", "fold", "skip"] as const;
 /** How the Day stream presents Empty days (ADR 0070). */
 export type EmptyDaysMode = (typeof EMPTY_DAYS_MODES)[number];
+
+const presentationSchema = Schema.Struct({
+  origins: Schema.Boolean,
+  mirrors: Schema.Boolean,
+  parent: Schema.Boolean,
+  progress: Schema.Boolean,
+  brand: Schema.Boolean,
+});
+export type PresentationDisplay = Schema.Schema.Type<typeof presentationSchema>;
 
 const featureRowSchema = Schema.Struct({
   key: Schema.Literals([
@@ -53,6 +77,7 @@ const featureRowSchema = Schema.Struct({
     KEYS.aiAppIcons,
     KEYS.indentGuides,
     KEYS.sandbarStream,
+    KEYS.alloFont,
   ]),
   enabled: Schema.Boolean,
 });
@@ -73,11 +98,21 @@ const rowSchema = Schema.Union([
     key: Schema.Literal(KEYS.focus),
     settings: focusSettingsSchema,
   }),
+  Schema.Struct({
+    key: Schema.Literal(KEYS.presentation),
+    display: presentationSchema,
+  }),
   // Any string: an id from a newer client must not fail the whole decode.
   // color-theme.ts maps an unknown id to the default theme (ADR 0082).
   Schema.Struct({
     key: Schema.Literal(KEYS.colorTheme),
     theme: Schema.String,
+  }),
+  // Undecoded here, like the theme id: allo-font.ts decodes it, so a value
+  // from a newer client falls back to the default knobs (ADR 0104).
+  Schema.Struct({
+    key: Schema.Literal(KEYS.alloSettings),
+    settings: Schema.Unknown,
   }),
 ]);
 type PreferenceRow = Schema.Schema.Type<typeof rowSchema>;
@@ -92,12 +127,15 @@ const isPreferenceKey = Schema.is(
       KEYS.aiAppIcons,
       KEYS.indentGuides,
       KEYS.sandbarStream,
+      KEYS.alloFont,
       KEYS.weekStart,
       KEYS.dayStream,
       KEYS.weekStrip,
       KEYS.emptyDays,
       KEYS.focus,
+      KEYS.presentation,
       KEYS.colorTheme,
+      KEYS.alloSettings,
     ]),
   }),
 );
@@ -110,7 +148,7 @@ const collection = createCollection(
     queryFn: async () => {
       // account-prefs also contains internal retirement records. Decode only
       // our namespaced rows; never overwrite or expose unrelated preferences.
-      const values = await kvFetch<unknown>("account-prefs");
+      const values = await kvFetch("account-prefs", Schema.Unknown);
       const decoded = await Effect.runPromise(
         Schema.decodeUnknownEffect(Schema.Array(rowSchema))(
           values.filter(isPreferenceKey),
@@ -144,11 +182,14 @@ interface FeatureSnapshot {
   weekStrip: boolean;
   emptyDays: EmptyDaysMode;
   focus: FocusSettings;
+  presentation: PresentationDisplay;
   /** The synced color theme id, or null when the account has none (ADR 0082). */
   colorTheme: string | null;
   aiAppIcons: boolean;
   indentGuides: boolean;
   sandbarStream: boolean;
+  alloFont: boolean;
+  alloSettings: AlloSettings;
   ready: boolean;
   error: boolean;
 }
@@ -165,14 +206,24 @@ const INITIAL: FeatureSnapshot = {
   weekStrip: true,
   emptyDays: "show",
   focus: DEFAULT_FOCUS_SETTINGS,
+  presentation: {
+    origins: false,
+    mirrors: true,
+    parent: true,
+    progress: true,
+    brand: true,
+  },
   colorTheme: null,
   aiAppIcons: true,
   indentGuides: true,
   sandbarStream: false,
+  alloFont: false,
+  alloSettings: DEFAULT_ALLO_SETTINGS,
   ready: false,
   error: false,
 };
 let snapshot = INITIAL;
+let lastAlloSettingsValue: unknown;
 let syncedWeekStart: WeekStart | null = null;
 let started = false;
 let weekStartSaving = false;
@@ -193,6 +244,9 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
   const weekStripRow = rows.find((r) => r.key === KEYS.weekStrip);
   const emptyDaysRow = rows.find((r) => r.key === KEYS.emptyDays);
   const focusRow = rows.find((r) => r.key === KEYS.focus);
+  const presentation =
+    rows.find((r) => r.key === KEYS.presentation)?.display ??
+    INITIAL.presentation;
   const colorThemeRow = rows.find((r) => r.key === KEYS.colorTheme);
   const colorTheme =
     colorThemeRow?.key === KEYS.colorTheme ? colorThemeRow.theme : null;
@@ -205,11 +259,28 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
   const sandbarStreamRow = rows.find((r) => r.key === KEYS.sandbarStream);
   const sandbarStream =
     sandbarStreamRow?.key === KEYS.sandbarStream && sandbarStreamRow.enabled;
+  const alloFontRow = rows.find((r) => r.key === KEYS.alloFont);
+  const alloFont = alloFontRow?.key === KEYS.alloFont && alloFontRow.enabled;
+  const alloSettingsRow = rows.find((r) => r.key === KEYS.alloSettings);
+  const alloSettingsValue =
+    alloSettingsRow?.key === KEYS.alloSettings
+      ? alloSettingsRow.settings
+      : undefined;
+  // Keep the decoded object while the stored value is unchanged, so listeners
+  // can compare by identity.
+  const alloSettings =
+    alloSettingsValue === lastAlloSettingsValue
+      ? snapshot.alloSettings
+      : Option.getOrElse(
+          decodeAlloSettings(alloSettingsValue),
+          () => DEFAULT_ALLO_SETTINGS,
+        );
+  lastAlloSettingsValue = alloSettingsValue;
   const focus =
     focusRow?.key === KEYS.focus ? focusRow.settings : DEFAULT_FOCUS_SETTINGS;
-  // Temporarily suspend the stream, including saved opt-ins, without changing
-  // account data. Keep the preference schema for its eventual return (ADR 0070).
-  const dayStream = false;
+  const streamRow = rows.find((r) => r.key === KEYS.dayStream);
+  const dayStream =
+    ready && streamRow?.key === KEYS.dayStream && streamRow.enabled;
   // Missing rows mean the defaults (ADR 0070).
   const weekStrip =
     weekStripRow && "enabled" in weekStripRow ? weekStripRow.enabled : true;
@@ -250,10 +321,13 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
     snapshot.weekStrip === weekStrip &&
     snapshot.emptyDays === emptyDays &&
     snapshot.focus === focus &&
+    snapshot.presentation === presentation &&
     snapshot.colorTheme === colorTheme &&
     snapshot.aiAppIcons === aiAppIcons &&
     snapshot.indentGuides === indentGuides &&
     snapshot.sandbarStream === sandbarStream &&
+    snapshot.alloFont === alloFont &&
+    snapshot.alloSettings === alloSettings &&
     snapshot.ready === ready &&
     snapshot.error === error
   )
@@ -271,10 +345,13 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
     weekStrip,
     emptyDays,
     focus,
+    presentation,
     colorTheme,
     aiAppIcons,
     indentGuides,
     sandbarStream,
+    alloFont,
+    alloSettings,
     ready,
     error,
   };
@@ -394,8 +471,6 @@ export async function setDailyToggle(
   option: DailyToggle,
   enabled: boolean,
 ): Promise<void> {
-  // Stale actions must not overwrite the retained stream preference either.
-  if (option === "dayStream") return;
   await loadEditorFeatures();
   const key = KEYS[option];
   const transaction = collection.has(key)
@@ -429,6 +504,29 @@ export async function setFocusSettings(settings: FocusSettings): Promise<void> {
   await transaction.isPersisted.promise;
 }
 
+// All switches share one row. Apply rapid changes in order, even across talks.
+let presentationSave = Promise.resolve();
+export function setPresentationOption(
+  option: keyof PresentationDisplay,
+  enabled: boolean,
+): Promise<void> {
+  const save = presentationSave.then(async () => {
+    await loadEditorFeatures();
+    const key = KEYS.presentation;
+    const transaction = collection.has(key)
+      ? collection.update(key, (draft) => {
+          if (draft.key === key) draft.display[option] = enabled;
+        })
+      : collection.insert({
+          key,
+          display: { ...INITIAL.presentation, [option]: enabled },
+        });
+    await transaction.isPersisted.promise;
+  });
+  presentationSave = save.catch(() => undefined);
+  return save;
+}
+
 /** Persist the account's color theme (ADR 0082). Optimistic: a failed save
  *  rolls back, and the synced snapshot carries the old theme again. */
 export async function setColorThemePreference(theme: string): Promise<void> {
@@ -444,7 +542,7 @@ export async function setColorThemePreference(theme: string): Promise<void> {
 
 /** Persist an Appearance switch, such as source logos (ADR 0081) or indent
  *  guides (ADR 0093), or an opt-in experiment such as Sandbar Stream
- *  (ADR 0097). Optimistic: a failed save rolls back. */
+ *  (ADR 0097) or the Allo font (ADR 0104). Optimistic: a failed save rolls back. */
 export async function setAppearanceToggle(
   toggle: AppearanceToggle | ExperimentToggle,
   enabled: boolean,
@@ -456,6 +554,21 @@ export async function setAppearanceToggle(
         if ("enabled" in draft) draft.enabled = enabled;
       })
     : collection.insert({ key, enabled });
+  await transaction.isPersisted.promise;
+}
+
+/** Persist the Allo font knobs (ADR 0104). Optimistic: a failed save rolls
+ *  back. */
+export async function setAlloSettingsPreference(
+  settings: AlloSettings,
+): Promise<void> {
+  await loadEditorFeatures();
+  const key = KEYS.alloSettings;
+  const transaction = collection.has(key)
+    ? collection.update(key, (draft) => {
+        if ("settings" in draft) draft.settings = settings;
+      })
+    : collection.insert({ key, settings });
   await transaction.isPersisted.promise;
 }
 
@@ -493,7 +606,7 @@ export function setExternalEmbeds(enabled: boolean): Promise<void> {
   return save;
 }
 
-export class WeekStartMigrationError extends Data.TaggedError(
+class WeekStartMigrationError extends Data.TaggedError(
   "WeekStartMigrationError",
 )<{ cause: unknown }> {
   get message() {
@@ -503,7 +616,7 @@ export class WeekStartMigrationError extends Data.TaggedError(
 
 const weekStartResponseSchema = Schema.Struct({
   weekStart: WeekStartSchema,
-  seq: Schema.Number,
+  seq: OutlineSeqSchema,
 });
 
 type WeekStartRequest =
@@ -513,42 +626,41 @@ type WeekStartRequest =
 async function requestWeekStartMigration(
   request: WeekStartRequest,
 ): Promise<WeekStart> {
-  const result = await Effect.runPromise(
-    Effect.tryPromise({
-      try: (signal) =>
-        fetch("/api/daily/week-start", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(request),
-          signal,
-        }),
-      catch: (cause) => new WeekStartMigrationError({ cause }),
+  const receipt = withRequestBudget(
+    Effect.tryPromise(async (signal) => {
+      const response = await fetch(`${outlineApi}/daily/week-start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+        signal,
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
     }).pipe(
-      Effect.flatMap((response) =>
-        response.ok
-          ? Effect.tryPromise({
-              try: () => response.json(),
-              catch: (cause) => new WeekStartMigrationError({ cause }),
-            })
-          : Effect.fail(
-              new WeekStartMigrationError({
-                cause: new Error(`HTTP ${response.status}`),
-              }),
-            ),
+      Effect.flatMap(Schema.decodeUnknownEffect(weekStartResponseSchema)),
+      Effect.filterOrFail(
+        ({ weekStart }) =>
+          request.operation === "canonicalize" ||
+          request.weekStart === weekStart,
+        () => new WeekStartMigrationError({ cause: "Unexpected week start" }),
       ),
-      Effect.flatMap((body) =>
-        Schema.decodeUnknownEffect(weekStartResponseSchema)(body).pipe(
-          Effect.mapError((cause) => new WeekStartMigrationError({ cause })),
-        ),
+    ),
+    () =>
+      new WeekStartMigrationError({ cause: "Week start request timed out" }),
+  );
+  // A lost reply need not mean the transaction failed. Recover via sync,
+  // never by resending the change. The echo has its own deadline (ADR 0068).
+  const result = await Effect.runPromise(
+    receipt.pipe(
+      Effect.tap(({ seq }) => waitForSeqStrictE(seq)),
+      Effect.tapError(() => Effect.sync(resyncNodes)),
+      Effect.mapError((cause) =>
+        cause instanceof WeekStartMigrationError
+          ? cause
+          : new WeekStartMigrationError({ cause }),
       ),
     ),
   );
-  try {
-    await Effect.runPromise(waitForSeqStrictE(result.seq));
-  } catch (cause) {
-    resyncNodes();
-    throw new WeekStartMigrationError({ cause });
-  }
   await collection.utils.refetch({ throwOnError: true });
   rebuild(true, false);
   return result.weekStart;

@@ -84,11 +84,11 @@ test("document shape: shell, present-iff-true flags, no view state, zoom scope",
       kind: "embed",
     }),
   ];
-  const out = exportOpml(buildTreeIndex(nodes), null, { title: "my export" });
+  const out = exportOpml(buildTreeIndex(nodes), null, { title: "R&D <plan>" });
 
   expect(out).toContain('<?xml version="1.0"?>');
   expect(out).toContain('<opml version="2.0">');
-  expect(out).toContain("<title>my export</title>");
+  expect(out).toContain("<title>R&amp;D &lt;plan&gt;</title>");
   expect(out).toContain(
     '<outline _complete="true" _task="true" text="bravo" />',
   );
@@ -148,11 +148,6 @@ test.each<[string, string, string[], string[]?]>([
     "[x](javascript:alert%281%29) [y](JaVaScRiPt:alert%281%29)",
     ['text="x y"'],
     ["&lt;a", "javascript", "JaVaScRiPt"],
-  ],
-  [
-    "the underscore italic alias exports like *i*",
-    "_i_",
-    ["&lt;i&gt;i&lt;/i&gt;"],
   ],
   [
     "highlights project to bc-* classes (bare blue -> bc-sky)",

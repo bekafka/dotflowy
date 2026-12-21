@@ -1,6 +1,6 @@
 {
   "name": "dotflowy",
-  "version": "0.4.0",
+  "version": "0.9.0",
   "description": "Dotflowy for your terminal and scripts, with full MCP tool access.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -18,24 +18,22 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "tsrs -p tsconfig.json",
+    "build": "bun build \"./src/**/*.ts\" --target=node --no-bundle --outdir=dist --root=src --check",
     "check:changeset": "bun scripts/require-changeset.ts",
     "check:package": "bun scripts/check-package.ts",
     "changeset": "changeset",
-    "version": "changeset version && printf '%s\n' '---' '---' > ../.changeset/cli-release.md",
-    "typecheck": "tsrs -p tsconfig.test.json --noEmit",
+    "typecheck": "bun check -i -p tsconfig.test.json --tsBuildInfoFile node_modules/.cache/cli.tsbuildinfo",
     "test": "bun test test",
     "prepack": "npm run build"
   },
   "dependencies": {
-    "@effect/platform-node": "4.0.0",
-    "@effect/platform-node-shared": "4.0.0",
-    "effect": "4.0.0"
+    "@effect/platform-node": "4.2.1",
+    "@effect/platform-node-shared": "4.2.1",
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
-    "@types/bun": "^1.4.2",
-    "tsrs": "0.25.0-ts7.1.0-beta",
+    "@types/bun": "^1.5.0",
     "typescript": "^7.0.2"
   },
   "optionalDependencies": {

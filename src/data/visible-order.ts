@@ -135,9 +135,10 @@ export function parentKeyOf(key: string): string | null {
 export function buildVisibleRows(
   index: TreeIndex,
   rootId: string | null,
-  isHidden: (n: Node) => boolean,
+  isHidden: (n: Node, key: string) => boolean,
   filter?: QueryFilter | null,
   mirrorsEnabled = false,
+  expandAll = false,
 ): VisibleRow[] {
   const out: VisibleRow[] = [];
   const walk = (
@@ -190,7 +191,7 @@ export function buildVisibleRows(
       // Visibility prunes read CONTENT (a mirror of a completed task hides under
       // hide-completed). Query-filter sets address render paths, so a child
       // revealed under one mirror does not also render under a closed source.
-      if (isHidden(c)) continue;
+      if (isHidden(c, key)) continue;
       if (filter && !filter.visibleIds.has(key)) continue;
 
       // Cycle net: this mirror's source is already an expanded ancestor. Cap it
@@ -224,7 +225,7 @@ export function buildVisibleRows(
       // descends regardless of collapse so a deep match is still reached. Collapse
       // is LOCAL -- read from the instance node (`child`), not the content.
       const childFade = ancestorCompleted || c.completed;
-      if (filter || !child.collapsed) {
+      if (expandAll || filter || !child.collapsed) {
         walk(
           contentId,
           depth + 1,
@@ -242,16 +243,15 @@ export function buildVisibleRows(
       }
     }
   };
+  // A subtree walk can start inside a mirror. Keep its full path for filters.
   const rootSourceId =
-    mirrorsEnabled && rootId
-      ? (index.byId.get(rootId)?.mirrorOf ?? rootId)
-      : rootId;
+    mirrorsEnabled && rootId ? contentIdForKey(index, rootId) : rootId;
   const mirroredRoot = rootSourceId !== rootId;
   walk(
     rootSourceId,
     0,
     false,
-    mirroredRoot && rootId ? [rootId] : [],
+    mirroredRoot && rootId ? parseRowKey(rootId) : [],
     mirroredRoot,
     mirrorsEnabled && rootSourceId ? new Set([rootSourceId]) : EMPTY_EXPANDED,
   );

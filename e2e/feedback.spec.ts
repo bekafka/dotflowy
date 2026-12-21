@@ -306,8 +306,14 @@ test("member feedback reviews only opted-in context, keeps its id and draft on e
   await page.route("**/api/feedback", (route) => {
     expect(route.request().headers()["referer"]).toBeUndefined();
     sent.push(route.request().postDataJSON());
+    if (sent.length === 1)
+      return route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "Fri, 18 Dec 2026 03:28:39 GMT" },
+        json: { error: "rate_limited", message: "PRIVATE_SERVER_ERROR" },
+      });
     return route.fulfill(
-      sent.length === 1
+      sent.length === 2
         ? {
             status: 503,
             json: { error: "unavailable", message: "PRIVATE_SERVER_ERROR" },
@@ -369,7 +375,19 @@ test("member feedback reviews only opted-in context, keeps its id and draft on e
   await dialog
     .getByRole("button", { name: "Send feedback", exact: true })
     .click();
-  await expect(dialog.getByRole("alert")).toBeVisible();
+  const localTime = await page.evaluate(() =>
+    new Date("2026-12-18T03:28:39Z").toLocaleString(undefined, {
+      dateStyle: "medium",
+      timeStyle: "medium",
+    }),
+  );
+  await expect(dialog.getByRole("alert")).toContainText(localTime);
+  await dialog
+    .getByRole("button", { name: "Retry feedback", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Couldn't send feedback",
+  );
   const reviewed = sent[0]!;
   expect(reviewed.kind).toBe("idea");
   expect(reviewed.context.routeCategory).toBe("outline");
@@ -389,7 +407,7 @@ test("member feedback reviews only opted-in context, keeps its id and draft on e
     .click();
   await expect(dialog.getByRole("status")).toContainText("private inbox");
   await expect(dialog).toContainText(`Reference: ${reviewed.id}`);
-  expect(sent).toEqual([reviewed, reviewed]);
+  expect(sent).toEqual([reviewed, reviewed, reviewed]);
   await dialog.getByRole("button", { name: "Done" }).click();
   await openFeedback(page);
   await expect(dialog.getByRole("textbox")).toHaveValue("");
@@ -474,11 +492,16 @@ test("narrow-screen bug reports work without membership; Free ideas only link to
   expect(sent).toHaveLength(1);
   await dialog.getByRole("button", { name: "Bug", exact: true }).click();
   await dialog.getByRole("textbox").fill("Keep this draft while I view plans.");
+  await expect(
+    dialog.getByRole("link", { name: "Subscribe to Dotflowy" }),
+  ).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Idea", exact: true }).click();
   await dialog.getByRole("link", { name: "Subscribe to Dotflowy" }).click();
   await expect(page).toHaveURL(/\/settings#billing$/);
   await expect(dialog).toBeHidden();
   await page.getByRole("button", { name: "Back to outline" }).click();
   await openFeedback(page);
+  await dialog.getByRole("button", { name: "Bug", exact: true }).click();
   await expect(dialog.getByRole("textbox")).toHaveValue(
     "Keep this draft while I view plans.",
   );

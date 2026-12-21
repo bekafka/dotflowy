@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import { LoaderIcon, WarningIcon } from "@/lib/icons";
 
+import { deleteAccountDrafts } from "../data/save-failure";
 import { deleteUser, hardReset } from "../lib/auth-client";
 import { Button } from "./ui/button";
 import {
@@ -13,6 +14,9 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 import { Input } from "./ui/input";
+
+const deletionUnconfirmed =
+  "Couldn’t confirm account deletion. Try signing in again to check your account.";
 
 /**
  * "Delete account" confirmation (ticket #224 / docs/adr/0051), opened from the
@@ -56,21 +60,17 @@ export function DeleteAccountDialog({
     try {
       const { error: err } = await deleteUser({ password });
       if (err) {
-        // Wrong password, a fresh-session requirement, or a beforeDelete abort
-        // (e.g. Stripe cancellation failed) all surface here — the account is
-        // untouched, so let the user read why and retry.
-        setError(
-          err.message ?? "Couldn't delete your account. Please try again.",
-        );
+        setError(err.message ?? deletionUnconfirmed);
         setBusy(false);
         return;
       }
     } catch {
-      setError("Couldn't delete your account. Please try again.");
+      setError(deletionUnconfirmed);
       setBusy(false);
       return;
     }
     // Deleted. Tear everything down and land signed out.
+    deleteAccountDrafts();
     hardReset("/");
   }
 
@@ -87,26 +87,29 @@ export function DeleteAccountDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <WarningIcon className="size-5 text-destructive" />
-            Delete your account
+            Delete your account?
           </DialogTitle>
           <DialogDescription>
-            This is permanent and immediate. It deletes your entire outline and
-            your account, and cancels any active subscription. This can't be
-            undone. Your data is removed from the app right away; automatic
-            backups are purged within 30 days.
+            This immediately deletes your account and entire outline and cancels
+            any active subscription. You can’t undo this.
+            <span className="mt-2 block">
+              Automatic backups are deleted within 30 days.
+            </span>
           </DialogDescription>
         </DialogHeader>
 
         <p className="text-sm text-muted-foreground">
-          Want a copy first? Close this and use{" "}
-          <span className="font-medium text-foreground">Export OPML</span> under
-          Data in Settings to download your outline.
+          Want a copy of your outline? Choose Cancel, then go to{" "}
+          <span className="font-medium text-foreground">
+            Settings → Data → Export OPML
+          </span>
+          .
         </p>
 
         <form onSubmit={onConfirm} className="flex flex-col gap-3">
           <p className="text-sm text-muted-foreground">
-            Signed up with Google and don't have a password? Sign out and use
-            Forgot password on the sign-in screen to set one first.
+            Signed up with Google and don’t have a password? Sign out and choose{" "}
+            <strong>Forgot?</strong> beside Password to set one first.
           </p>
           <label className="flex flex-col gap-1.5 text-sm">
             <span className="font-medium">Enter your password to confirm</span>
@@ -141,7 +144,7 @@ export function DeleteAccountDialog({
               disabled={busy || !password}
             >
               {busy && <LoaderIcon className="animate-spin" />}
-              {busy ? "Deleting…" : "Delete account"}
+              {busy ? "Deleting account…" : "Delete account"}
             </Button>
           </DialogFooter>
         </form>

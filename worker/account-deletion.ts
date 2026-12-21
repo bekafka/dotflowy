@@ -58,7 +58,7 @@ interface StripeCancelEnv {
  * nothing but can still successfully charge later — deletion must kill it too.
  * Don't "unify" this list with plan.ts's. Exported for the unit test.
  */
-export const BILLABLE_SUBSCRIPTION_STATUSES = [
+const BILLABLE_SUBSCRIPTION_STATUSES = [
   "active",
   "trialing",
   "past_due",
@@ -191,6 +191,7 @@ export function deleteResidualUserRows(
       .bind(userId),
     db.prepare("DELETE FROM oauthClient WHERE userId = ?").bind(userId),
     db.prepare("DELETE FROM mcpGrant WHERE userId = ?").bind(userId),
+    db.prepare("DELETE FROM outlineEmbed WHERE userId = ?").bind(userId),
     db
       .prepare(
         "DELETE FROM verification WHERE json_valid(value) AND json_extract(value, '$.userId') = ?",

@@ -23,8 +23,12 @@ beforeAll(async () => {
       contents: `import { createAuth } from "./worker/auth";
         const mail = new Map();
         const sent = [];
+        const failOnce = new Set();
         let welcomeSince;
-        export default { fetch(request, env, ctx) {
+        const EMAIL = { async send(message) {
+          if (failOnce.delete(message.to)) throw new Error("fixture provider failure");
+          mail.set(message.to, message.text); sent.push({ to: message.to, from: message.from, subject: message.subject, text: message.text }); return { messageId: "fixture-only" }; } };
+        export default { async fetch(request, env, ctx) {
           const url = new URL(request.url);
           if (url.pathname === "/__fixture/email")
             return Response.json(mail.get(url.searchParams.get("to")) ?? null);
@@ -32,6 +36,18 @@ beforeAll(async () => {
             return Response.json(sent.filter((m) => m.to === url.searchParams.get("to")));
           if (url.pathname === "/__fixture/welcome-since") {
             welcomeSince = url.searchParams.get("value") ?? undefined;
+            return new Response(null, { status: 204 });
+          }
+          if (url.pathname === "/__fixture/fail-next-send") {
+            failOnce.add(url.searchParams.get("to"));
+            return new Response(null, { status: 204 });
+          }
+          // Redelivers Better Auth's verification hook and awaits its send.
+          if (url.pathname === "/__fixture/repeat-welcome-hook") {
+            const user = await env.DB.prepare('SELECT * FROM "user" WHERE email = ?')
+              .bind(url.searchParams.get("to")).first();
+            await createAuth({ ...env, EMAIL, WELCOME_EMAIL_SINCE: welcomeSince }, "http://localhost")
+              .options.emailVerification.afterEmailVerification(user);
             return new Response(null, { status: 204 });
           }
           if (url.pathname === "/__fixture/unpinned-auth") {
@@ -44,7 +60,7 @@ beforeAll(async () => {
           }
           const mode = request.headers.get("x-fixture-signup-mode");
           return createAuth({ ...env,
-            EMAIL: { async send(message) { mail.set(message.to, message.text); sent.push({ to: message.to, from: message.from, subject: message.subject, text: message.text }); return { messageId: "fixture-only" }; } },
+            EMAIL,
             WELCOME_EMAIL_SINCE: welcomeSince,
             SIGNUP_OPEN: mode === "open" ? "true" : mode === "malformed" ? "TRUE" : undefined }, "http://localhost", ctx).handler(request);
         } };`,
@@ -506,18 +522,10 @@ test("only accounts created after launch get one welcome from Cam, after email v
         `http://localhost/__fixture/sent?to=${encodeURIComponent(email)}`,
       )
     ).json()) as { from: string; subject: string; text: string }[];
-  const welcomes = async (email: string, expected: number) => {
-    for (let i = 0; i < 40; i++) {
-      const found = (await sentTo(email)).filter(
-        (m) => m.subject === "Thanks for trying Dotflowy",
-      );
-      if (found.length >= expected) return found;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    return (await sentTo(email)).filter(
+  const welcomes = async (email: string) =>
+    (await sentTo(email)).filter(
       (m) => m.subject === "Thanks for trying Dotflowy",
     );
-  };
   const launch = (value: string) =>
     mf.dispatchFetch(
       `http://localhost/__fixture/welcome-since?value=${encodeURIComponent(value)}`,
@@ -529,6 +537,9 @@ test("only accounts created after launch get one welcome from Cam, after email v
   expect(
     (await session("open", await google("open", early)))?.user,
   ).toMatchObject({ email: early });
+  // Created pre-launch so no hook has claimed it; the launch below enrolls it.
+  const failed = "welcome-retry@auth.test";
+  await google("open", failed);
 
   await launch("2000-01-01T00:00:00Z");
   const email = "welcome-email@auth.test";
@@ -538,7 +549,7 @@ test("only accounts created after launch get one welcome from Cam, after email v
     password: "fixture-password",
   });
   expect(signup.status).toBe(200);
-  expect(await welcomes(email, 0)).toEqual([]);
+  expect(await welcomes(email)).toEqual([]);
   const text = Schema.decodeUnknownSync(Schema.String)(
     await (
       await mf.dispatchFetch(
@@ -554,21 +565,38 @@ test("only accounts created after launch get one welcome from Cam, after email v
     mf.dispatchFetch(link, { redirect: "manual" }),
     mf.dispatchFetch(link, { redirect: "manual" }),
   ]);
-  const emailWelcome = await welcomes(email, 1);
-  expect(emailWelcome).toHaveLength(1);
-  expect(emailWelcome[0]!.from).toBe("Cam <cam@dotflowy.com>");
-  expect(emailWelcome[0]!.text).toStartWith("Hi Ada,");
-  expect(emailWelcome[0]!.text).toContain("http://localhost/");
+  await expect
+    .poll(() => welcomes(email), { timeout: 2000 })
+    .toMatchObject([
+      {
+        from: "Cam <cam@dotflowy.com>",
+        text: expect.stringMatching(/^Hi Ada,.*http:\/\/localhost\//s),
+      },
+    ]);
 
   const googleEmail = "welcome-google@auth.test";
   await google("open", googleEmail);
   await google("open", googleEmail);
-  const googleWelcome = await welcomes(googleEmail, 1);
-  expect(googleWelcome).toHaveLength(1);
-  expect(googleWelcome[0]!.text).toStartWith("Hi Google,");
+  await expect
+    .poll(() => welcomes(googleEmail), { timeout: 2000 })
+    .toMatchObject([{ text: expect.stringMatching(/^Hi Google,/) }]);
+
+  // A failed send stays unsent: later hook deliveries never retry it.
+  await mf.dispatchFetch(
+    `http://localhost/__fixture/fail-next-send?to=${encodeURIComponent(failed)}`,
+  );
+  for (let i = 0; i < 2; i++)
+    expect(
+      (
+        await mf.dispatchFetch(
+          `http://localhost/__fixture/repeat-welcome-hook?to=${encodeURIComponent(failed)}`,
+        )
+      ).status,
+    ).toBe(204);
+  expect(await sentTo(failed)).toEqual([]);
 
   await launch("");
-  expect(await welcomes(early, 0)).toEqual([]);
+  expect(await welcomes(early)).toEqual([]);
   const db = await mf.getD1Database("DB");
   expect(
     (
@@ -581,5 +609,6 @@ test("only accounts created after launch get one welcome from Cam, after email v
   ).toEqual([
     { email, messageId: "fixture-only" },
     { email: googleEmail, messageId: "fixture-only" },
+    { email: failed, messageId: null },
   ]);
 });

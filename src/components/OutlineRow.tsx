@@ -7,7 +7,9 @@ import {
   type RefObject,
 } from "react";
 
+import { ActionButton } from "@/components/ui/action-button";
 import { ChevronRightIcon, LockIcon } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 
 import type { QueryFilter } from "../data/filter-query";
 import type { Node } from "../data/schema";
@@ -49,7 +51,7 @@ import {
 } from "./inline-code";
 import { useMenus } from "./menu-engine";
 import { MirrorBadge } from "./mirror-chrome";
-import { NodeActionsButton } from "./node-actions-menu";
+import { NodeActionsButton, openRowActions } from "./node-actions-menu";
 import { NodeBody } from "./node-body";
 import { NodeDecorations } from "./NodeDecorations";
 import {
@@ -232,9 +234,9 @@ function RowChrome({
 }: RowChromeProps) {
   const textRef = useRef<HTMLSpanElement | null>(null);
   const ordinal = useNodeOrdinal(instance.id);
-  const numberStyle: CSSProperties & { "--number-width"?: string } = {
-    "--number-width":
-      ordinal === undefined ? undefined : `${String(ordinal).length + 1}ch`,
+  const numberStyle: CSSProperties & { "--number-digits"?: number } = {
+    "--number-digits":
+      ordinal === undefined ? undefined : String(ordinal).length,
   };
   const {
     syncedRef,
@@ -432,8 +434,7 @@ function RowChrome({
         style={numberStyle}
       >
         {hasChildren ? (
-          <button
-            type="button"
+          <ActionButton
             className="collapse-toggle touch-hitbox"
             aria-label={effectiveCollapsed ? "Expand" : "Collapse"}
             aria-expanded={!effectiveCollapsed}
@@ -445,7 +446,7 @@ function RowChrome({
             tabIndex={-1}
           >
             <ChevronRightIcon size={14} />
-          </button>
+          </ActionButton>
         ) : (
           <span
             className="collapse-toggle"
@@ -454,8 +455,7 @@ function RowChrome({
             inert
           />
         )}
-        <button
-          type="button"
+        <ActionButton
           className="bullet touch-hitbox"
           aria-label={
             ordinal === undefined ? "Zoom in" : `Zoom into item ${ordinal}`
@@ -468,7 +468,18 @@ function RowChrome({
           // real node to work its subtree. For a normal row content.id ===
           // instance.id, so this is today's behavior.
           onClick={() => commands.onBulletClick(content.id)}
-          title="Zoom in"
+          onContextMenu={(event) => {
+            if (window.matchMedia("(pointer: coarse)").matches) return;
+            event.preventDefault();
+            event.stopPropagation();
+            openRowActions(
+              rowKey,
+              event.currentTarget,
+              event.detail === 0 &&
+                document.activeElement === event.currentTarget,
+            );
+          }}
+          title="Zoom in · Right-click for node actions"
         >
           {/* Dot, paragraph glyph, or quote bar, per the CONTENT's kind and
               text (ADR 0045, ADR 0079). */}
@@ -480,7 +491,7 @@ function RowChrome({
             collapsed={effectiveCollapsed}
             ordinal={ordinal}
           />
-        </button>
+        </ActionButton>
         {/* Block cell so wrapped text flows UNDER the slot icons: the icons
             float left inside it (a flex item can't float, hence the wrapper),
             shortening only the first line box. Menus stay outside -- they
@@ -503,7 +514,7 @@ function RowChrome({
               textRef.current = el;
               registerRef(rowKey, el);
             }}
-            className={`node-text${isPivot ? " vt-morph" : ""}`}
+            className={cn("node-text", isPivot && "vt-morph")}
             data-kind={content.kind ?? undefined}
             style={isPivot ? { viewTransitionName: "zoom-target" } : undefined}
             contentEditable={!locked}
@@ -706,9 +717,7 @@ function MirrorMissingRow({
         <span className="bullet touch-hitbox" aria-hidden="true">
           <span className="bullet-dot" data-broken="true" />
         </span>
-        <span className="node-text" aria-label="Mirror source not found">
-          Mirror (source not found)
-        </span>
+        <span className="node-text">Mirror (source not found)</span>
       </div>
     </li>
   );

@@ -14,9 +14,11 @@ import {
 export function CliSetupDialog({
   open,
   onOpenChange,
+  canReadOutline,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  canReadOutline: boolean;
 }) {
   const origin = hasWindow()
     ? window.location.origin
@@ -50,18 +52,25 @@ export function CliSetupDialog({
       command: `dotflowy login${server}`,
       copyLabel: "Copy login command",
     },
-    {
-      title: "Try a safe read",
-      description: "Read your outline without changing any notes.",
-      command: `dotflowy outline${server}`,
-      copyLabel: "Copy outline command",
-    },
+    canReadOutline
+      ? {
+          title: "Try a safe read",
+          description: "Read your outline without changing any notes.",
+          command: `dotflowy outline${server}`,
+          copyLabel: "Copy outline command",
+        }
+      : {
+          title: "Read your feedback history",
+          description: "Read the feedback you've sent to Dotflowy.",
+          command: `dotflowy feedback-history${server}`,
+          copyLabel: "Copy feedback history command",
+        },
   ];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
-        <DialogHeader>
+      <DialogContent appearance="fullscreen">
+        <DialogHeader appearance="wideClose">
           <DialogTitle>Use Dotflowy from your terminal</DialogTitle>
           <DialogDescription>
             Install, sign in, and try your first command.
@@ -78,16 +87,17 @@ export function CliSetupDialog({
               </span>
               <div className="flex min-w-0 flex-1 flex-col gap-2">
                 <h3 className="font-medium">{step.title}</h3>
-                <p className="text-xs leading-relaxed text-muted-foreground">
+                <p className="text-sm leading-relaxed text-muted-foreground">
                   {step.description}
                 </p>
-                <div className="flex items-start gap-2 rounded-lg bg-muted p-3">
-                  <code className="min-w-0 flex-1 text-xs leading-relaxed break-words select-all">
+                <div className="flex items-center gap-2 rounded-2xl bg-muted py-1 ps-3 pe-1">
+                  <code className="min-w-0 flex-1 py-2 text-sm leading-relaxed break-words select-all">
                     {step.command}
                   </code>
                   <Button
                     variant="ghost"
-                    size="xs"
+                    size="sm"
+                    className="max-md:min-h-11"
                     aria-label={step.copyLabel}
                     onClick={() => {
                       void Effect.runPromise(
@@ -98,7 +108,7 @@ export function CliSetupDialog({
                             onSuccess: () => toast.success("Command copied"),
                             onFailure: () =>
                               toast.error(
-                                "Couldn't copy. Select the command and copy it manually.",
+                                "Couldn’t copy. Select the command and copy it manually.",
                               ),
                           }),
                         ),
@@ -112,18 +122,25 @@ export function CliSetupDialog({
             </li>
           ))}
         </ol>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          For scripts, set DOTFLOWY_TOKEN to a personal API key from Dotflowy
-          Settings → Connections → API keys, or an existing OAuth bearer token.
-          Choose Read-only for reads, search, and exports, or Read and write for
-          changes. Capture-only keys cannot run CLI commands. API keys expire
-          after 30 or 90 days; replace the key and update DOTFLOWY_TOKEN before
-          it expires. Browser sign-in with OAuth remains available above.
-        </p>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          CLI commands use the MCP endpoint and require Pro or Founding. Spoiler
-          text stays redacted, including in CLI exports. For a full backup, use
-          the app’s Data exports.
+        <details className="rounded-2xl bg-muted px-4 py-3">
+          <summary className="cursor-pointer font-medium">
+            Using the CLI in scripts
+          </summary>
+          <p className="pt-2 text-sm leading-relaxed text-muted-foreground">
+            For scripts, set DOTFLOWY_TOKEN to a personal API key from Dotflowy
+            Settings → Connections → Access → Manage API keys, or an existing
+            OAuth bearer token. Choose Read-only for reads, search, and exports,
+            or Read and write for changes. Capture-only keys cannot run CLI
+            commands. API keys expire after 30 or 90 days; replace the key and
+            update DOTFLOWY_TOKEN before it expires. Browser sign-in with OAuth
+            remains available above.
+          </p>
+        </details>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          Outline access requires Pro or Founding. You can report bugs and read
+          your feedback history on any plan. Spoiler text stays redacted,
+          including in CLI exports. For a full backup, use the app’s Data
+          exports.
         </p>
         <a
           className="text-sm text-primary underline underline-offset-4"

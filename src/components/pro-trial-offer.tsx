@@ -1,18 +1,10 @@
 import { Schema } from "effect";
 import { useState } from "react";
 
-import { useMembership } from "../data/membership";
-import { ChevronRightIcon, SparklesIcon } from "../lib/icons";
-import { Badge } from "./ui/badge";
+import { checkoutError, useMembership } from "../data/membership";
+import { ChevronRightIcon } from "../lib/icons";
 import { Button } from "./ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "./ui/card";
+import { Card, CardContent } from "./ui/card";
 
 /** Shared by Settings and the feature offer. Nothing starts before the user
  * deliberately continues, then completes the hosted Checkout. */
@@ -37,80 +29,52 @@ export function ProTrialOffer() {
           Schema.Struct({ error: Schema.String }),
         ]),
       )(await response.json());
-      if (decoded._tag === "None")
-        throw new Error("Couldn't open trial checkout.");
-      const body = decoded.value;
-      if (!response.ok || "error" in body)
-        throw new Error(
-          "error" in body ? body.error : "Couldn't open trial checkout.",
-        );
-      window.location.assign(body.url);
-    } catch (cause) {
+      if (decoded._tag === "Some" && response.ok && "url" in decoded.value) {
+        window.location.assign(decoded.value.url);
+        return;
+      }
       setError(
-        cause instanceof Error
-          ? cause.message
-          : "Couldn't open trial checkout.",
+        decoded._tag === "Some" && "error" in decoded.value
+          ? decoded.value.error
+          : checkoutError,
       );
-      setBusy(false);
+    } catch {
+      setError(checkoutError);
     }
+    setBusy(false);
   }
   return (
-    <Card className="relative isolate [--card-spacing:--spacing(5)]">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 -z-10 bg-[radial-gradient(ellipse_at_top_right,var(--primary),transparent_70%)] opacity-10"
-      />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute -top-12 -right-12 -z-10 flex size-48 items-center justify-center rounded-full border border-primary/10"
-      >
-        <div className="flex size-32 items-center justify-center rounded-full border border-primary/10">
-          <div className="size-16 rounded-full bg-primary/5" />
-        </div>
-      </div>
-      <CardHeader>
-        <div className="mb-3 flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            className="flex size-9 -rotate-6 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm"
-          >
-            <SparklesIcon className="size-5" />
-          </span>
-          <Badge variant="secondary">14 days of Pro</Badge>
-        </div>
-        <CardTitle>
-          <h3 className="text-xl font-semibold tracking-tight">
-            Room for every idea.
+    <Card appearance="soft" className="gap-2">
+      <CardContent className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-base font-semibold tracking-tight">
+            Try Pro free for 14 days
           </h3>
-        </CardTitle>
-        <CardDescription className="text-card-foreground">
-          Unlimited nodes, every theme, and your favorite AI tools.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <p className="text-muted-foreground">No card required.</p>
+        </div>
         <Button
           size="lg"
-          className="min-h-11 hover:bg-primary hover:shadow-md max-sm:w-full"
+          appearance="prominent"
+          className="min-h-11 max-sm:w-full"
           disabled={busy}
           onClick={() => void start()}
         >
-          {busy ? "Opening trial checkout…" : "Start 14-day Pro trial"}
+          {busy ? "Opening Stripe checkout…" : "Start 14-day Pro trial"}
           <ChevronRightIcon data-icon="inline-end" />
         </Button>
-        <span className="text-sm">No card required.</span>
       </CardContent>
-      <CardFooter className="flex-col items-start gap-2 bg-card">
+      <CardContent className="flex flex-col gap-2">
         <p className="text-sm text-muted-foreground">
-          Complete setup in Stripe. Without a payment method, your trial ends
-          after 14 days and you return to Free. If you use a saved card or add
-          one, Pro renews at $5/month after your trial unless you cancel.
+          Finish setup in Stripe. After 14 days, you’ll return to Free if you
+          don’t have a payment method on file. With a saved or added card, Pro
+          renews at $5/month unless you cancel.
         </p>
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
         )}
-      </CardFooter>
+      </CardContent>
     </Card>
   );
 }

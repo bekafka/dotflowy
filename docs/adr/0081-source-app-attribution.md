@@ -50,9 +50,13 @@ Most logos come from Simple Icons, already a dependency. Simple Icons has no
 OpenAI mark (removed in v16 for lack of permission), so ChatGPT and Codex use
 OpenAI's published Blossom, and Amp, Grok, Devin, Poke, and Muse use their own
 published files (`src/plugins/provenance/brand-marks.ts`, with sources).
+Dots uses a monochrome face based on the supplied Dot reference, with transparent
+eyes for contrast at row size. Goose, Hermes Agent, Kody, OpenClaw and Pi use local SVG masks from
+Kody's collection (see [third-party notices](../../THIRD_PARTY_NOTICES.md)).
 
 Marks are muted. OpenAI and xAI require their logos "exactly as provided", and
-both ship only black or white, so ChatGPT, Codex, and Grok use the text color.
+both ship only black or white, so ChatGPT, Codex and all three Grok apps use the text color.
+Dots also uses the text color to keep its eyes legible.
 Wide marks, Amp's wordmark and Sandbar's mark, fill the slot's width and scale
 down in height instead of widening the row. The sparkle is
 not the fallback because at row size it reads as Gemini's star.
@@ -83,8 +87,8 @@ source-and-time tooltip, and `is:agent` filtering remain unchanged.
 wrote it. `src/data/source-apps.ts` owns the one boundary,
 `externalSource(origin)` and `isAgentOrigin(origin)`:
 
-- **External capture sources** (`CAPTURE_SOURCES`: Sandbar Stream, Apple
-  Shortcut) are stamped by the Worker only from an authenticated key's
+- **Capture sources** (Sandbar Stream, Apple Shortcut and Voicenotes) are
+  stamped by the Worker only from an authenticated key's
   server-owned `captureSource` ([ADR 0097](./0097-stream-capture-connection.md)).
   MCP rejects these names as `sourceApp`, so an agent cannot make its writes
   look human-sent.
@@ -94,10 +98,56 @@ wrote it. `src/data/source-apps.ts` owns the one boundary,
   person from an agent that omits the flag, so CLI writes without it read as
   non-AI rather than inventing authorship.
 
-External origins show "Sent from …" instead of "Created by …", keep their own
+Non-AI origins show "Sent from …" instead of "Created by …", keep their own
 mark when **Show AI app icons** is off, and are excluded from `is:agent`. Every
 other origin, listed or not, stays AI-attributed as before. A new external
-source is one list entry plus one mark.
+source needs a name, a short search value and a mark. Voicenotes delivers AI-generated
+Main Points or summaries through a capture connection. Its waveform stays visible and its title matches
+`is:agent` as well as `from:voicenotes` (ADR 0105).
+
+## Find by source
+
+Hovering the row or zoomed title highlights the source button. Touch screens
+keep the highlight visible. Pausing over the icon for 350 ms shows the source,
+creation time and actions without moving focus. The card stays open while the
+pointer moves into it and dismisses on exit. Click,
+tap, Enter or Space on a mark with just one action opens Find with `from:` and
+the source value. Escape returns focus to the mark. Only **Show in outline**
+applies the query to the current view. No tags, inherited origins or grouping.
+Suggestions use the same marks and appearance preference as the outline.
+Quoted `from:` terms match the exact creator name ignoring case, even after
+registration. This keeps saved searches like `from:"Grok Bot"` working without
+conflating the literal name `Grok-Bot` with the registered `from:grok-bot`.
+
+`list_sources` and `dotflowy sources` use Find's creator list, including custom
+names. The read requires the same agent access as search and returns only names
+and exact queries. It walks the reachable outline once without loading the
+private link collection or keeping a second index.
+
+### Original items and source links
+
+Keep one icon for the creating app. When the original service differs, put two chips inside the card: **By Muse** (`from:muse`) finds notes Muse created and **From Gmail** (`source:gmail`) finds mail saved by any app, including notes without a link. A direct item link adds **Open email in Gmail** above the chips. Without a separate service, keep a single Find action. For example:
+
+> Created by Amp · 5 minutes ago
+>
+> **Open original conversation** ↗
+>
+> **Find all notes from Amp**
+
+Keyboard activation focuses the first action. Tab reaches each action; Escape dismisses and returns
+focus to the icon. Find closes the popover before opening `from:amp`. The link
+opens in a new tab without a referrer only on activation. Never fetch a preview, infer a URL, generate a
+public share link or change permissions. The original service controls access.
+
+MCP content creation tools accept optional, write-once `sourceUrl` and `sourceService` in a server-owned
+side-collection keyed by node ID ([ADR 0001](./0001-plugin-architecture.md)),
+separate from `origin` and editable text. Accept direct Gmail mailbox threads and, from Amp, canonical HTTPS `ampcode.com/threads/T-<uuid>` URLs. Infer the service from a valid URL, including legacy Amp rows. Reject conflicts and unsupported URLs before claiming Daily nodes. Store an empty URL for service-only items so older clients can still decode frames.
+
+`add_subtree` inherits the nearest item in this call only. Either field replaces the pair; explicit null alone clears it. This lets one summary group several emails without copying the wrong link. Mirrors always expose the original note's item. They never store a second link. The node transaction writes `source-links` only for new content, excluding Daily scaffolding.
+The owner's app receives the full mapping on snapshot and resume and new entries on live creates.
+Backups include the mapping. Embedded sessions, public KV routes, agent reads and OPML do not.
+Deleting a node drops the link. Undo restores the bullet without the private URL.
+Search reads just the service and whether a link exists. The URL itself never becomes searchable text or affects AI attribution.
 
 ## Rejected
 

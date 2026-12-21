@@ -19,7 +19,12 @@ const daily = { date: string("date"), "time-zone": string("timeZone") };
 const position = { position: string("position") };
 // Node-creating tools require the app the caller runs in. Friendly commands
 // default it to the CLI itself; an agent driving the CLI passes its own app.
-const source = { "source-app": string("sourceApp") };
+const creator = { "source-app": string("sourceApp") };
+const source = {
+  ...creator,
+  "source-service": string("sourceService"),
+  "source-url": string("sourceUrl"),
+};
 const CLI_SOURCE_APP = "Dotflowy CLI";
 
 export const commands = {
@@ -50,6 +55,7 @@ export const commands = {
     positional: "nodeId",
     fields: { "max-depth": { wire: "maxDepth", type: "integer" } },
   },
+  sources: { tool: "list_sources", fields: {} },
   search: {
     tool: "search_nodes",
     positional: "query",
@@ -94,12 +100,12 @@ export const commands = {
   mirror: {
     tool: "mirror_node",
     positional: "nodeId",
-    fields: { ...parent, ...source },
+    fields: { ...parent, ...creator },
   },
   "mirror-today": {
     tool: "mirror_to_today",
     positional: "nodeId",
-    fields: { ...daily, ...source },
+    fields: { ...daily, ...creator },
   },
   "import-opml": {
     tool: "import_opml",
@@ -273,6 +279,9 @@ export const parse = Effect.fn("CLI.parse")(function* (
       ),
       Command.make("logout", {}, () => capture("logout")),
       Command.make("status", {}, () => capture("status")),
+      Command.make("upgrade", {}, () => capture("upgrade")).pipe(
+        Command.withDescription("Print how to update the Dotflowy CLI."),
+      ),
     ]),
   );
   yield* Command.runWith(cli, { version: VERSION, renderErrors: false })(

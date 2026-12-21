@@ -7,7 +7,6 @@
 // token + decorator), B (delegated interaction), I (input/paste); later slices
 // add commands, keymap, slots, transforms, menus, and side-collections.
 
-import type { useNavigate } from "@tanstack/react-router";
 import type { Effect } from "effect";
 import type { ComponentType, ReactNode } from "react";
 
@@ -18,8 +17,6 @@ import type { CommandCenterAction } from "../data/command-center-types";
 import type { FilterOperator } from "../data/filter-query";
 import type { Node, TreeIndex } from "../data/tree";
 import type { ViewStream } from "../data/view-stream";
-
-export type { FilterOperator } from "../data/filter-query";
 
 // --- Seam A: inline token + decorator (D6) ---------------------------------
 //
@@ -324,6 +321,10 @@ export interface PasteInput {
   selectedText: string;
   /** Whether there is a non-empty selection. */
   hasSelection: boolean;
+  /** The node's full source before the paste, selection included. */
+  source: string;
+  /** Source offset where the paste lands (the selection's start). */
+  caret: number;
 }
 
 /** What an `afterPaste` side effect is told once the sync insert has landed: the
@@ -333,6 +334,8 @@ export interface PasteInput {
  *  link). Async follow-up work writes back through `ctx.mutations`. ADR 0016. */
 export interface AfterPasteInput {
   inserted: string;
+  /** Clipboard text of an inline paste (absent for structural writes). */
+  plain?: string;
   /** Full source before and after insertion, including enclosing code/spoilers. */
   before: string;
   text: string;
@@ -360,7 +363,7 @@ export interface AutoformatResult {
   before?(ctx: PluginContext): void;
 }
 
-export interface InputSpec {
+interface InputSpec {
   /** Decide the replacement string for a paste, or null to defer. */
   onPaste?: (input: PasteInput) => string | null;
   /**
@@ -409,8 +412,8 @@ export interface CommandSpec {
    * whole-node commands (To-do, Send to Today).
    */
   caretScoped?: boolean;
-  /** Run the command against the focused node. */
-  run(nodeId: string, ctx: PluginContext): void;
+  /** The optional render key identifies the exact occurrence inside a mirror. */
+  run(nodeId: string, ctx: PluginContext, rowKey?: string): void;
   /**
    * Set-aware variant for node multi-selection (ADR 0018): run against the
    * SELECTED ROOT ids (subtrees implied) in ONE shot. A single-node `run` can't
@@ -490,20 +493,8 @@ export interface HeaderSlotSpec {
   /** Render the header control. `getCtx` is the same stable PluginContext
    *  factory used everywhere; call it inside handlers (onClick), not at render. */
   render(getCtx: () => PluginContext): ReactNode;
-  /** Project a destination into the narrow-screen dock instead of the header.
-   * Navigation stays on existing routes; the plugin owns route/section identity. */
-  mobileTab?: {
-    label: string;
-    href: string;
-    icon: ReactNode;
-    isActive(rootId: string | null, sectionKey?: string): boolean;
-    /** Optional same-tab behavior, such as scrolling an already-open stream.
-     * Modified clicks still follow href. */
-    onSelect?(
-      getCtx: () => PluginContext,
-      navigate: ReturnType<typeof useNavigate>,
-    ): void;
-  };
+  /** Omit navigation destinations from narrow inline cards (ADR 0076). */
+  hideInInlineEmbed?: boolean;
 }
 
 // --- Protected nodes --------------------------------------------------------
@@ -690,7 +681,7 @@ export interface SearchAction {
 
 // --- Seam: default capture destination (ADR 0049) ---------------------------
 //
-// Quick-add is CORE chrome (its own overlay + hotkey + FAB + Cmd+K action), but
+// Quick-add is CORE chrome (its own overlay + hotkey + header button + Cmd+K action), but
 // "capture defaults to Today" is a daily-plugin concept, and the clean-core rule
 // (ADR 0001) forbids core importing a plugin. So the default destination is
 // resolved through this seam. Core never imports `daily`; with no provider
@@ -733,6 +724,8 @@ export interface GlobalActionSpec extends Omit<
   "scope" | "run"
 > {
   menuLabel?: string;
+  /** More-only fallback when the desktop toolbar already exposes the action. */
+  mobileMenuLabel?: string;
   checked?: boolean;
   /** Gate a page action in both Cmd+K and the View menu. */
   available?(rootId: string | null): boolean;

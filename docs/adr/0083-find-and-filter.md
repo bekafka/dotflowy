@@ -4,6 +4,11 @@ status: accepted
 
 # Find goes somewhere, Filter stays put
 
+**Exact text amendment ([ADR 0102](./0102-exact-text-search.md)).** Decision 1's
+fuzzy matching for plain words now applies only to Close matches below the
+literal list, so Find's main list and Filter's matches agree. Decision 3's
+overflow handoff (Filter Home) is offered for plain words too.
+
 **One search box amendment ([ADR 0089](./0089-one-search-box.md)).** Find is
 now the only search box. Every query lists matches in this node and everywhere
 else together, under visible headings. Cmd+F opens Find on this node, and Show
@@ -45,13 +50,13 @@ their existing detents ([0066](./0066-narrow-screen-menu-drawers.md)).
    searches do not offer that overflow handoff: their typo-tolerant matches can
    differ from Filter's literal substring matches. Shift+Enter and Filter in
    place remain available for every query and apply it to the current route.
-4. Tag clicks continue adding terms to the local filter. Empty Filter uses the
-   Find + fixes design: a place-specific heading, plain-language explanation,
-   primary Find everywhere action, and a short recovery list. Find opens with the
+4. Tag clicks continue adding terms to the local filter. Empty Filter shows a
+   place-specific heading and only suggests changes that reveal matches. The
+   primary action is Edit search at Home or Find everywhere inside a node. Find opens with the
    query prefilled without changing the view first. Show completed appears only
    when enabling the existing setting reveals matches. Up to two Remove term
    suggestions rank by positive result count, excluding OR and adjacent operands.
-   Clear filter always finishes the list. Counts use the same scoped view-filter
+   Clear filter sits beside the primary action. Counts use the same scoped view-filter
    path, hide rules, and mirror behavior as the outline, only while empty.
 5. Selecting a saved query in Find fills the palette without navigating.
    Shift+Enter applies it locally. Selecting one from the filter popover still

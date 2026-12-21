@@ -22,14 +22,19 @@ a separate, themed native-height drag strip. Narrow windows keep their existing
 mobile toolbar and dock, rather than squeezing touch targets into the native
 row ([ADR 0076](./0076-mobile-navigation-dock.md)). The editor remains a
 screen-height shell with its own scroller ([ADR 0077](./0077-screen-height-editor-shell.md)).
-Writing still fades the app's navigation without changing its geometry
+Full-window presentations cover that header. Reserve the native drag strip
+above the presentation toolbar so Exit stays clear of window controls on
+either side. Writing still fades the app's navigation without changing its geometry
 ([ADR 0078](./0078-writing-chrome.md)); native controls are unaffected.
 
 Use existing `--background` and foreground tokens. The cached startup theme and
 live `theme-color` synchronization already follow presets, custom themes and
 Light/Dark/System ([ADR 0082](./0082-color-themes.md)). No theme preference,
-JavaScript geometry controller, plugin seam or Node field is added. The static
-white manifest fallback remains; a zero-flash cold launch is not guaranteed.
+JavaScript geometry controller, plugin seam or Node field is added. The
+manifest `theme_color` and `background_color` are both dark for the Android
+navigation bar (ADR 0082). The page's `theme-color` tag overrides the manifest
+color in the title bar, so a light theme can still show a dark title bar for a
+moment before the page loads; a zero-flash cold launch is not guaranteed.
 
 The implementation was exercised in installed Chrome 156 on macOS 27.2,
 including native geometry, theme changes, System changes, narrow breadcrumbs,

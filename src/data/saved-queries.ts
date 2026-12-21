@@ -39,19 +39,19 @@ const savedQuerySchema = Schema.Struct({
   /** The raw `?q=` filter string. */
   query: Schema.String,
   /** Epoch ms at save time -- the newest-first sort key. */
-  createdAt: Schema.Number,
+  createdAt: Schema.Finite,
 });
 
 export type { SavedQueryRow };
 
 const KV = "saved-queries";
 
-export const savedQueriesCollection = createCollection(
+const savedQueriesCollection = createCollection(
   queryCollectionOptions({
     id: "saved-queries",
     queryKey: ["kv", KV],
     queryClient,
-    queryFn: () => kvFetch<SavedQueryRow>(KV),
+    queryFn: () => kvFetch(KV, savedQuerySchema),
     getKey: (row: SavedQueryRow) => row.id,
     schema: Schema.toStandardSchemaV1(savedQuerySchema),
     // Insert and update both upsert the whole row (tiny key->value items).
@@ -79,7 +79,7 @@ function liveRows(): SavedQueryRow[] {
 /** Save the current query, name defaulting to the query text (ADR 0048
  *  decision 3). No-op on an empty query or one already saved (idempotent, so a
  *  double-save can't create a duplicate). Returns the row id, or null. */
-export function saveQuery(query: string, name?: string): string | null {
+function saveQuery(query: string, name?: string): string | null {
   const q = normalizeQuery(query);
   if (!q) return null;
   const existing = findSavedQuery(liveRows(), q);
@@ -102,7 +102,7 @@ export function saveQuery(query: string, name?: string): string | null {
 }
 
 /** Remove every saved row matching this (trimmed) query -- the pin's unsave. */
-export function unsaveQuery(query: string): void {
+function unsaveQuery(query: string): void {
   const q = normalizeQuery(query);
   if (!q) return;
   for (const row of liveRows()) {

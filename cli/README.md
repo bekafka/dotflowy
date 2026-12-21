@@ -14,6 +14,17 @@ npm install --global dotflowy
 dotflowy --help
 ```
 
+### Update
+
+```sh
+npm install --global dotflowy@latest
+```
+
+`dotflowy upgrade` prints this command without installing anything. After a
+successful command, the CLI checks npm and shows an update notice at most once
+every 24 hours. Redirecting stdout or stderr, `--json`, and CI skip the check. Set
+`DOTFLOWY_NO_UPDATE_NOTIFIER=1` to turn it off.
+
 ### Install from this checkout
 
 From the repository root:
@@ -92,6 +103,7 @@ Browser authorization does not hold the lock.
 | CLI                                   | MCP tool                               |
 | ------------------------------------- | -------------------------------------- |
 | `outline [NODE_ID]`                   | `get_outline`                          |
+| `sources`                             | `list_sources`                         |
 | `search "query"`                      | `search_nodes`                         |
 | `add "text"`                          | `add_node`                             |
 | `subtree --input forest.json`         | `add_subtree`                          |
@@ -114,6 +126,8 @@ tools; `dotflowy tools TOOL_NAME` prints its description and complete input sche
 dotflowy today "Follow up with Alex" --task --time-zone America/Chicago
 dotflowy add "Project notes" --parent NODE_ID --kind paragraph
 dotflowy add "First step" --parent NODE_ID --kind numbered
+dotflowy sources --json
+dotflowy search 'from:"My Assistant"'
 dotflowy search 'is:todo -is:complete #dotflowy' --node NODE_ID --limit 100 --all --json
 dotflowy update NODE_ID --completed
 dotflowy update NODE_ID --no-completed --text "Revised text"
@@ -195,8 +209,12 @@ for triage and customer replies.
 
 Search uses DQL, the app filter's grammar. Spaces mean AND, `-` negates, uppercase
 `OR` joins adjacent terms, and quotes preserve phrases. Text is case-insensitive;
-tags are exact, case-sensitive, and do not inherit. Existing phrase searches must
+tags match whole names regardless of case and do not inherit. Existing phrase searches must
 include DQL quotes, for example `dotflowy search '"release notes"'`.
+`word:cat` matches whole words, `case:API` matches exact case, and `/^draft/` is a
+regular expression; quote the query in your shell, as in
+`dotflowy search '/\d{4}-\d{2}/'`. Plain words also match link domains, and
+`site:github.com` finds links to that site.
 Mirrors match source content; `is:mirror` tests the instance. Spoiler interiors
 cannot influence matching or appear in results.
 
@@ -221,6 +239,15 @@ Commands that create nodes (`add`, `subtree`, `today`, `mirror`, `mirror-today`,
 `import-opml`) send `sourceApp: "Dotflowy CLI"`, which the app shows as a
 terminal icon. An agent driving the CLI should name its own app with
 `--source-app "Claude Code"`. Raw `call` requires `sourceApp` in its arguments.
+
+For an Amp note, pass `--source-app Amp --source-url "$THREAD_URL"` only when
+Amp provides the exact `https://ampcode.com/threads/T-<uuid>` conversation URL.
+Omit the URL otherwise. The link stays separate from the note text and does
+not grant access to the conversation.
+
+For email saved by Muse, use `--source-app Muse --source-url "$GMAIL_THREAD_URL"` with the exact direct Gmail link. If you only have a message ID, use `--source-service Gmail` instead. Never guess a link. Search with `dotflowy search 'from:muse source:gmail has:source-link'` to find linked email notes.
+
+In `subtree --input forest.json`, a child's `sourceUrl` or `sourceService` replaces both inherited fields for its branch. Use `sourceUrl: null` alone to clear them. Mirrors use the original note's source.
 
 ## Safety and output
 

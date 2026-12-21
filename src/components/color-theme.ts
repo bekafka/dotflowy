@@ -24,6 +24,7 @@ import {
   useEditorFeatures,
 } from "../data/editor-features";
 import { peekMembership, useMembership } from "../data/membership";
+import { membershipPermissions } from "../data/permissions";
 import { hasWindow } from "../env";
 import { COLOR_THEME_KEY, CUSTOM_THEME_KEY } from "../lib/storage-keys";
 import { THEME_COLORS } from "../themes.generated";
@@ -42,6 +43,7 @@ export const COLOR_THEMES: readonly {
   { id: "default", label: "Dotflowy", swatch: ["#f9f9f9", "#171717"] },
   ...(
     [
+      ["mountain-lake", "Mountain Lake"],
       ["claude-ish", "Claude-ish"],
       ["catppuccin", "Catppuccin"],
       ["twitter-ish", "Twitter-ish"],
@@ -86,13 +88,8 @@ function savedTheme(): ColorThemeId {
 
 function effectiveSavedTheme(): ColorThemeId {
   const id = savedTheme();
-  const membership = peekMembership();
-  return membership.state === "ready" &&
-    membership.plan === "free" &&
-    id !== "default" &&
-    !(membership.legacyLeaf && id === "leaf")
-    ? "default"
-    : id;
+  const can = membershipPermissions(peekMembership());
+  return can && !can("theme.save", { theme: id }) ? "default" : id;
 }
 
 function read(): ColorThemeId {
@@ -155,7 +152,7 @@ function applyLocal(id: ColorThemeId) {
 }
 
 /** This device's last custom theme, so Custom reopens it (one slot). */
-export function lastCustomTheme(): ColorThemeId | null {
+function lastCustomTheme(): ColorThemeId | null {
   const cached = decodeCustomCache(localStorage.getItem(CUSTOM_THEME_KEY));
   return Option.isSome(cached) && isCustomThemeId(cached.value.id)
     ? cached.value.id
@@ -221,15 +218,11 @@ export function setColorTheme(id: ColorThemeId) {
   if (membership.state !== "ready") {
     draft = null;
     paint(read());
-    toast.error("Your plan isn't available yet. Try again in a moment.");
+    toast.error("Your plan isn’t available yet. Try again in a moment.");
     return;
   }
   draft = null;
-  if (
-    membership.plan === "free" &&
-    id !== "default" &&
-    !(membership.legacyLeaf && id === "leaf")
-  ) {
+  if (!membershipPermissions(membership)?.("theme.save", { theme: id })) {
     preview = id;
     paint(id);
     return;
@@ -250,7 +243,7 @@ export function setColorTheme(id: ColorThemeId) {
       // previous theme comes back here.
       if (!peekEditorFeatures().ready) applyLocal(previous);
       toast.error(
-        "Couldn't save your theme. Your previous theme was restored.",
+        "Couldn’t save your theme. Your previous theme was restored.",
       );
     })
     .finally(() => {

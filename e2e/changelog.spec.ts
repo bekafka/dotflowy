@@ -5,9 +5,9 @@ import { readFileSync } from "node:fs";
 import { openSeededOutline, seedOutline, STANDARD_TREE } from "./fixtures";
 
 /**
- * The changelog (ADR 0046): a "What's new" dialog reached from the App menu and
+ * The changelog (ADR 0046): a "What’s new" dialog reached from the App menu and
  * Cmd+K, with an unread signal (a dot on the avatar, plus emphasis on the
- * "What's new" item) driven by a synced cursor.
+ * "What’s new" item) driven by a synced cursor.
  *
  * The release array is BUILD-TIME data (`virtual:dotflowy-changelog`), so there
  * is no fixture to seed. `package.json`'s version IS the latest release — that
@@ -25,7 +25,7 @@ const LATEST: string = JSON.parse(
 const badge = (page: Page) => page.locator("[data-changelog-dot]");
 const dialog = (page: Page) => page.getByTestId("changelog-dialog");
 const whatsNewItem = (page: Page) =>
-  page.getByRole("menuitem", { name: "What's new" });
+  page.getByRole("menuitem", { name: "What’s new" });
 
 type Kv = Record<string, { key: string; value: unknown }[]>;
 
@@ -57,7 +57,9 @@ async function load(page: Page, kv?: Kv): Promise<string[]> {
           Schema.Struct({
             rows: Schema.Array(
               Schema.Struct({
-                value: Schema.Struct({ lastSeenVersion: Schema.String }),
+                value: Schema.Struct({
+                  lastSeenVersion: Schema.optional(Schema.String),
+                }),
               }),
             ),
           }),
@@ -139,30 +141,41 @@ test("release notes fit narrow screens and keep older releases reachable", async
   await expect(popup).toBeHidden();
 });
 
-test("a caught-up account shows no badge, and does not re-seed", async ({
+test("a stale tab leaves a newer cursor alone and saves cadence independently", async ({
   page,
 }) => {
-  const writes = await load(page, cursor(LATEST));
-
-  // Open + close the App menu so the header has demonstrably settled: "not
-  // rendered yet" must not masquerade as "correctly hidden".
+  const writes = await load(page, cursor("999.0.0"));
   await page.getByRole("button", { name: /Account and help/ }).click();
-  await expect(whatsNewItem(page)).toBeVisible();
-  await page.keyboard.press("Escape");
-
-  await expect(badge(page)).toHaveCount(0);
+  await whatsNewItem(page).click();
+  const preference = dialog(page).getByRole("combobox", { name: /Notify me/ });
+  await expect(preference).toHaveValue("daily");
+  await preference.selectOption("every");
+  await expect(preference).toBeEnabled();
+  await page.goto("/settings#account");
+  const group = page.getByRole("group", { name: "Update notifications" });
+  const every = group.getByRole("radio", { name: "Every update" });
+  await expect(every).toBeChecked();
+  await every.press("ArrowDown");
+  const important = group.getByRole("radio", { name: "Important only" });
+  await expect(important).toBeChecked();
+  await expect(important).toBeEnabled();
+  await expect(important).toBeFocused();
+  await openSeededOutline(page, { anchorId: "alpha" });
+  await page.getByRole("button", { name: /Account and help/ }).click();
+  await whatsNewItem(page).click();
+  await expect(preference).toHaveValue("off");
   expect(writes).toEqual([]);
-
-  await page.keyboard.press("ControlOrMeta+k");
-  await page.keyboard.type("changelog");
-  await page.keyboard.press("Enter");
-  await expect(dialog(page)).toBeVisible();
 });
 
-test("opening What's new clears the avatar's unread signal and advances the cursor", async ({
+test("opening What’s new clears the avatar's unread signal and advances the cursor", async ({
   page,
 }) => {
-  const writes = await load(page, cursor("0.1.0"));
+  const writes = await load(page, {
+    changelog: [
+      ...cursor("0.1.0").changelog,
+      { key: "cadence", value: { id: "cadence", cadence: "off" } },
+    ],
+  });
   const app = page.getByRole("button", { name: /Account and help/ });
   await expect(app.locator("[data-changelog-dot]")).toHaveCount(1);
   await expect(
@@ -173,11 +186,17 @@ test("opening What's new clears the avatar's unread signal and advances the curs
   expect(writes).toEqual([]);
 
   await app.click();
-  const unread = page.getByRole("menuitem", { name: /What's new/ });
+  const unread = page.getByRole("menuitem", { name: /What’s new/ });
   await expect(unread).toHaveAttribute("data-unseen");
   await expect(unread).toContainText(/\d+/);
+  const count = unread.getByText(/^\d+$/);
+  const ink = await count.evaluate((el) => getComputedStyle(el).color);
+  await unread.hover();
+  await expect(unread).toBeFocused();
+  await expect(count).toHaveCSS("color", ink);
   await unread.click();
   await expect(dialog(page)).toBeVisible();
+  await expect(dialog(page).getByRole("complementary")).toBeVisible();
 
   await expect.poll(() => writes).toEqual([LATEST]);
   await expect(badge(page)).toHaveCount(0);

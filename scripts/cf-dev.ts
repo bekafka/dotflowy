@@ -38,9 +38,13 @@ const log = (msg: string) => console.log(`\x1b[36m[cf:dev]\x1b[0m ${msg}`);
 async function build(): Promise<boolean> {
   const proc = Bun.spawn(["bun", "run", "build:cf"], {
     cwd: ROOT,
-    // An empty VITE_SENTRY_DSN outranks .env.production, so this production
-    // build never reports local errors to the production Sentry project.
-    env: { ...process.env, DOTFLOWY_CF_DEV: "true", VITE_SENTRY_DSN: "" },
+    // Local builds must not inherit telemetry from the shell or Vite env files.
+    env: {
+      ...process.env,
+      DOTFLOWY_CF_DEV: "true",
+      VITE_SENTRY_DSN: "",
+      VITE_DOTFLOWY_SENTRY_DSN: "",
+    },
     stdio: ["inherit", "inherit", "inherit"],
   });
   const code = await proc.exited;
@@ -62,7 +66,6 @@ if (!ok) {
 // 2. wrangler dev (Worker + per-user DO + serves dist/client live).
 log("starting wrangler dev on :8787");
 // Keep URL and Origin local instead of simulating the production custom domain.
-// `--var SENTRY_DSN:` blanks the committed DSN so the local Worker stays silent.
 const wrangler = Bun.spawn(
   [
     "bunx",
@@ -74,8 +77,6 @@ const wrangler = Bun.spawn(
     "localhost:8787",
     "--upstream-protocol",
     "http",
-    "--var",
-    "SENTRY_DSN:",
   ],
   {
     cwd: ROOT,

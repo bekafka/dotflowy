@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 
-import { CheckIcon, LoaderIcon } from "@/lib/icons";
-
-import { startCheckout } from "../data/membership";
+import proGear from "../../landing/public/gear-1.webp";
+import foundingGear from "../../landing/public/gear-2.webp";
+import { checkoutError, startCheckout } from "../data/membership";
 import { colorThemeLabel, useColorThemePreview } from "./color-theme";
 import {
   setMembershipOpener,
@@ -14,16 +14,116 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-import { Field, FieldGroup, FieldLabel } from "./ui/field";
-import { NativeSelect, NativeSelectOption } from "./ui/native-select";
+
+export function UpgradePlans({
+  busy,
+  onUpgrade,
+}: {
+  busy: boolean;
+  onUpgrade: typeof startCheckout;
+}) {
+  return (
+    <div className="grid gap-3 text-sm sm:grid-cols-2">
+      <section className="flex min-w-0 flex-col gap-3 rounded-2xl border border-primary/30 bg-primary/5 p-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <h4 className="text-lg font-semibold tracking-tight text-primary-ink">
+              Pro
+            </h4>
+            <p>
+              <strong className="text-2xl font-semibold tracking-tight">
+                $5
+              </strong>
+              /month or $48/year
+            </p>
+          </div>
+          <img
+            src={proGear}
+            alt=""
+            width={64}
+            height={64}
+            className="size-16 shrink-0 rounded-full bg-white object-contain p-1.5"
+          />
+        </div>
+        <p className="flex-1 text-pretty">
+          Get unlimited bullets and every theme. Work with your outline in
+          ChatGPT, other MCP apps, and the CLI. Connect Sandbar Stream and send
+          ideas or questions directly to Cam.
+        </p>
+        <p className="text-muted-foreground">
+          Save $12 a year with annual billing. Your plan renews monthly or
+          yearly until you cancel.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            className="min-h-11 flex-1"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void onUpgrade("unlimited", false)}
+          >
+            Choose monthly
+          </Button>
+          <Button
+            className="min-h-11 flex-1"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void onUpgrade("unlimited", true)}
+          >
+            Choose yearly
+          </Button>
+        </div>
+      </section>
+      <section className="flex min-w-0 flex-col gap-3 rounded-2xl border border-[var(--tag-yellow-fg)]/30 bg-[var(--tag-yellow)]/30 p-4">
+        <div className="flex items-center justify-between">
+          <div>
+            <h4 className="text-lg font-semibold tracking-tight text-[var(--tag-yellow-fg)]">
+              Founding
+            </h4>
+            <p>
+              <strong className="text-2xl font-semibold tracking-tight">
+                $99
+              </strong>{" "}
+              for 3 years
+            </p>
+          </div>
+          <img
+            src={foundingGear}
+            alt=""
+            width={64}
+            height={64}
+            className="size-16 shrink-0 rounded-full bg-white object-contain p-1.5"
+          />
+        </div>
+        <div className="flex flex-1 flex-col items-start gap-2">
+          <span className="rounded-full bg-[var(--tag-yellow)] px-2.5 py-1 text-xs font-medium text-[var(--tag-yellow-fg)]">
+            Limited to 50 members
+          </span>
+          <p>
+            Support Dotflowy early and get everything in Pro. You’ll save $45
+            compared with 3 years of annual Pro payments.
+          </p>
+        </div>
+        <p className="text-muted-foreground">
+          Renews after 3 years unless you cancel.
+        </p>
+        <Button
+          className="min-h-11 whitespace-normal"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void onUpgrade("founding", false)}
+        >
+          Become a founding member
+        </Button>
+      </section>
+    </div>
+  );
+}
 
 export function MembershipDialog() {
   const [reason, setReason] = useState<MembershipReason | null>(null);
-  const [choice, setChoice] = useState("yearly");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const preview = useColorThemePreview();
@@ -34,24 +134,16 @@ export function MembershipDialog() {
     });
     return () => setMembershipOpener(null);
   }, []);
-  async function checkout() {
+  const checkout: typeof startCheckout = async (plan, annual) => {
     setBusy(true);
     setError(null);
     try {
-      await startCheckout(
-        choice === "founding" ? "founding" : "unlimited",
-        choice === "yearly",
-      );
+      await startCheckout(plan, annual);
     } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "Couldn't start checkout. Please try again.",
-      );
-    } finally {
+      setError(cause instanceof Error ? cause.message : checkoutError);
       setBusy(false);
     }
-  }
+  };
   return (
     <Dialog
       open={reason !== null}
@@ -59,80 +151,42 @@ export function MembershipDialog() {
         if (!open && !busy) setReason(null);
       }}
     >
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>
+      <DialogContent
+        appearance="spacious"
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl"
+      >
+        <DialogHeader appearance="closable" className="gap-1">
+          <DialogTitle appearance="large">
             {reason === "themes"
               ? `Make ${preview ? colorThemeLabel(preview) : "Dotflowy"} yours`
               : reason === "connections"
                 ? "Connect your apps to Dotflowy"
-                : "Become a Dotflowy member"}
+                : "Dotflowy plans"}
           </DialogTitle>
           <DialogDescription>
-            More room for your thoughts, and support for what comes next.
+            Free includes 10,000 bullets. You can always read, edit and export.
           </DialogDescription>
         </DialogHeader>
-        <ul className="flex flex-col gap-2">
-          {[
-            "Every theme, on every device",
-            "Connect Claude, Cursor, VS Code, ChatGPT, the CLI, and Sandbar Stream",
-            "No 10,000-node limit",
-            "Send ideas and feedback straight to Cam",
-          ].map((benefit) => (
-            <li key={benefit} className="flex items-start gap-2">
-              <CheckIcon className="mt-0.5 size-4 shrink-0 text-primary-ink" />
-              {benefit}
-            </li>
-          ))}
-        </ul>
         <ProTrialOffer />
-        <FieldGroup>
-          <Field>
-            <FieldLabel htmlFor="membership-plan">Choose your plan</FieldLabel>
-            <NativeSelect
-              id="membership-plan"
-              value={choice}
-              disabled={busy}
-              onChange={(event) => setChoice(event.target.value)}
-            >
-              <NativeSelectOption value="monthly">
-                Pro · $5 / month
-              </NativeSelectOption>
-              <NativeSelectOption value="yearly">
-                Pro · $48 / year
-              </NativeSelectOption>
-              <NativeSelectOption value="founding">
-                Founding · $99 / 3 years
-              </NativeSelectOption>
-            </NativeSelect>
-          </Field>
-        </FieldGroup>
-        <p className="text-sm text-muted-foreground">
-          {choice === "founding"
-            ? "Limited to 50 seats. Renews after 3 years unless you cancel."
-            : choice === "yearly"
-              ? "$48 billed yearly. Renews each year unless you cancel."
-              : "$5 billed monthly. Renews each month unless you cancel."}{" "}
-          Cancel anytime in Settings.
-        </p>
+        <UpgradePlans busy={busy} onUpgrade={checkout} />
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
         )}
-        <DialogFooter>
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-muted-foreground">
+            Review your plan in Stripe. Cancel anytime in Settings.
+          </p>
           <Button
             variant="ghost"
+
             disabled={busy}
             onClick={() => setReason(null)}
           >
             Not now
           </Button>
-          <Button disabled={busy} onClick={() => void checkout()}>
-            {busy && <LoaderIcon className="animate-spin" />}
-            Continue to checkout
-          </Button>
-        </DialogFooter>
+        </div>
       </DialogContent>
     </Dialog>
   );

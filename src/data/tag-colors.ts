@@ -68,12 +68,12 @@ export type TagColorRow = Schema.Schema.Type<typeof tagColorSchema>;
 
 const KV = "tag-colors";
 
-export const tagColorsCollection = createCollection(
+const tagColorsCollection = createCollection(
   queryCollectionOptions({
     id: "tag-colors",
     queryKey: ["kv", KV],
     queryClient,
-    queryFn: () => kvFetch<TagColorRow>(KV),
+    queryFn: () => kvFetch(KV, tagColorSchema),
     getKey: (row: TagColorRow) => row.tag,
     schema: Schema.toStandardSchemaV1(tagColorSchema),
     // Insert and update both upsert the whole row (tiny key->value items).

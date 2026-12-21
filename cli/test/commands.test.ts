@@ -13,20 +13,18 @@ const parsed = async (args: string[]) => {
   return value;
 };
 
-test("Node executable version matches the distributable package", async () => {
-  const child = Bun.spawn(
+test("Node executable version matches the distributable package", () => {
+  const child = Bun.spawnSync(
     [
       "node",
       fileURLToPath(new URL("../dist/main.js", import.meta.url)),
       "--version",
     ],
-    { stdout: "pipe", stderr: "pipe" },
+    { stdout: "pipe", stderr: "pipe", timeout: 5_000 },
   );
-  expect(await child.exited).toBe(0);
-  expect((await new Response(child.stdout).text()).trim()).toBe(
-    `dotflowy v${manifest.version}`,
-  );
-  expect(await new Response(child.stderr).text()).toBe("");
+  expect(child.exitCode).toBe(0);
+  expect(child.stdout.toString().trim()).toBe(`dotflowy v${manifest.version}`);
+  expect(child.stderr.toString()).toBe("");
 });
 
 test("I/O errors expose safe operation codes without native messages", async () => {
@@ -182,7 +180,36 @@ test("friendly today uses local time; raw call preserves UTC defaults", async ()
 
 test("friendly writes name the CLI as their source app unless told otherwise", async () => {
   const add = await parsed(["add", "hi", "--source-app", "Claude Code"]);
+  expect(
+    mergeInput(
+      await parsed([
+        "add",
+        "mail",
+        "--source-app",
+        "Muse",
+        "--source-service",
+        "Gmail",
+      ]),
+      {},
+      "UTC",
+    ),
+  ).toMatchObject({ sourceApp: "Muse", sourceService: "Gmail" });
   expect(mergeInput(add, {}, "UTC").sourceApp).toBe("Claude Code");
+  const sourceUrl =
+    "https://ampcode.com/threads/T-12345678-1234-4321-8765-123456789abc";
+  const linked = await parsed([
+    "add",
+    "hi",
+    "--source-app",
+    "Amp",
+    "--source-url",
+    sourceUrl,
+  ]);
+  expect(mergeInput(linked, {}, "UTC")).toMatchObject({
+    sourceApp: "Amp",
+    sourceUrl,
+    text: "hi",
+  });
   expect(
     mergeInput(await parsed(["add", "hi"]), { sourceApp: "Cursor" }, "UTC")
       .sourceApp,

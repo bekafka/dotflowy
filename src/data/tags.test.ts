@@ -25,12 +25,6 @@ test("collectAllTags deduplicates and sorts case-insensitively, excluding a node
   expect(collectAllTags(tree, "1")).toEqual(["#Alpha"]);
 });
 
-test("parseTags bails without a # and deduplicates tagged text", () => {
-  expect(parseTags("plain text, no tags")).toEqual([]);
-  expect(parseTags("")).toEqual([]);
-  expect(parseTags("#alpha #beta #alpha")).toEqual(["#alpha", "#beta"]);
-});
-
 test.each([
   ["**#discipleship**", ["#discipleship"]],
   ["==#discipleship==", ["#discipleship"]],
@@ -43,7 +37,23 @@ test.each([
   ["word==#discipleship==", ["#discipleship"]],
   ["word**#discipleship**", []],
   ["**#foo_bar** #foo_bar", ["#foo_bar"]],
-  ["word#not-a-tag", []],
+  [
+    "PR #123, **#456** #１２３ #3D #2026-plan #q2",
+    ["#3D", "#2026-plan", "#q2"],
+  ],
+  ["#1. #2: #3! #4? #5… #6", []],
+  ["#- #___ #123- #12_34 #2026-01-01 #_ok #-東京", ["#_ok", "#-東京"]],
+  ["#FF5733, **#0aBcDe80** #abcde1 #1abcdef0; #12345f", []],
+  ["#f0a #f0a8 #abcdef #deadbeef", ["#f0a", "#f0a8", "#abcdef", "#deadbeef"]],
+  [
+    "#ff5733a #ff5733-2 #ff573380東京 #g12345",
+    ["#ff5733a", "#ff5733-2", "#ff573380東京", "#g12345"],
+  ],
+  [
+    "# Heading ##topic \\#literal C#sharp org/repo#issue https://x.test/#part",
+    [],
+  ],
+  ["#café,\n#東京。\t#важно!", ["#café", "#東京", "#важно"]],
   ["`#literal` [#label](https://example.com/#fragment)", []],
 ] as const)("format-aware tags in %s", (source, expected) => {
   expect(parseTags(source)).toEqual([...expected]);

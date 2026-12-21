@@ -17,6 +17,7 @@ bun run cf:dev             # build + wrangler dev
 
 # ship it
 wrangler secret put BETTER_AUTH_SECRET   # once: the auth signing secret
+wrangler secret put SENTRY_DSN           # optional: your own Sentry project
 bun run db:migrate:remote  # before the first deploy
 bun run deploy             # build + wrangler deploy
 ```
@@ -39,15 +40,15 @@ existing install can retain an older image. No service worker is involved.
 
 ## Automatic production deployment
 
-The **App Release and Deploy** workflow runs on every push to `main`. Merging
-approves the app release and production deployment. It selects current `main`,
-runs the same quality checks as CI, then:
+The **App Release and Deploy** workflow runs on every push to `main`. A direct
+push or merge approves automatic release. The workflow selects current `main`,
+runs CI including the full browser suite, checks source changesets, then:
 
 1. Runs `bun scripts/release.ts --ci`. Nonempty app changesets produce a version,
    archived changelog, release commit, and annotated tag. No news means no bump.
 2. Typechecks the landing site and builds both sites before publishing anything.
 3. Pushes only the prepared commit to `release-candidate/<run-id>-<attempt>` and
-   dispatches `CLI` against that branch. Waits up to 45 minutes for all seven real
+   dispatches `CLI` against that branch. Waits up to 45 minutes for all five real
    jobs to succeed on that SHA in the identified run attempt. No-news deploys
    validate the selected main commit the same way.
 4. Confirms main has not advanced, pushes the identical release commit and tag
@@ -60,8 +61,15 @@ runs the same quality checks as CI, then:
 
 Only one production workflow runs at a time. It finishes the active deployment;
 intermediate waiting runs can be replaced by the newest run. The next run selects
-current `main` and releases all pending app changesets together. The CLI's npm
-release workflow remains independent.
+current `main` and releases all pending app changesets together.
+
+Reserve `deploy/validated-source` for the deployment workflow. It tracks the
+last candidate promoted with the release tag, not the last healthy deployment.
+Only an absent branch starts from `18c71c5a` (the last release before this gate).
+Do not move or delete it: a writer could skip changes or replay old releases.
+If a batch lacks a root or packaged CLI fragment, add the missing fragment on
+`main` and let the next run check the whole range. For retries start a fresh
+workflow on `main`; older workflow definitions can lack this check.
 
 ### GitHub configuration
 
@@ -81,11 +89,11 @@ validation. Pushes do not recursively trigger workflows; the validation dispatch
 is explicit. Validation has read-only repository permissions, no persisted Git
 credentials, and no release secrets, npm environment, or OIDC permission.
 
-The seven required CLI checks must be earned on the generated SHA, not its
-parent. Configure main protection only after the hosted protocol is verified,
-following [ADR 0073](./adr/0073-exact-sha-checked-app-release-candidates.md).
+The five required CLI checks must be earned on the generated SHA, not its
+parent. Requiring those results before accepting a source push would prevent
+direct shipping. See [ADR 0073](./adr/0073-exact-sha-checked-app-release-candidates.md).
 PR-required protection needs a different release approval flow. Never add a
-bypass or force push. Runtime secrets such as `BETTER_AUTH_SECRET` stay in
+bypass or force push. Runtime secrets such as `BETTER_AUTH_SECRET` and `SENTRY_DSN` stay in
 Cloudflare; deployment authentication is unchanged.
 
 The token template grants account-level Worker access, not access limited to
@@ -122,12 +130,16 @@ adds `operation=api.request` and `route=mcp` (both MCP aliases) or `route=api`.
 These fixed categories identify the request boundary, not the failing database
 operation. Shared request/body/credential scrubbing remains enabled.
 
-The committed browser DSN initializes only on `https://app.dotflowy.com`.
-Self-hosted and preview builds must set `VITE_SENTRY_DSN` to their own DSN to
-enable browser reporting, or leave it empty to disable it. Worker/DO reporting
-still uses `SENTRY_DSN`; configure that separately for your deployment. This
-browser guard does not stop older deployed builds from sending events and does
-not change Sentry's external inbound filters.
+Browser reporting is off by default. The official deploy workflow reads the
+`VITE_DOTFLOWY_SENTRY_DSN` GitHub Actions repository variable during **Build app**.
+That public DSN only initializes on `https://app.dotflowy.com`. Without the
+variable, the official build skips browser reporting. Self-hosted builds can
+opt in by setting `VITE_SENTRY_DSN` to their own DSN at build time. Never put
+an auth token in a `VITE_` variable: browsers can read it. Worker/DO reporting
+reads the `SENTRY_DSN` Worker secret, which the repository does not commit, so
+a deployment reports server errors only after its owner runs
+`wrangler secret put SENTRY_DSN`. Neither guard stops builds deployed before it
+from sending events, and neither changes Sentry's external inbound filters.
 
 Sentry documents [90-day idle retention for Debug ID artifacts](https://docs.sentry.io/platforms/javascript/sourcemaps/troubleshooting_js/debug-ids/#retention-policy),
 renewed by event processing, not indefinite retention. An upload log is evidence
@@ -161,7 +173,7 @@ PR-style concurrency cancellation.
 
 Failed, missing, skipped, cancelled, or timed-out candidate checks stop before
 promotion, with an error naming the run and attempt. The one exception: if every
-unsuccessful job was cancelled before a hosted runner acquired it, such as macOS
+unsuccessful job was cancelled before a hosted runner acquired it, such as a runner pool
 at capacity, the workflow reruns that same validation run, up to attempt 3,
 within the 45-minute deadline. A test that started is never retried. The workflow summary records the candidate SHA, captured base, and
 validation run ID. Inspect that run rather than looking for any green check on

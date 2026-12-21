@@ -39,6 +39,11 @@ import type { Node } from "./wire";
 import { AmpFeedbackConfig } from "../src/data/amp-feedback";
 import { CustomThemeId } from "../src/data/custom-theme";
 import {
+  permissionsFor,
+  scopePermissionsFor,
+  type ScopeCan,
+} from "../src/data/permissions";
+import {
   pendingAnnounceEmails,
   sendAnnouncements,
   type AnnounceBatchResult,
@@ -60,12 +65,12 @@ import {
   handleShareLaunch,
 } from "./capture";
 import { authenticateCaptureKey } from "./capture-keys";
+import { handleWebhookCapture } from "./capture-webhooks";
 import { lookupEmbedE } from "./embeds";
 import { handleFeedbackRequest, handleFeedbackInboxRequest } from "./feedback";
 import { withFramePolicy } from "./frame-policy";
 import {
   OWNER_DO_ID,
-  isAdminSession,
   isPlausibleEmail,
   isSignupOpen,
   normalizeEmail,
@@ -73,11 +78,19 @@ import {
 } from "./identity";
 import { handleMcp, mcpCorsPreflight } from "./mcp";
 import { handleMcpConnections, readMcpConsent } from "./mcp-oauth";
+import { chatgptPath, mcpPaths } from "./mcp-paths";
 import { handleMcpAuthRequest } from "./mcp-provider";
-import { acknowledgeWelcome, canSaveTheme, readMembership } from "./membership";
+import { acknowledgeWelcome, readMembership } from "./membership";
 import { legacyNumberedNode } from "./numbered-compat";
 import { UserOutlineDO as BaseUserOutlineDO } from "./outline-do";
-import { FREE_NODE_LIMIT, getPlan, nodeLimitForPlan } from "./plan";
+import { embedSession, issueTicket, redeemTicket } from "./outline-embed";
+import {
+  FREE_NODE_LIMIT,
+  getPlan,
+  getPrincipal,
+  nodeLimitForPlan,
+  sessionRole,
+} from "./plan";
 import { handleRewards } from "./pro-reward";
 import { trialCheckout } from "./pro-trial";
 import {
@@ -87,7 +100,6 @@ import {
 } from "./reconnect-notice";
 import { resolveRestorePoint } from "./restore";
 import { workerSentryOptions } from "./sentry";
-import { handleStreamCapture } from "./stream";
 import { isHttpUrlString, rateLimitedTitleE, unfurlTitleE } from "./unfurl";
 import { unfurlTextE } from "./unfurl-text";
 import {
@@ -120,9 +132,9 @@ export { ShardDO } from "./retained-shard";
 
 interface Env extends AuthEnv {
   RECONNECT_NOTICE_TOKEN?: string;
-  /** Public Sentry DSN (a wrangler.jsonc var, not a secret; it ships in the
-   *  client bundle too). Unset => error monitoring is dormant. See worker/
-   *  sentry.ts (ticket #227, decided in #156). */
+  /** Sentry DSN (a Worker secret, kept out of wrangler.jsonc so forks stay
+   *  silent). Unset => error monitoring is dormant. See worker/sentry.ts
+   *  (ticket #227, decided in #156). */
   SENTRY_DSN?: string;
   DB: D1Database;
   ASSETS: Fetcher;
@@ -293,7 +305,7 @@ class RouteNotFound extends Data.TaggedError("RouteNotFound")<{
  */
 class NodeLimitExceeded extends Data.TaggedError("NodeLimitExceeded")<{}> {}
 
-/** A history replay was planned against an older authoritative sequence. */
+/** The edit would overwrite a newer outline state. */
 class StaleOutlineWrite extends Data.TaggedError("StaleOutlineWrite")<{}> {}
 
 /** An ordinary write would change owner-locked content. */
@@ -439,6 +451,7 @@ function handleNodes(
   stub: DurableObjectStub<UserOutlineDO>,
   env: Env,
   billingUserId: string,
+  scope: ScopeCan,
 ): Effect.Effect<
   Response,
   | BadRequest
@@ -456,10 +469,8 @@ function handleNodes(
         return json(supportsNumbered ? nodes : nodes.map(legacyNumberedNode));
       }
       case "POST": {
-        const { ops, nodes, clientId, expectedSeq } = yield* decodeBody(
-          request,
-          NodesPostBody,
-        );
+        const { ops, nodes, clientId, expectedSeq, baseSeq, batchId } =
+          yield* decodeBody(request, NodesPostBody);
         // Atomic-batch path: a single structural mutation arrives as a list of
         // ops and persists as ONE DO frame (one seq, one broadcast). Reply with
         // that seq so the client can hold its optimistic overlay until the frame
@@ -494,8 +505,10 @@ function handleNodes(
                 limit,
                 clientId,
                 expectedSeq,
-                true,
+                scope("outline.lock"),
                 supportsNumbered,
+                baseSeq,
+                batchId,
               ) as Promise<number | null | "stale" | "locked" | "upgrade">,
           );
           if (seq === "upgrade")
@@ -531,7 +544,7 @@ function handleNodes(
         return json({ ok: true });
       }
       case "PATCH": {
-        const { updates, clientId } = yield* decodeBody(
+        const { updates, clientId, receipt } = yield* decodeBody(
           request,
           NodesPatchBody,
         );
@@ -541,10 +554,12 @@ function handleNodes(
             stub.patchNodes(
               updates,
               clientId,
-              true,
+              scope("outline.lock"),
               supportsNumbered,
-            ) as Promise<number | "locked" | "upgrade">,
+              receipt,
+            ) as Promise<number | "locked" | "upgrade" | "stale">,
         );
+        if (seq === "stale") return yield* Effect.fail(new StaleOutlineWrite());
         if (seq === "upgrade")
           return yield* Effect.fail(new ClientUpgradeRequired());
         if (seq === "locked") return yield* Effect.fail(new NodeLocked());
@@ -631,8 +646,10 @@ function handleKv(
               )(row.value),
           );
           if (themeRows.length) {
-            const plan = yield* Effect.promise(() =>
-              getPlan(billingUserId, env),
+            const can = permissionsFor(
+              yield* Effect.promise(() =>
+                getPrincipal(billingUserId, env, "session"),
+              ),
             );
             for (const row of themeRows) {
               if (row.key !== "appearance:color-theme")
@@ -644,7 +661,7 @@ function handleKv(
                   () => new BadRequest({ reason: "invalid theme preference" }),
                 ),
               );
-              if (!canSaveTheme(billingUserId, plan, value.theme)) {
+              if (!can("theme.save", { theme: value.theme })) {
                 return json(
                   {
                     error: "paid_theme",
@@ -669,6 +686,62 @@ function handleKv(
       default:
         return json({ error: "method not allowed" }, 405);
     }
+  });
+}
+
+/** Link title unfurl (ADR 0016): fetch a pasted URL's <title> server-side so a
+ *  bare-url link can upgrade its label. The ONLY 400 is a missing or
+ *  non-http(s) `url` param; every other "no title" reason (blocked target,
+ *  non-HTML, unreachable, timeout) is a 200 `{title:null}` from unfurlTitleE.
+ *  Per-user rate-limited (the fetch is an authenticated SSRF surface). Shared
+ *  by the browser session and the ChatGPT frame (ADR 0101). */
+function handleUnfurl(
+  url: URL,
+  env: Env,
+  userId: string,
+): Effect.Effect<Response, BadRequest> {
+  return Effect.gen(function* () {
+    const target = url.searchParams.get("url");
+    if (!target || !isHttpUrlString(target)) {
+      return yield* Effect.fail(
+        new BadRequest({ reason: "missing or non-http(s) url param" }),
+      );
+    }
+    const { success } = yield* Effect.promise(() =>
+      env.UNFURL_LIMIT.limit({ key: userId }),
+    );
+    if (!success) return json({ error: "rate limited" }, 429);
+    const refresh = url.searchParams.get("refresh") === "1";
+    return json({ title: yield* unfurlTitleE(target, refresh) });
+  });
+}
+
+/** Rich embed lookup, only after the user opted into external embeds. Shared
+ *  by the browser session and the ChatGPT frame (ADR 0101). */
+function handleEmbedLookup(
+  request: Request,
+  url: URL,
+  stub: DurableObjectStub<UserOutlineDO>,
+  env: Env,
+  userId: string,
+): Effect.Effect<Response> {
+  return Effect.gen(function* () {
+    if (request.method !== "GET")
+      return json({ error: "method not allowed" }, 405);
+    const target = url.searchParams.get("url");
+    if (!target) return json({ embed: null });
+    const preferencesResult = Schema.decodeUnknownOption(
+      Schema.Array(Schema.Unknown),
+    )(yield* Effect.promise(() => stub.getKv("account-prefs")));
+    const preferences =
+      preferencesResult._tag === "Some" ? preferencesResult.value : [];
+    const enabled = preferences.some(Schema.is(ExternalEmbedsPreference));
+    if (!enabled) return json({ embed: null });
+    const { success } = yield* Effect.promise(() =>
+      env.UNFURL_LIMIT.limit({ key: userId }),
+    );
+    if (!success) return json({ error: "rate limited" }, 429);
+    return json({ embed: yield* lookupEmbedE(target) });
   });
 }
 
@@ -876,6 +949,90 @@ function handleApiRequest(
   | ClientUpgradeRequired
 > {
   return Effect.gen(function* () {
+    // Separate ingress: a frame never falls back to a browser account.
+    if (url.pathname.startsWith("/api/embed/")) {
+      const match =
+        /^\/api\/embed\/([a-f0-9-]{36})\/(redeem|status|sync|nodes|kv|unfurl|embeds|daily\/week-start)$/.exec(
+          url.pathname,
+        );
+      if (!match) return json({ error: "not found" }, 404);
+      const [, frame, action] = match;
+      const origin = request.headers.get("origin");
+      if (
+        origin !== url.origin &&
+        (origin || request.method !== "GET" || action === "sync")
+      )
+        return json({ error: "invalid origin" }, 403);
+      if (action === "redeem") {
+        if (request.method !== "POST")
+          return json({ error: "expected POST" }, 405);
+        const { ticket } = yield* decodeBody(
+          request,
+          Schema.Struct({ ticket: Schema.String.check(Schema.isUUID()) }),
+        );
+        return yield* Effect.promise(() =>
+          redeemTicket(env.DB, ticket, frame!),
+        );
+      }
+      const session = yield* Effect.promise(() =>
+        embedSession(env.DB, request, frame!),
+      );
+      if (!session) return json({ error: "expired" }, 401);
+      const scope = session.writable ? "write" : "read";
+      const can = permissionsFor(
+        yield* Effect.promise(() => getPrincipal(session.userId, env, scope)),
+      );
+      if (
+        !can("agent.use") ||
+        (request.method !== "GET" && !can("outline.write"))
+      )
+        return json({ error: "forbidden" }, 403);
+      const { expires } = session;
+      // Time left, not a timestamp, so the frame's clock cannot skew renewal.
+      if (action === "status")
+        return json(
+          { ttl: expires - Date.now(), writable: can("outline.write") },
+          200,
+          {
+            "cache-control": "no-store",
+          },
+        );
+      const id = resolveUserId(session.userId, env);
+      if (action === "unfurl") return yield* handleUnfurl(url, env, id);
+      const stub = env.USER_OUTLINE.get(env.USER_OUTLINE.idFromName(id));
+      if (id === OWNER_DO_ID && request.method === "GET")
+        yield* ensureSeededE(stub, env);
+      if (action === "embeds")
+        return yield* handleEmbedLookup(request, url, stub, env, id);
+      if (action === "daily/week-start")
+        return yield* handleWeekStart(request, stub, env, session.userId);
+      if (action === "sync") {
+        if (request.headers.get("upgrade") !== "websocket")
+          return yield* new UpgradeRequired();
+        // Bound revocation lag without querying D1 on every broadcast. An
+        // active frame resumes through the normal authenticated reconnect.
+        const lease = Math.min(expires, Date.now() + 60_000);
+        const upgrade = new Request(
+          `${url.origin}/embed-sync?expires=${lease}`,
+          { headers: { Upgrade: "websocket" } },
+        );
+        return yield* Effect.promise(() => stub.fetch(upgrade));
+      }
+      if (action === "nodes")
+        return yield* handleNodes(
+          request,
+          stub,
+          env,
+          session.userId,
+          scopePermissionsFor(scope),
+        );
+      // The editor's own collections, as in the app: its header and view menu
+      // read release state and toggle preferences.
+      const collection = url.searchParams.get("collection");
+      if (!collection || !KV_COLLECTIONS.has(collection))
+        return json({ error: "unavailable collection" }, 403);
+      return yield* handleKv(request, stub, collection, env, session.userId);
+    }
     // executionCtx lets auth ride transactional-email sends on waitUntil
     // (worker/auth.ts sendResetPassword) instead of blocking the response.
     const auth = authFor(env, url.origin, executionCtx);
@@ -932,7 +1089,8 @@ function handleApiRequest(
         : yield* Effect.promise(() =>
             auth.api.getSession({ headers: request.headers }),
           );
-      if (!bearerAuthorized && !isAdminSession(session, env)) {
+      const can = sessionRole(session, env);
+      if (!bearerAuthorized && !can?.("admin.access")) {
         return yield* Effect.fail(new RouteNotFound({ path: url.pathname }));
       }
       if (request.method !== "POST") {
@@ -960,7 +1118,8 @@ function handleApiRequest(
       const session = yield* Effect.promise(() =>
         auth.api.getSession({ headers: request.headers }),
       );
-      if (!isAdminSession(session, env)) {
+      const can = sessionRole(session, env);
+      if (!can?.("admin.access")) {
         return yield* Effect.fail(new RouteNotFound({ path: url.pathname }));
       }
       if (request.method !== "POST") {
@@ -981,7 +1140,8 @@ function handleApiRequest(
       const session = yield* Effect.promise(() =>
         auth.api.getSession({ headers: request.headers }),
       );
-      if (!isAdminSession(session, env)) {
+      const can = sessionRole(session, env);
+      if (!can?.("admin.access")) {
         return yield* Effect.fail(new RouteNotFound({ path: url.pathname }));
       }
       if (request.method !== "POST") {
@@ -1017,7 +1177,8 @@ function handleApiRequest(
       const session = yield* Effect.promise(() =>
         auth.api.getSession({ headers: request.headers }),
       );
-      if (!isAdminSession(session, env)) {
+      const can = sessionRole(session, env);
+      if (!can?.("admin.access")) {
         return yield* Effect.fail(new RouteNotFound({ path: url.pathname }));
       }
       if (request.method !== "GET") {
@@ -1061,7 +1222,8 @@ function handleApiRequest(
       const session = yield* Effect.promise(() =>
         auth.api.getSession({ headers: request.headers }),
       );
-      if (!isAdminSession(session, env)) {
+      const can = sessionRole(session, env);
+      if (!can?.("admin.access")) {
         return yield* Effect.fail(new RouteNotFound({ path: url.pathname }));
       }
       if (request.method !== "POST") {
@@ -1111,7 +1273,7 @@ function handleApiRequest(
 
     // OAuth and personal API keys share the same MCP transport and plan gate.
     // Neither grants browser-session access. Capture-only keys cannot use MCP.
-    if (url.pathname === "/mcp" || url.pathname === "/api/mcp") {
+    if (mcpPaths.includes(url.pathname)) {
       if (request.method === "OPTIONS") return mcpCorsPreflight();
       const authorization = request.headers.get("authorization");
       const isApiKey = /^Bearer (?:dfc|dfk)_/i.test(authorization ?? "");
@@ -1135,7 +1297,9 @@ function handleApiRequest(
           JSON.stringify({
             error: "unauthorized",
             error_description:
-              "Remove the Dotflowy connector in your AI app's settings and add it again with https://app.dotflowy.com/mcp. For the CLI, run `dotflowy login`.",
+              url.pathname === chatgptPath
+                ? "Reconnect Dotflowy in ChatGPT."
+                : "Remove the Dotflowy connector in your AI app's settings and add it again with https://app.dotflowy.com/mcp. For the CLI, run `dotflowy login`.",
           }),
           {
             status: 401,
@@ -1148,19 +1312,28 @@ function handleApiRequest(
           },
         );
       }
-      // MCP (agent access) is a paid capability (#152/#170). Resolve the plan
-      // from the token's `userId` — the Better Auth id the subscription table is
-      // keyed on (never the resolved DO id, which collapses the owner to
-      // 'default'). A free token gets a clean in-protocol error on tool calls
-      // (handleMcp), not a 500. An operator comps themselves with a manual
-      // subscription row (getPlan treats it as paid).
-      const mcpPlan = yield* Effect.promise(() => getPlan(token.userId, env));
       // Token ownership gives the real account. Re-read server-owned identity
       // for current admin policy, including the legacy email fallback.
       const mcpUser = yield* Effect.promise(() =>
         env.DB.prepare('SELECT id, email FROM "user" WHERE id = ?')
           .bind(token.userId)
           .first<{ id: string; email: string }>(),
+      );
+      // MCP (agent access) is a paid capability (#152/#170). Resolve the plan
+      // from the token's `userId`, the Better Auth id the subscription table is
+      // keyed on (never the resolved DO id, which collapses the owner to
+      // 'default'). A free token gets a clean in-protocol error on tool calls
+      // (handleMcp), not a 500. An operator comps themselves with a manual
+      // subscription row (getPlan treats it as paid).
+      const mcpCan = permissionsFor(
+        yield* Effect.promise(() =>
+          getPrincipal(
+            token.userId,
+            env,
+            apiKey?.permission === "read" ? "read" : "write",
+            mcpUser ? { user: mcpUser } : null,
+          ),
+        ),
       );
       const outlineId = resolveUserId(token.userId, env);
       const classicStub = env.USER_OUTLINE.get(
@@ -1176,10 +1349,18 @@ function handleApiRequest(
       return yield* handleMcp(
         request,
         classicStub,
-        mcpPlan !== "free",
+        mcpCan,
         agentTextWrites(classicStub, outlineId, env, executionCtx),
-        apiKey?.permission === "read" ? "read" : "write",
-        { env, session: mcpUser ? { user: mcpUser } : null, executionCtx },
+        {
+          env,
+          session: mcpUser ? { user: mcpUser } : null,
+          executionCtx,
+          ...(!apiKey &&
+            authorization && {
+              issueTicket: () =>
+                issueTicket(env.DB, authorization, mcpCan("outline.write")),
+            }),
+        },
       );
     }
 
@@ -1190,12 +1371,16 @@ function handleApiRequest(
     }
 
     if (url.pathname.startsWith("/api/integrations/sandbar-stream/")) {
-      return yield* handleStreamCapture(
-        request,
-        env,
-        executionCtx,
-        url.pathname.slice("/api/integrations/sandbar-stream/".length),
-      );
+      return yield* handleWebhookCapture(request, env, executionCtx, {
+        source: "sandbar-stream",
+        id: url.pathname.slice("/api/integrations/sandbar-stream/".length),
+      });
+    }
+    if (url.pathname === "/api/integrations/voicenotes") {
+      return yield* handleWebhookCapture(request, env, executionCtx, {
+        source: "voicenotes",
+        token: url.searchParams.get("token"),
+      });
     }
 
     const session = yield* Effect.promise(() =>
@@ -1241,7 +1426,7 @@ function handleApiRequest(
               redirectHost: new URL(consent.redirectURI).host,
               scopes: consent.scope,
               email: session.user.email,
-              admin: isAdminSession(session, env),
+              admin: !!sessionRole(session, env)?.("admin.access"),
             },
             200,
             { "cache-control": "private, no-store" },
@@ -1279,14 +1464,17 @@ function handleApiRequest(
           409,
           headers,
         );
-      const plan = yield* Effect.promise(() => getPlan(session.user.id, env));
+      const can = permissionsFor(
+        yield* Effect.promise(() =>
+          getPrincipal(session.user.id, env, "session", session),
+        ),
+      );
       const stub = env.USER_OUTLINE.get(env.USER_OUTLINE.idFromName(userId));
       const response = yield* handleMcp(
         request,
         stub,
-        plan !== "free",
+        can,
         agentTextWrites(stub, userId, env, executionCtx),
-        "write",
         { env, session, executionCtx },
         true,
       );
@@ -1305,11 +1493,12 @@ function handleApiRequest(
     }
 
     // What this session may see in the app chrome (ADR 0090). A display hint
-    // only: every admin route keeps its own isAdminSession check.
+    // only: every admin route checks admin.access itself.
     if (url.pathname === "/api/account-capabilities") {
       if (request.method !== "GET")
         return json({ error: "method not allowed" }, 405, { Allow: "GET" });
-      return json({ admin: isAdminSession(session, env) }, 200, {
+      const can = sessionRole(session, env);
+      return json({ admin: !!can?.("admin.access") }, 200, {
         "cache-control": "private, no-store",
       });
     }
@@ -1400,25 +1589,9 @@ function handleApiRequest(
       );
     }
 
-    // Link title unfurl (ADR 0016): fetch a pasted URL's <title> server-side so
-    // a bare-url link can upgrade its label. DO-independent, so it runs before
-    // the per-user stub is resolved. The ONLY 400 is a missing / non-http(s)
-    // `url` param; every other "no title" reason (blocked target, non-HTML,
-    // unreachable, timeout) is a 200 `{title:null}` from unfurlTitleE. Per-user
-    // rate-limited (the fetch is an authenticated SSRF surface).
-    if (url.pathname === "/api/unfurl") {
-      const target = url.searchParams.get("url");
-      if (!target || !isHttpUrlString(target)) {
-        return yield* Effect.fail(
-          new BadRequest({ reason: "missing or non-http(s) url param" }),
-        );
-      }
-      const { success } = yield* Effect.promise(() =>
-        env.UNFURL_LIMIT.limit({ key: userId }),
-      );
-      if (!success) return json({ error: "rate limited" }, 429);
-      return json({ title: yield* unfurlTitleE(target) });
-    }
+    // DO-independent, so it runs before the per-user stub is resolved.
+    if (url.pathname === "/api/unfurl")
+      return yield* handleUnfurl(url, env, userId);
 
     const stub = env.USER_OUTLINE.get(env.USER_OUTLINE.idFromName(userId));
 
@@ -1430,23 +1603,8 @@ function handleApiRequest(
         : Effect.sync(() => {});
 
     if (url.pathname === "/api/embeds") {
-      if (request.method !== "GET")
-        return json({ error: "method not allowed" }, 405);
-      const target = url.searchParams.get("url");
-      if (!target) return json({ embed: null });
       yield* maybeSeed;
-      const preferencesResult = Schema.decodeUnknownOption(
-        Schema.Array(Schema.Unknown),
-      )(yield* Effect.promise(() => stub.getKv("account-prefs")));
-      const preferences =
-        preferencesResult._tag === "Some" ? preferencesResult.value : [];
-      const enabled = preferences.some(Schema.is(ExternalEmbedsPreference));
-      if (!enabled) return json({ embed: null });
-      const { success } = yield* Effect.promise(() =>
-        env.UNFURL_LIMIT.limit({ key: userId }),
-      );
-      if (!success) return json({ error: "rate limited" }, 429);
-      return json({ embed: yield* lookupEmbedE(target) });
+      return yield* handleEmbedLookup(request, url, stub, env, userId);
     }
 
     // Real-time sync: a WebSocket upgrade, forwarded to the caller's DO, which
@@ -1466,7 +1624,13 @@ function handleApiRequest(
       yield* maybeSeed;
       // `stub` routes on the resolved `userId` (owner → 'default'); the plan
       // lookup takes the raw billing id (`session.user.id`) — see handleNodes.
-      return yield* handleNodes(request, stub, env, session.user.id);
+      return yield* handleNodes(
+        request,
+        stub,
+        env,
+        session.user.id,
+        scopePermissionsFor("session"),
+      );
     }
 
     if (url.pathname === "/api/daily/week-start") {
@@ -1574,7 +1738,7 @@ const handler = {
       const suffix = url.pathname.slice(
         "/.well-known/oauth-protected-resource".length,
       );
-      if (!["", "/mcp", "/api/mcp"].includes(suffix))
+      if (suffix !== "" && !mcpPaths.includes(suffix))
         return new Response(null, { status: 404 });
       if (!["GET", "HEAD"].includes(request.method))
         return new Response(null, {
@@ -1607,7 +1771,7 @@ const handler = {
     // The static shell + assets are PUBLIC so the login screen can load. Serve
     // them without instantiating auth — only the data API (and the token-gated
     // `/mcp`, handled in the pipeline below) is gated.
-    // Framing is limited to the landing page's live demo (frame-policy.ts).
+    // Only the landing demo and the embedded outline allow framing.
     // The manifest's share_target action posts here (ADR 0085). It never
     // saves; it hands the shared fields to the /share page in its fragment.
     if (url.pathname === "/share" && request.method === "POST") {
@@ -1615,7 +1779,10 @@ const handler = {
     }
 
     if (url.pathname !== "/mcp" && !url.pathname.startsWith("/api/")) {
-      const response = withFramePolicy(await env.ASSETS.fetch(request));
+      const response = withFramePolicy(
+        await env.ASSETS.fetch(request),
+        url.pathname,
+      );
       // Reserve this naming pattern for Vite output; never hand-place files
       // with matching names under public/assets, where their bytes could change.
       const extension = /^\/assets\/[^/]+-[\w-]{8}\.(js|css|woff2)$/.exec(
@@ -1702,10 +1869,7 @@ const handler = {
             // Fixed categories only: never copy account-specific paths or
             // query strings into tags. This boundary cannot infer which
             // authentication/storage step failed inside the request.
-            route:
-              url.pathname === "/mcp" || url.pathname === "/api/mcp"
-                ? "mcp"
-                : "api",
+            route: mcpPaths.includes(url.pathname) ? "mcp" : "api",
           },
         });
         return json({ error: "internal error" }, 500);

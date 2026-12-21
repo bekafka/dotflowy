@@ -38,6 +38,7 @@ import {
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 
+import { ActionButton } from "@/components/ui/action-button";
 import {
   ChevronRightIcon,
   HomeIcon,
@@ -45,6 +46,7 @@ import {
   MoreIcon,
   PlusIcon,
 } from "@/lib/icons";
+import { cn } from "@/lib/utils";
 
 import type { OutlineSearch } from "../data/tags";
 import type {
@@ -76,6 +78,7 @@ import {
   mirrorReplacementReason,
   moveDown,
   moveNode,
+  moveNodesToEdge,
   moveUp,
   outdent,
   removeNode,
@@ -89,12 +92,23 @@ import {
   toggleCompleted,
 } from "../data/mutations";
 import { flattenNodeText } from "../data/node-links";
+import { embedded } from "../data/outline-api";
+import { getOutlineScroller } from "../data/outline-scroll";
 import { isQuoteText, QUOTE_MARKER } from "../data/quote";
 import { appRuntime } from "../data/runtime";
 import { notifySaveFailed } from "../data/save-failure";
 import { bootstrapOutline } from "../data/seed";
-import { useSyncSelectionFillRows } from "../data/selection-fill";
-import { clearSelection, selectFromCaret } from "../data/selection-state";
+import {
+  getSelectionDragSet,
+  useSyncSelectionFillRows,
+} from "../data/selection-fill";
+import {
+  clearSelection,
+  getSelectionState,
+  selectFromCaret,
+  selectSingle,
+  selectSpan,
+} from "../data/selection-state";
 import {
   centerAfterMutation,
   centerAfterNavigation,
@@ -102,6 +116,7 @@ import {
 } from "../data/spotlight";
 import { runStructural, runStructuralTracked } from "../data/structural";
 import {
+  buildTrail,
   buildTreeIndex,
   childrenOf,
   countSubtreeNodes,
@@ -193,6 +208,7 @@ import {
   readSource,
   setCaretOffset,
 } from "./inline-code";
+import { InstallInvitation } from "./install-invitation";
 import { signalJoinRefusal } from "./join-refusal";
 import { openInlineTargetAtCaret } from "./link-keymap";
 import { useMenus } from "./menu-engine";
@@ -202,7 +218,6 @@ import { MobileActionsBar, type MobileBarActions } from "./MobileActionsBar";
 import { openMoveDialog } from "./move-dialog-opener";
 import { NodeActionsMenu } from "./node-actions-menu";
 import { NodeBody } from "./node-body";
-import { BackToFind } from "./node-switcher";
 import { NodeDecorations } from "./NodeDecorations";
 import { OutlineLoading } from "./OutlineLoading";
 import { INDENT_PX, OutlineRow } from "./OutlineRow";
@@ -228,7 +243,11 @@ import {
 import { QueryFilterEmptyState } from "./query-filter";
 import { useQuoteMarkerBackspace } from "./quote-marker";
 import { useNativeFormatInput } from "./selection-format";
-import { SelectionActionsMenu, useSelectionMode } from "./selection-mode";
+import {
+  SelectionActionsMenu,
+  unselectRow,
+  useSelectionMode,
+} from "./selection-mode";
 import {
   SelectionFormatToolbar,
   type SelectionFormatActions,
@@ -250,11 +269,13 @@ import {
   ResponsiveMenuItem as DropdownMenuItem,
   ResponsiveMenuTrigger as DropdownMenuTrigger,
 } from "./ui/responsive-menu";
+import { Separator } from "./ui/separator";
 import { Sheet, SheetContent } from "./ui/sheet";
 import { atLineStart } from "./use-bullet-keymap";
 import { useCompletionTransition } from "./use-completion-transition";
 import { useDragReorder } from "./use-drag-reorder";
 import { useDragSelect } from "./use-drag-select";
+import { useRowSwipe } from "./use-row-swipe";
 import {
   interleaveStream,
   type ListItem,
@@ -304,7 +325,7 @@ const ROW_ESTIMATE = 36;
 // of the next section's title peeks above the bottom of a section's page.
 const STREAM_CHUNK = 14;
 const STREAM_PEEK = 96;
-const STREAM_ESTIMATE = { title: 72, placeholder: 120, fold: 44, end: 0 };
+const STREAM_ESTIMATE = { title: 72, placeholder: 120, fold: 44, end: 60 };
 
 /** Reveal one node within the horizontal outline canvas without moving the
  * window vertically. The row, not only its text, is the readable unit. */
@@ -395,7 +416,17 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
     () => ({ showCompleted, search: viewSearch, rootId }),
     [showCompleted, viewSearch, rootId],
   );
-  const isHidden = useMemo(() => composeHidden(viewCtx), [viewCtx]);
+  const pivotId = useLocation().state.pivotId ?? null;
+  // The landing row must exist before the virtualizer chooses its first window.
+  // Only the returned instance gets this exception, never its other mirrors.
+  const [returnKey, setReturnKey] = useState(() =>
+    !showCompleted && pivotId !== rootId ? pivotId : null,
+  );
+  const isHidden = useMemo(() => {
+    const hide = composeHidden(viewCtx);
+    if (!returnKey) return hide;
+    return (node: Node, key = node.id) => key !== returnKey && hide(node);
+  }, [viewCtx, returnKey]);
   // Mirror the live view state (zoom root + visibility prune) into view-state's
   // module singleton, so the stable command/drag/zoom closures read it at EVENT
   // time without depending on this render -- the same seam getTreeIndex() gives
@@ -433,7 +464,8 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   // Zoom navigation: the shared-element morph between a node's title and list-
   // item roles, Cmd+, zoom-out, the current pivot id, and the post-navigation
   // focus landing. See useZoomNavigation.
-  const { navigateZoom, pivotId, rowNavigation } = useZoomNavigation({
+  const { navigateZoom, rowNavigation } = useZoomNavigation({
+    pivotId,
     rootId,
     isHidden,
     refs,
@@ -615,12 +647,16 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   // keystroke -- the exact bug ADR 0014 fixes. It stays stable because every
   // live value it needs is read through a ref or is itself stable. See
   // useNodeCommands.
+  // The row an active filter keeps while you work in it (ADR 0047): the focused
+  // row, or the row a structural edit is about to focus.
+  const [focusedFilterKey, setFocusedFilterKey] = useState<string | null>(null);
   const commands = useNodeCommands({
     refs,
     pendingFocus,
     pendingFocusAtStart,
     pendingFlash,
     findFocusedId,
+    retainFilterKey: setFocusedFilterKey,
     navigateZoom,
     startDrag,
     consumeClick,
@@ -656,11 +692,10 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
           Effect.asVoid,
         );
         const set = runningFibers.current;
-        let fiber: Fiber.Fiber<void, never>;
-        fiber = appRuntime.runFork(
-          guarded.pipe(Effect.ensuring(Effect.sync(() => set.delete(fiber)))),
-        );
+        const fiber = appRuntime.runFork(guarded);
         set.add(fiber);
+        // If runFork finished synchronously, addObserver fires immediately.
+        fiber.addObserver(() => set.delete(fiber));
       },
     }),
     [commands, navigateZoom, navigate],
@@ -731,9 +766,27 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   // selection is active, and clears any stale selection on this view's mount.
   const selection = useSelectionMode({ refs, pendingFocus });
 
+  // Touch swipe on a row selects it, or unselects it when selected (ADR 0099).
+  // Addressed by the SWIPED row's key, never the focused row.
+  const onRowSwipePointerDown = useRowSwipe({
+    isSelected: (key) => !!getSelectionDragSet(key),
+    onSwipe: (key, action) => {
+      if (action === "unselect") {
+        unselectRow(key);
+        return;
+      }
+      // Drop any caret so the keyboard closes under the selection actions.
+      if (document.activeElement instanceof HTMLElement)
+        document.activeElement.blur();
+      // With a selection open, a swipe adds the row, as tap-to-add does.
+      const anchor = getSelectionState()?.anchorId;
+      if (anchor) selectSpan(anchor, key);
+      else selectSingle(key);
+    },
+  });
+
   // Filter subscriptions stay inactive without a query, so ordinary keystrokes
   // do not rebuild the editor shell. Filtering never mutates a node (ADR 0015).
-  const [focusedFilterKey, setFocusedFilterKey] = useState<string | null>(null);
   const filter = useViewFilter(viewCtx, isHidden, focusedFilterKey);
   // Mirrored for event-time reads: a structural paste asks, after it lands,
   // whether the bullets it created are actually on screen (ADR 0044).
@@ -779,6 +832,10 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   // stream (ADR 0070): the day stream around a daily note. A filter shows the
   // single root, because a filter transforms one root.
   const stream = useViewStream(rootId, filter === null);
+  // Whether a plugin claims this root as a stream at all, filter or not. A
+  // claimed root that is not a node (a placeholder anchor, issue #608) is
+  // the plugin's to resolve, never "doesn't exist".
+  const claimedRoot = useViewStream(rootId, true) !== null;
   // `?day=` on load: start the stream there. Planned once, when the stream is
   // first ready -- on a cold load the daily index arrives after the first
   // render, so the plan waits for it. Later writes follow the scroll position
@@ -811,10 +868,12 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   const streamView = useStreamView();
   const inViewSection =
     stream && streamView?.anchor === stream.anchor ? streamView.inView : null;
+  const section = inViewSection ?? stream?.anchor;
+  const actionNodeId = stream && section ? stream.resolve(section) : rootId;
   const trailRoot =
-    stream && inViewSection
-      ? (stream.resolve(inViewSection) ?? stream.trailFor(inViewSection))
-      : rootId;
+    actionNodeId ??
+    (stream && section ? stream.trailFor(section) : null) ??
+    rootId;
   const trail = useTrail(trailRoot);
   // Select the one boolean, so other account preferences never re-render the
   // whole editor (the snapshot also changes on focus refetches).
@@ -1001,30 +1060,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    let height = scroller.clientHeight;
     const measure = () => {
-      // Resizing changes estimates for unmounted days too. Preserve the
-      // focused row before those page heights change underneath its caret.
-      if (
-        stream &&
-        scroller.clientHeight !== height &&
-        !titleAnchorRef.current &&
-        !heldRef.current
-      ) {
-        const focused =
-          document.activeElement?.closest<HTMLElement>("li[data-index]");
-        const item =
-          focused?.parentElement === listRef.current
-            ? itemsRef.current[Number(focused.dataset.index)]
-            : undefined;
-        if (item && focused)
-          heldRef.current = {
-            key: item.key,
-            top: focused.getBoundingClientRect().top,
-            scrollY: scroller.scrollTop,
-          };
-      }
-      height = scroller.clientHeight;
       const el = listRef.current;
       if (el)
         setScrollMargin(
@@ -1032,7 +1068,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
             scroller.getBoundingClientRect().top +
             scroller.scrollTop,
         );
-      setViewportHeight(height);
+      setViewportHeight(scroller.clientHeight);
     };
     measure();
     window.addEventListener("resize", measure);
@@ -1141,7 +1177,10 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
           above +=
             prior.kind === "row" ? ROW_ESTIMATE : STREAM_ESTIMATE[prior.kind];
         }
-        return Math.max(0, streamPage - above);
+        return Math.max(
+          i < items.length - 1 ? STREAM_ESTIMATE.end : 0,
+          streamPage - above,
+        );
       },
     }),
     [items, sectionStarts, streamPage],
@@ -1238,8 +1277,21 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       const focused =
         document.activeElement?.closest<HTMLElement>("li[data-index]");
       const editing = document.activeElement?.matches(".node-text");
-      if (editing && focused) return item.index < Number(focused.dataset.index);
-      return item.start < (instance.scrollOffset ?? 0);
+      const offset = instance.scrollOffset ?? 0;
+      if (editing && focused) {
+        const index = Number(focused.dataset.index);
+        if (!streamRef.current) return item.index < index;
+        // Streams keep an offscreen editor mounted. Once the reader has
+        // scrolled away, that editor no longer owns the viewport.
+        const row = instance.measurementsCache[index];
+        if (
+          row &&
+          row.end > offset &&
+          row.start < offset + (instance.scrollRect?.height ?? 0)
+        )
+          return item.index < row.index;
+      }
+      return item.start < offset;
     };
     return () => {
       virtualizer.shouldAdjustScrollPositionOnItemSizeChange = undefined;
@@ -1272,10 +1324,38 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   // A virtualized row can disconnect without bubbling blur. Reconcile after
   // refs finish detaching/reattaching, not during an inline ref's transient null.
   useLayoutEffect(() => {
-    if (focusedFilterKey !== null && findFocusedId() !== focusedFilterKey) {
+    // A row still waiting for its queued focus keeps its retention.
+    if (
+      focusedFilterKey !== null &&
+      findFocusedId() !== focusedFilterKey &&
+      pendingFocus.current !== focusedFilterKey
+    ) {
       setFocusedFilterKey(null);
     }
-  }, [focusedFilterKey, findFocusedId, filter, virtualItems]);
+  }, [focusedFilterKey, findFocusedId, pendingFocus, filter, virtualItems]);
+
+  // After zoom focus settles, release the exception on blur or unchecking.
+  // The normal completion transition then owns the fade and closing the gap.
+  useEffect(() => {
+    if (!returnKey) return;
+    const index = getTreeIndex();
+    const contentId = isMirrorsEnabled()
+      ? trueSourceOf(index, returnKey)
+      : returnKey;
+    if (
+      showCompleted ||
+      !index.byId.get(contentId)?.completed ||
+      (findFocusedId() !== returnKey && pendingFocus.current !== returnKey)
+    )
+      setReturnKey(null);
+  }, [
+    returnKey,
+    showCompleted,
+    focusedFilterKey,
+    rows,
+    findFocusedId,
+    pendingFocus,
+  ]);
 
   const presentationReady = useMemo(
     () => rows.every((row) => rowIndex.has(row.key)),
@@ -1346,7 +1426,62 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   const streamRef = useRef(stream);
   const snapshotRef = useRef(streamSnapshot);
   const rangeRef = useRef(range);
+  const previousWindow = useRef({ virtualItems, viewportHeight });
   useLayoutEffect(() => {
+    // A synced branch change or a resize can move rows without a single
+    // ResizeObserver delivery. Recover their position from the last paint.
+    const previous = previousWindow.current;
+    const resized = previous.viewportHeight !== viewportHeight;
+    const scroller = scrollRef.current;
+    const held = heldRef.current;
+    if (held && !rowIndex.has(held.key)) {
+      // A prepend can coincide with a placeholder becoming a title, or
+      // reverting on rollback. The section still owns the same position.
+      const old = itemsRef.current.find((item) => item.key === held.key);
+      const replacement =
+        old?.kind === "placeholder" || old?.kind === "title"
+          ? sectionStarts.get(old.section)
+          : undefined;
+      if (replacement !== undefined) held.key = items[replacement]!.key;
+      else heldRef.current = null;
+    }
+    if (
+      stream &&
+      scroller &&
+      !titleAnchorRef.current &&
+      !heldRef.current &&
+      // A reorder moves the dropped row, not the reading position.
+      (resized || items.length !== itemsRef.current.length)
+    ) {
+      const scrollY = scroller.scrollTop;
+      const focus = findFocusedId();
+      const visible = previous.virtualItems.filter(({ index, start, end }) => {
+        const old = itemsRef.current[index];
+        return (
+          old &&
+          old.kind !== "end" &&
+          old.kind !== "fold" &&
+          rowIndex.has(old.key) &&
+          end > scrollY &&
+          start < scrollY + previous.viewportHeight
+        );
+      });
+      const reading =
+        visible.find((row) => row.key === focus) ??
+        visible.find((row) => row.start >= scrollY) ??
+        visible[0];
+      if (
+        reading &&
+        (resized || rowIndex.get(String(reading.key)) !== reading.index)
+      ) {
+        heldRef.current = {
+          key: String(reading.key),
+          top: scroller.getBoundingClientRect().top + reading.start - scrollY,
+          scrollY,
+        };
+      }
+    }
+    previousWindow.current = { virtualItems, viewportHeight };
     itemsRef.current = items;
     sectionStartsRef.current = sectionStarts;
     streamRef.current = stream;
@@ -1385,8 +1520,8 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   const maybeExtend = useCallback(() => {
     if (!streamRef.current || extendingRef.current) return;
     // Do not extend the background stream while a modal sheet is in use.
-    // Resume on the next scroll after it releases the native top layer.
-    if (document.querySelector("dialog[open].lg-sheet-dialog")) return;
+    // Resume on the next scroll after it closes.
+    if (document.querySelector(".menu-sheet[data-open]")) return;
     const snapshot = snapshotRef.current;
     const list = itemsRef.current;
     const cache = virtualizer.measurementsCache;
@@ -1520,7 +1655,10 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       scroller.scrollBy({ top: delta, behavior: "instant" });
     if (held) held.scrollY = scroller.scrollTop;
     if (anchor?.focusKey) {
-      const focus = refs.get(anchor.focusKey);
+      const focus =
+        items[i]?.kind === "placeholder" && items[i].key === anchor.focusKey
+          ? el?.querySelector<HTMLElement>("[data-stream-entry]")
+          : refs.get(anchor.focusKey);
       if (focus) {
         focus.focus({ preventScroll: true });
         placeCaretAtEnd(focus);
@@ -1542,23 +1680,70 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       if (inView) setStreamView({ anchor: stream.anchor, inView });
     };
     let touching = false;
+    let swiping = false;
     let pointing = false;
     let settle = 0;
     resetScrollGestureRef.current = () => {
       touching = false;
+      swiping = false;
       pointing = false;
       deferPrependRef.current = false;
       window.clearTimeout(settle);
     };
-    const markGesture = () => {
-      releaseTitle();
+    const markGesture = (event: WheelEvent | TouchEvent) => {
+      swiping = event.type === "touchmove";
+      // A passive wheel listener can already see the new position. Release
+      // the landing before notifying the virtualizer or its synchronous
+      // render will pull the reader back to the title.
+      if (releaseTitle()) observeScrollRef.current?.(scroller.scrollTop, true);
       // The user scrolling ends a `?day=` restore: the URL follows them now.
       restoringDayRef.current = null;
+      // A continuous wheel gesture can outlast the whole loaded window.
+      // Load ahead without waiting for idle, except during touch or drag.
+      if ("deltaY" in event && event.deltaY < 0 && !touching && !pointing) {
+        deferPrependRef.current = false;
+        maybeExtend();
+      }
     };
     const onSettled = () => {
       if (touching || pointing) return;
+      swiping = false;
       deferPrependRef.current = false;
       maybeExtend();
+    };
+    const settleGesture = () => {
+      window.clearTimeout(settle);
+      // A mobile keyboard can still send text to a virtualized editor after
+      // a swipe. End editing without picking a new destination for the user.
+      const editor = document.activeElement;
+      if (
+        swiping &&
+        getEditorFeatures().dayStream &&
+        editor instanceof HTMLElement &&
+        editor.isContentEditable &&
+        scroller.contains(editor)
+      ) {
+        const rect = editor.getBoundingClientRect();
+        const bounds = scroller.getBoundingClientRect();
+        const viewport = window.visualViewport;
+        const bottom = viewport
+          ? viewport.offsetTop + viewport.height
+          : innerHeight;
+        if (
+          rect.bottom <= Math.max(bounds.top, viewport?.offsetTop ?? 0) ||
+          rect.top >= Math.min(bounds.bottom, bottom)
+        ) {
+          editor.blur();
+          // WebKit can still insert text at a retained selection after blur.
+          const selection = window.getSelection();
+          if (selection && editor.contains(selection.anchorNode))
+            selection.removeAllRanges();
+        }
+      }
+      // At the loaded edge there's no more momentum to interrupt. Give the
+      // next swipe room even if it arrives before the idle timer would fire.
+      if (swiping && scroller.scrollTop === 0) onSettled();
+      else settle = window.setTimeout(onSettled, 180);
     };
     const onScroll = () => {
       // A scrollbar drag or keyboard scroll can continue without another
@@ -1577,19 +1762,18 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       deferPrependRef.current = true;
       publish();
       maybeExtend();
-      window.clearTimeout(settle);
-      settle = window.setTimeout(onSettled, 180);
+      settleGesture();
     };
     const onTouchStart = () => {
       touching = true;
+      swiping = false;
       heldRef.current = null;
       deferPrependRef.current = true;
       window.clearTimeout(settle);
     };
     const onTouchEnd = () => {
       touching = false;
-      window.clearTimeout(settle);
-      settle = window.setTimeout(onSettled, 180);
+      settleGesture();
     };
     const onEdit = (e: Event) => {
       if (!(e.target instanceof HTMLElement && e.target.isContentEditable))
@@ -1670,8 +1854,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
     };
     const onPointerEnd = () => {
       pointing = false;
-      window.clearTimeout(settle);
-      settle = window.setTimeout(onSettled, 180);
+      settleGesture();
     };
     window.addEventListener("pointerdown", onPointer, true);
     window.addEventListener("pointerup", onPointerEnd, true);
@@ -1814,6 +1997,15 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   useEffect(() => {
     if (!stream) setViewSectionRoot(null);
   }, [stream]);
+  // A root with no node of its own (a plugin's placeholder anchor) targets its
+  // anchor section's node once it exists, however it was created, so commands
+  // and "is this on screen" checks see the page's real root.
+  useEffect(() => {
+    if (!stream || zoomedNode !== null || getViewRootId() !== rootId) return;
+    const anchorId = stream.resolve(stream.anchor);
+    if (anchorId && getTreeIndex().byId.has(anchorId))
+      setViewSectionRoot(anchorId);
+  }, [stream, zoomedNode, rootId, streamSnapshot.sections]);
 
   /** Point commands at the section an element belongs to, and keep that
    *  section visible while it is being worked in. */
@@ -1837,6 +2029,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
   // its seeded entry line. The typed text moves into the new row, and the
   // caret follows it.
   const writingRef = useRef(new Set<string>());
+  const [drafts] = useState(() => new Map<string, string>());
   // Typing holds still waiting on a day's creation; unmount cancels them.
   const holdsRef = useRef(new Set<() => void>());
   useEffect(() => {
@@ -1855,7 +2048,6 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       // nowhere, so a fast typist loses nothing. The hold belongs to this one
       // editing interaction: a click, or focus landing anywhere else, ends it
       // and leaves the caret where the user put it.
-      let held = "";
       let holding = true;
       const hold = (e: KeyboardEvent) => {
         const active = document.activeElement;
@@ -1863,7 +2055,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
         if (active && active !== document.body) return endHold();
         if (e.key.length !== 1 || e.ctrlKey || e.metaKey || e.altKey) return;
         e.preventDefault();
-        held += e.key;
+        drafts.set(section, (drafts.get(section) ?? "") + e.key);
       };
       const onFocusIn = (e: FocusEvent) => {
         if (e.target !== el) endHold();
@@ -1873,11 +2065,16 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
         holding = false;
         document.removeEventListener("keydown", hold, true);
         document.removeEventListener("pointerdown", endHold, true);
+        document.removeEventListener("wheel", endHold, true);
         document.removeEventListener("focusin", onFocusIn, true);
         holdsRef.current.delete(endHold);
       };
       document.addEventListener("keydown", hold, true);
       document.addEventListener("pointerdown", endHold, true);
+      document.addEventListener("wheel", endHold, {
+        capture: true,
+        passive: true,
+      });
       document.addEventListener("focusin", onFocusIn, true);
       holdsRef.current.add(endHold);
       const release = () => {
@@ -1889,8 +2086,8 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       };
       const finish = (entryId: string) => {
         const keepCaret = release();
-        const text = (el.textContent ?? "") + held;
-        setViewSectionRoot(stream.resolve(section));
+        const text = drafts.get(section) ?? "";
+        drafts.delete(section);
         setExpanded((prev) =>
           prev.has(section) ? prev : new Set(prev).add(section),
         );
@@ -1900,6 +2097,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
         if (mounted && mounted !== document.activeElement)
           mounted.textContent = text;
         if (keepCaret) {
+          setViewSectionRoot(stream.resolve(section));
           commands.setPendingFocus(entryId, text.length);
           if (mounted) {
             mounted.focus();
@@ -1918,12 +2116,15 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
         finish(entryId);
         return;
       }
+      const placeholder =
+        itemsRef.current[sectionStartsRef.current.get(section)!];
       void stream.create(section).then((created) => {
         if (created) finish(created.entryId);
-        else release();
+        else if (release() && !el.isConnected)
+          jumpToSection(section, placeholder?.key);
       });
     },
-    [stream, commands, refs, pendingFocus],
+    [stream, commands, refs, pendingFocus, drafts, jumpToSection],
   );
 
   const renderStreamItem = (
@@ -1968,20 +2169,26 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
           {...shell}
         >
           <StreamPlaceholderTitle stream={stream} section={item.section} />
-          <StreamEntryLine section={item.section} onWrite={writeIntoSection} />
+          <StreamEntryLine
+            section={item.section}
+            title={stream.placeholderTitle(item.section)}
+            drafts={drafts}
+            onWrite={writeIntoSection}
+          />
         </StreamShell>
       );
     }
     if (item.kind === "end") {
-      // Top the section up to one screen, minus a peek of the next title.
+      // Short days already have room for the divider in their page filler.
+      const hasNext = index < items.length - 1;
       const first = sectionStarts.get(item.section);
       const cache = virtualizer.measurementsCache;
       const from = first === undefined ? undefined : cache[first];
       const to = cache[index];
-      const pad =
-        from && to
-          ? Math.max(0, Math.round(streamPage - (to.start - from.start)))
-          : 0;
+      const pad = Math.max(
+        hasNext ? STREAM_ESTIMATE.end : 0,
+        from && to ? Math.round(streamPage - (to.start - from.start)) : 0,
+      );
       return (
         <StreamShell
           key={item.key}
@@ -1993,9 +2200,12 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
           {item.emptyNodeId ? (
             <StreamEntryLine
               section={item.section}
+              title={stream.placeholderTitle(item.section)}
+              drafts={drafts}
               onWrite={writeIntoSection}
             />
           ) : null}
+          {hasNext ? <Separator className="absolute bottom-4" /> : null}
         </StreamShell>
       );
     }
@@ -2018,11 +2228,13 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
     );
   };
 
-  if (rootId !== null && zoomedNode === null && hasNodes) {
+  // A stream can stand on a root that is not a node yet: a plugin's
+  // placeholder section (a day opened before it has a note, issue #608).
+  if (rootId !== null && zoomedNode === null && hasNodes && !claimedRoot) {
     return (
-      <div className="mx-auto max-w-[720px] p-6 max-sm:px-4">
+      <div className="mx-auto max-w-180 p-6 max-sm:px-4">
         <div className="outline-empty">
-          That bullet doesn't exist. <Link to="/">Back to top</Link>.
+          That bullet doesn’t exist. <Link to="/">Back to top</Link>.
         </div>
       </div>
     );
@@ -2040,18 +2252,27 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
       <SelectionActionsMenu ops={selection.ops} getCtx={pluginCtx} />
       <NodeActionsMenu />
       <div className="outline-chrome" ref={headerRef}>
-        <Header getCtx={pluginCtx}>
-          <BreadcrumbTrail
-            trail={trail}
-            rootId={trailRoot || null}
-            onNavigate={navigateZoom}
-          />
+        <Header getCtx={pluginCtx} actionNodeId={actionNodeId}>
+          {trailRoot && (
+            <BreadcrumbTrail
+              trail={trail}
+              rootId={trailRoot}
+              onNavigate={navigateZoom}
+            />
+          )}
         </Header>
         <Subheader getCtx={pluginCtx} />
         <DailyNavigationProgress />
       </div>
-      <BackToFind />
-      <div className="outline-scroll" ref={scrollRef}>
+      {!embedded && presentationReady && !spotlight && <InstallInvitation />}
+      {/* Native anchoring can already have moved a focused row by the time
+          the stream measures it, applying the same correction twice. */}
+      <div
+        className="outline-scroll"
+        ref={scrollRef}
+        onPointerDown={onDragSelectPointerDown}
+        style={stream ? { overflowAnchor: "none" } : undefined}
+      >
         {/* Tag chips live inside the bullets' contentEditable, so the click that
           filters is captured here (mousedown blocks the editing caret). */}
         <div
@@ -2065,7 +2286,7 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
           onMouseDown={onContentMouseDown}
           onPointerDown={(e) => {
             onContentPointerDown(e);
-            onDragSelectPointerDown(e);
+            onRowSwipePointerDown(e);
           }}
           onPointerUp={onContentPointerUp}
           onPointerCancel={onContentPointerCancel}
@@ -2120,7 +2341,8 @@ export function OutlineEditor({ rootId }: OutlineEditorProps) {
                 )
               )
                 return;
-              setFocusedFilterKey(null);
+              // Focus may have moved to another row, such as one Enter created.
+              setFocusedFilterKey(findFocusedId());
             }, 0);
           }}
         >
@@ -2326,6 +2548,7 @@ function useBootstrapOutline() {
     // snapshot lands, so async decorations resolve by first paint instead of
     // popping in after it. Client-only and post-auth here by construction.
     for (const preload of pluginPreloads) preload();
+    if (embedded) return;
     bootstrapOutline()
       .then((err) => {
         if (err instanceof Error)
@@ -2512,6 +2735,7 @@ function FocusPass({
 }
 
 interface ZoomNavigationArgs {
+  pivotId: string | null;
   rootId: string | null;
   isHidden: (node: Node) => boolean;
   refs: Map<string, HTMLSpanElement | null>;
@@ -2522,14 +2746,39 @@ interface ZoomNavigationArgs {
   pendingFlash: RefObject<string | null>;
 }
 
+// A zoom root shows its children even when its own saved row is collapsed.
+// Check only the path below it, without flattening the destination outline.
+function canMorphReturn(
+  title: HTMLElement | null | undefined,
+  pivot: string,
+  rootId: string | null,
+) {
+  const viewport = getOutlineScroller()?.getBoundingClientRect();
+  const rect = title?.getBoundingClientRect();
+  if (
+    !viewport ||
+    !rect ||
+    rect.bottom <= viewport.top ||
+    rect.top >= viewport.bottom
+  )
+    return false;
+  const isHidden = getViewIsHidden();
+  for (const node of buildTrail(getTreeIndex(), pivot).reverse()) {
+    if (node.id === rootId) return true;
+    if (node.id !== pivot && (isHidden(node) || node.collapsed)) return false;
+  }
+  return rootId === null;
+}
+
 /**
  * Zoom navigation: the shared-element morph between a node's title and list-item
  * roles, Cmd+, zoom-out, and the focus landing after a navigation. Returns the
- * stable `navigateZoom` and the current pivot id. The mount-only effects rely on
+ * stable `navigateZoom` and the row navigation flag. The mount-only effects rely on
  * the editor remounting per zoom view (its `key={nodeId}`; see
  * docs/architecture.md "`rootId` is route-owned").
  */
 function useZoomNavigation({
+  pivotId,
   rootId,
   isHidden,
   refs,
@@ -2537,11 +2786,6 @@ function useZoomNavigation({
   pendingFocus,
   pendingFlash,
 }: ZoomNavigationArgs) {
-  // The "pivot" of the last zoom: the node that swaps between title and list-
-  // item roles. The incoming view reads it from history state and names that
-  // node's element so the browser morphs it across the navigation.
-  const location = useLocation();
-  const pivotId = location.state.pivotId ?? null;
   const rowNavigation = useRef(pivotId !== null);
   const flashAfterNav = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -2566,9 +2810,12 @@ function useZoomNavigation({
    */
   const navigateZoom = useCallback(
     (toRootId: string | null, pivot: string) => {
-      // Navigation changes the view root, never saved expansion state.
-      if (prefersReducedMotion()) {
-        // No morph, but still carry the pivot so the new view restores focus.
+      // Keep the pivot for placement and focus even when either end is hidden.
+      const el = refs.get(pivot);
+      if (
+        prefersReducedMotion() ||
+        (pivot !== toRootId && !canMorphReturn(el, pivot, toRootId))
+      ) {
         const opts = {
           state: { pivotId: pivot },
           resetScroll: pivot === toRootId,
@@ -2585,7 +2832,6 @@ function useZoomNavigation({
         prevEl?.style.removeProperty("view-transition-name");
         prevEl?.classList.remove("vt-morph");
       }
-      const el = refs.get(pivot);
       if (el) {
         el.style.setProperty("view-transition-name", "zoom-target");
         el.classList.add("vt-morph");
@@ -2683,7 +2929,7 @@ function useZoomNavigation({
     // eslint-disable-next-line react-doctor/exhaustive-deps
   }, []);
 
-  return { navigateZoom, pivotId, rowNavigation };
+  return { navigateZoom, rowNavigation };
 }
 
 /**
@@ -2793,9 +3039,9 @@ function useSelectionFormatActions({
     return {
       toggleMarker: (marker: MarkerPair) => {
         const id = contentId();
-        // reselect = true: keep the interior selected so the button stays lit and
-        // a re-press toggles off (the toolbar's whole point).
-        if (id) toggleWrapSelection(id, marker, commands.onTextChange, true);
+        // The interior stays selected, so the button stays lit and a re-press
+        // toggles off (the toolbar's whole point).
+        if (id) toggleWrapSelection(id, marker, commands.onTextChange);
       },
       toggleHighlight: () => {
         const id = contentId();
@@ -2819,6 +3065,9 @@ interface NodeCommandsArgs {
   /** Reverse-lookup of the focused row's key (stable). Caret nav walks from this
    *  so it addresses the right instance inside a mirror (ADR 0022). */
   findFocusedId: () => string | null;
+  /** Keep this row through an active filter before its queued focus lands,
+   *  such as a row Enter creates or Tab moves to a new render key. */
+  retainFilterKey: (key: string) => void;
   navigateZoom: (toRootId: string | null, pivot: string) => void;
   startDrag: ReturnType<typeof useDragReorder>["startDrag"];
   consumeClick: ReturnType<typeof useDragReorder>["consumeClick"];
@@ -2835,6 +3084,7 @@ function useNodeCommands({
   pendingFocusAtStart,
   pendingFlash,
   findFocusedId,
+  retainFilterKey,
   navigateZoom,
   startDrag,
   consumeClick,
@@ -3033,6 +3283,7 @@ function useNodeCommands({
               const key = focusKeyFor(plan.instanceId, plan.activeKey);
               pendingFocus.current = key;
               pendingFocusAtStart.current = plan.atStart;
+              retainFilterKey(key);
               if (plan.caret !== undefined)
                 setPendingCaretOffset(key, plan.caret);
             }
@@ -3062,6 +3313,7 @@ function useNodeCommands({
             const key = focusKeyFor(plan.instanceId, plan.activeKey);
             pendingFocus.current = key;
             pendingFlash.current = key;
+            retainFilterKey(key);
           }
         },
 
@@ -3088,6 +3340,7 @@ function useNodeCommands({
             const key = focusKeyFor(plan.instanceId, plan.activeKey);
             pendingFocus.current = key;
             pendingFlash.current = key;
+            retainFilterKey(key);
           }
         },
 
@@ -3116,6 +3369,7 @@ function useNodeCommands({
             const key = focusKeyFor(plan.instanceId, plan.activeKey);
             pendingFocus.current = key;
             pendingFlash.current = key;
+            retainFilterKey(key);
             // Spotlight (ADR 0060): a move-up reuses the DOM span, so focus
             // never leaves and the focusin centering never fires. Center the
             // moved row explicitly, two frames out.
@@ -3145,8 +3399,26 @@ function useNodeCommands({
             const key = focusKeyFor(plan.instanceId, plan.activeKey);
             pendingFocus.current = key;
             pendingFlash.current = key;
+            retainFilterKey(key);
             // Mirror of onMoveUp: focusin usually covers a move-down (the row
             // remounts), but explicit centering keeps the two symmetric.
+            centerAfterMutation(() => refs.get(key) ?? null);
+          }
+        },
+
+        onMoveToEdge: (id, edge) => {
+          const plan = runStructural(() => {
+            const instanceId = instanceIdForKey(id);
+            const drop = capture(getTreeIndex(), id, null, { label: "move" });
+            if (moveNodesToEdge([instanceId], edge))
+              return { instanceId, activeKey: id };
+            drop();
+            return null;
+          });
+          if (plan) {
+            const key = focusKeyFor(plan.instanceId, plan.activeKey);
+            pendingFocus.current = key;
+            pendingFlash.current = key;
             centerAfterMutation(() => refs.get(key) ?? null);
           }
         },
@@ -3336,18 +3608,38 @@ function useNodeCommands({
             setPendingCaretOffset(plan.targetKey, plan.seamOffset);
             pendingFocus.current = plan.targetKey;
           });
+          // The joined text can stop matching an active filter.
+          retainFilterKey(plan.targetKey);
         },
 
-        onToggleCompleted: (id, completed) => {
-          if (guardLocked(getTreeIndex(), id, rowOf(id))) return;
+        onToggleCompleted: (ids, completed) => {
           // A protected node can't be marked done (completing it would strike
           // through its whole subtree). This funnel catches every completion path
           // (Mod+Enter / Mod+D on a bullet OR the zoomed title, the todos
-          // checkbox). Un-marking (completed=false) is always allowed. See ADR 0015.
-          if (completed && guardProtected(id, "complete", rowOf(id))) return;
-          if (getTreeIndex().byId.get(id)?.completed === completed) return;
-          capture(getTreeIndex(), id, null, { label: "completion" });
-          toggleCompleted(id, completed);
+          // checkbox, the selection's Complete). Un-marking (completed=false) is
+          // always allowed. See ADR 0015. Many ids land as one undo step.
+          const idx = getTreeIndex();
+          const single = Predicate.isString(ids);
+          // A mirror row's done state is its source's (single callers already
+          // pass the content id; a selection passes instance ids).
+          const sources = new Set(
+            (single ? [ids] : ids).map((id) =>
+              isMirrorsEnabled() ? trueSourceOf(idx, id) : id,
+            ),
+          );
+          const targets = [...sources].filter((id) => {
+            if (guardLocked(idx, id, rowOf(id))) return false;
+            if (completed && guardProtected(id, "complete", rowOf(id)))
+              return false;
+            return idx.byId.get(id)?.completed !== completed;
+          });
+          if (!targets.length) return;
+          const apply = () => {
+            capture(idx, targets[0]!, null, { label: "completion" });
+            for (const id of targets) toggleCompleted(id, completed);
+          };
+          if (single) apply();
+          else runStructural(apply);
         },
 
         onSetTask: (ids, isTask) => {
@@ -3530,10 +3822,10 @@ function useNodeCommands({
     // ADR 0014). The live tree is read via getTreeIndex() and the live view
     // state via getViewRootId()/getViewIsHidden() (view-state.ts) at call time,
     // and the remaining live values through refs (refs/pendingFocus/...), so the
-    // only real deps are the three stable callbacks; the module getters and the
+    // only real deps are the four stable callbacks; the module getters and the
     // flagged ref captures can't be listed and would defeat the pattern.
     // eslint-disable-next-line react-doctor/exhaustive-deps
-    [navigateZoom, startDrag, consumeClick],
+    [retainFilterKey, navigateZoom, startDrag, consumeClick],
   );
 }
 
@@ -3716,7 +4008,6 @@ function ZoomedTitle({
     node,
     syncedRef,
     composingRef,
-    keepFocusedPrefix: true,
   });
 
   // The `/` palette (Seam C) on the zoomed title too, mirroring OutlineRow --
@@ -3813,7 +4104,7 @@ function ZoomedTitle({
               ref.current = el;
               registerRef(instance.id, el);
             }}
-            className={`node-text zoomed-title-text${isPivot ? " vt-morph" : ""}`}
+            className={cn("node-text zoomed-title-text", isPivot && "vt-morph")}
             data-kind={node.kind ?? undefined}
             style={isPivot ? { viewTransitionName: "zoom-target" } : undefined}
             contentEditable={!locked}
@@ -3936,40 +4227,24 @@ function ZoomedTitle({
   );
 }
 
-/**
- * The breadcrumb trail above a zoomed node. Mirrors Workflowy: when the trail
- * is deep, the middle ancestors collapse into a single "…" control that reveals
- * the hidden crumbs in a dropdown, keeping the row on one line. We always keep
- * the first ancestor after Home (top-level context) and the immediate parent;
- * everything between them collapses. Each crumb truncates with ellipsis when
- * its text is long.
- */
-const LEADING = 1;
-const TRAILING = 2;
-
+/** The trail includes the current page, whose title also appears below it. */
 function BreadcrumbTrail({
   trail,
   rootId,
   onNavigate,
 }: {
   trail: Node[];
-  rootId: string | null;
+  rootId: string;
   onNavigate: (toRootId: string | null, pivot: string) => void;
 }) {
   const isMobile = useIsMobile();
   const renderGlassBreadcrumb = useContext(MobileBreadcrumb);
-  // Only collapse when at least two crumbs would be hidden — folding a single
-  // crumb into a "…" saves no space.
-  const collapse = trail.length > LEADING + TRAILING + 1;
-  const lead = collapse ? trail.slice(0, LEADING) : trail;
-  const hidden = collapse ? trail.slice(LEADING, trail.length - TRAILING) : [];
-  const tail = collapse ? trail.slice(trail.length - TRAILING) : [];
+  const earlier = trail.slice(0, -2);
 
-  // Narrow screens (ADR 0076): nothing at Home, where the dock owns navigation;
-  // otherwise Back to the direct parent plus a menu of every other ancestor.
+  // Narrow screens (ADR 0076): Back to the direct parent plus an ancestor menu.
   // The focused node itself is the page title right below, so it is dropped.
   if (isMobile) {
-    if (rootId === null || !renderGlassBreadcrumb) return null;
+    if (!renderGlassBreadcrumb) return null;
     const ancestors = trail.slice(0, -1);
     return renderGlassBreadcrumb({
       ancestors: ancestors.map((node) => ({
@@ -3979,7 +4254,7 @@ function BreadcrumbTrail({
       onNavigate: (id) => onNavigate(id, rootId),
       renderMenu: (trigger) => (
         <CollapsedCrumbs
-          hidden={ancestors.slice(0, -1)}
+          hidden={earlier}
           rootId={rootId}
           onNavigate={onNavigate}
           trigger={trigger}
@@ -3988,6 +4263,17 @@ function BreadcrumbTrail({
     });
   }
 
+  // With room, keep the top-level context and fold only two or more
+  // intervening ancestors. The compact trail puts all of them in the menu.
+  const collapse = earlier.length > 2;
+  const renderCrumb = (ancestor: Node) => (
+    <Crumb
+      key={ancestor.id}
+      ancestor={ancestor}
+      rootId={rootId}
+      onNavigate={onNavigate}
+    />
+  );
   return (
     <nav className="breadcrumb" aria-label="Breadcrumb">
       {/* Zooming out: the current root is the pivot (title -> list item). */}
@@ -3995,38 +4281,33 @@ function BreadcrumbTrail({
         type="button"
         size="icon"
         variant="ghost"
-        onClick={() => {
-          if (rootId === null) return;
-          onNavigate(null, rootId);
-        }}
+        aria-label="Home"
+        onClick={() => onNavigate(null, rootId)}
       >
         <HomeIcon />
       </Button>
-      {rootId &&
-        lead.map((ancestor) => (
-          <Crumb
-            key={ancestor.id}
-            ancestor={ancestor}
-            rootId={rootId}
-            onNavigate={onNavigate}
-          />
-        ))}
-      {rootId && hidden.length > 0 && (
-        <CollapsedCrumbs
-          hidden={hidden}
-          rootId={rootId}
-          onNavigate={onNavigate}
-        />
+      {earlier.length > 0 && (
+        <>
+          <span className="crumb-wide">
+            {(collapse ? earlier.slice(0, 1) : earlier).map(renderCrumb)}
+            {collapse && (
+              <CollapsedCrumbs
+                hidden={earlier.slice(1)}
+                rootId={rootId}
+                onNavigate={onNavigate}
+              />
+            )}
+          </span>
+          <span className="crumb-compact">
+            <CollapsedCrumbs
+              hidden={earlier}
+              rootId={rootId}
+              onNavigate={onNavigate}
+            />
+          </span>
+        </>
       )}
-      {rootId &&
-        tail.map((ancestor) => (
-          <Crumb
-            key={ancestor.id}
-            ancestor={ancestor}
-            rootId={rootId}
-            onNavigate={onNavigate}
-          />
-        ))}
+      {trail.slice(-2).map(renderCrumb)}
     </nav>
   );
 }
@@ -4040,16 +4321,17 @@ function Crumb({
   rootId: string;
   onNavigate: (toRootId: string | null, pivot: string) => void;
 }) {
+  const label = crumbLabel(ancestor);
   return (
     <span className="crumb">
       <ChevronRightIcon className="sep" size={13} />
-      <button
-        type="button"
+      <ActionButton
         className="crumb-link"
+        title={label}
         onClick={() => onNavigate(ancestor.id, rootId)}
       >
-        {crumbLabel(ancestor)}
-      </button>
+        {label}
+      </ActionButton>
     </span>
   );
 }
@@ -4063,7 +4345,7 @@ function Crumb({
  * titled `**Sprint goals**` wore its asterisks in the trail.
  *
  * Flattening rather than RENDERING the markup is the deliberate call. A crumb is
- * 12px wayfinding chrome that ellipsis-truncates; bold and code chips inside it
+ * wayfinding chrome that ellipsis-truncates; bold and code chips inside it
  * compete with the trail's own hierarchy. More decisively, a title can hold the
  * whole inline grammar — `[[node-links]]`, date tokens, `==highlights==` with a
  * leading colour emoji, `||spoilers||` — so a renderer covering only the four
@@ -4097,7 +4379,7 @@ function CollapsedCrumbs({
   hidden: Node[];
   rootId: string;
   onNavigate: (toRootId: string | null, pivot: string) => void;
-  /** Narrow screens: the glass toolbar's trigger. Without a Home crumb beside
+  /** Narrow screens: the phone toolbar's trigger. Without a Home crumb beside
    *  it, the menu lists Home first (ADR 0076). */
   trigger?: ReactElement<ComponentProps<"button">>;
 }) {
@@ -4106,13 +4388,12 @@ function CollapsedCrumbs({
       <DropdownMenuTrigger
         render={
           trigger ?? (
-            <button
-              type="button"
+            <ActionButton
               className="crumb-ellipsis"
               aria-label="Show hidden breadcrumbs"
             >
               <MoreIcon size={14} />
-            </button>
+            </ActionButton>
           )
         }
       />
@@ -4122,6 +4403,8 @@ function CollapsedCrumbs({
             ellipsis-truncates within it. */}
       <DropdownMenuContent
         align="start"
+        sideOffset={14}
+        appearance="desktop"
         className="w-[min(22rem,calc(100vw-1.5rem))]"
       >
         {trigger && (

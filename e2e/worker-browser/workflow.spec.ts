@@ -537,9 +537,12 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     backend.control("inspect", user.id);
   const protocol: unknown[] = [];
   let dropChanges = false;
+  let offline: Promise<void> | undefined;
+  let snapshots = 0;
   let recoveryHeld = false;
   let recoverySnapshots = 0;
   let deliveredSnapshots = 0;
+  let peerEditDelivered = false;
   let releaseSnapshot!: () => void;
   const snapshotGate = new Promise<void>((resolve) => {
     releaseSnapshot = resolve;
@@ -550,6 +553,7 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     server.onMessage(async (raw) => {
       const frame = JSON.parse(String(raw));
       protocol.push(frame);
+      if (offline) await offline;
       if (
         dropChanges &&
         frame.type === "change" &&
@@ -564,6 +568,15 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
         await snapshotGate;
       }
       socket.send(raw);
+      if (frame.type === "snapshot") snapshots++;
+      if (
+        frame.type === "change" &&
+        frame.ops.some(
+          (op: { value?: { text: string } }) =>
+            op.value?.text === "Peer sentinel!?",
+        )
+      )
+        peerEditDelivered = true;
       if (dropChanges && frame.type === "snapshot") deliveredSnapshots++;
     });
   });
@@ -647,10 +660,10 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     );
     dropChanges = false;
 
-    // A later peer update must become visible: an overlay retained forever is wrong too.
+    // Peer text must replace a stale focused value before the next keystroke.
+    await placeCaret(editor(page, split.id), "end");
     await placeCaret(editor(peer, split.id), "end");
     await peer.keyboard.type("-peer");
-    await editor(page, "rapid").click();
     await expect(editor(page, split.id)).toHaveText("D-peer");
 
     // No readiness/focus waits between these native edits. Field generations
@@ -673,6 +686,13 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
         ];
       })
       .toEqual(["Before **guide** ", "X", "Yafter"]);
+    // An ordinary split is undoable once the peer has seen it.
+    await placeCaret(editor(page, "a"), 1);
+    await page.keyboard.press("Enter");
+    await expect(editor(peer, "a")).toHaveText("A");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(editor(peer, "a")).toHaveText("ABC");
+    await expect(editor(page, "a")).toHaveText("ABC");
     const committed = await inspect();
     for (const node of committed.nodes)
       await expect(editor(peer, node.id)).toHaveText(
@@ -684,10 +704,191 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
         node.text.replaceAll("**", ""),
       );
     expect((await inspect()).nodes).toEqual(committed.nodes);
+
+    // Hold the HTTP acknowledgement, not the echo. TanStack can queue a peer
+    // frame behind the persisting split even after the socket delivered it.
+    let acknowledge!: () => void;
+    const held = new Promise<void>((resolve) => {
+      acknowledge = resolve;
+    });
+    let posts = 0;
+    await page.route("**/api/nodes", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      posts++;
+      if (posts !== 1) return route.continue();
+      const response = await route.fetch();
+      await held;
+      await route.fulfill({ response });
+    });
+    try {
+      await placeCaret(editor(page, "a"), 1);
+      await page.keyboard.press("Enter");
+      await expect(editor(peer, "a")).toHaveText("A");
+      await page.keyboard.press("ControlOrMeta+z");
+      await placeCaret(editor(peer, "sentinel"), "end");
+      await peer.keyboard.type("?");
+      await expect.poll(() => peerEditDelivered).toBe(true);
+    } finally {
+      acknowledge();
+    }
+    await expect(
+      page.getByText("History cleared", { exact: true }),
+    ).toBeVisible();
+    await expect(editor(page, "sentinel")).toHaveText("Peer sentinel!?");
+    const afterUndo = await inspect();
+    const suffix = afterUndo.nodes.find((node) => node.prevSiblingId === "a")!;
+    expect(suffix.text).toBe("BC");
+    for (const tab of [peer, page]) {
+      await expect(editor(tab, "a")).toHaveText("A");
+      await expect(editor(tab, suffix.id)).toHaveText("BC");
+    }
+    await page.reload();
+    await expect(editor(page, "sentinel")).toHaveText("Peer sentinel!?");
+    await expect(editor(page, suffix.id)).toHaveText("BC");
+    expect(posts).toBe(1);
+    expect((await inspect()).nodes).toEqual(afterUndo.nodes);
     await writeFile(
       info.outputPath("committed-outline.json"),
-      JSON.stringify(committed, null, 2),
+      JSON.stringify(afterUndo, null, 2),
     );
+
+    // Lose the first send, then reconnect. Both the text
+    // retry and the queued split were planned against the unsplit BC.
+    let reconnect!: () => void;
+    offline = new Promise<void>((resolve) => {
+      reconnect = resolve;
+    });
+    let attempts = 0;
+    await page.route("**/api/nodes", async (route) => {
+      if (++attempts === 1) return route.abort("internetdisconnected");
+      await offline;
+      await route.continue();
+    });
+    const patch = page.waitForResponse(
+      (r) => r.url().endsWith("/api/nodes") && r.request().method() === "PATCH",
+    );
+    const batch = page.waitForResponse(
+      (r) => r.url().endsWith("/api/nodes") && r.request().method() === "POST",
+    );
+    await placeCaret(editor(page, suffix.id), 1);
+    await page.keyboard.type("x");
+    await page.keyboard.press("Enter");
+    await expect(editor(page, suffix.id)).toHaveText("Bx");
+    await placeCaret(editor(peer, suffix.id), 1);
+    await peer.keyboard.press("Enter");
+    await expect
+      .poll(
+        async () =>
+          (await inspect()).nodes.find((n) => n.id === suffix.id)?.text,
+      )
+      .toBe("B");
+    const saved = await inspect();
+    const tail = saved.nodes.find((n) => n.prevSiblingId === suffix.id)!;
+    expect(tail.text).toBe("C");
+    reconnect();
+    await page.keyboard.press("ControlOrMeta+z");
+    expect([(await patch).status(), (await batch).status()]).toEqual([
+      409, 409,
+    ]);
+    await expect(editor(page, tail.id)).toHaveText("C");
+    await page.reload();
+    await expect(editor(page, suffix.id)).toHaveText("B");
+    await expect(editor(page, tail.id)).toHaveText("C");
+    expect(
+      await page.evaluate(() =>
+        Object.keys(localStorage)
+          .filter((key) => key.startsWith("dotflowy:draft:"))
+          .map((key) => localStorage.getItem(key)),
+      ),
+    ).toContain("BxC");
+    expect((await inspect()).nodes).toEqual(saved.nodes);
+
+    // Splitting D-peer only needs to relink EF, not rewrite its text.
+    offline = new Promise<void>((resolve) => {
+      reconnect = resolve;
+    });
+    await placeCaret(editor(page, split.id), 1);
+    await page.keyboard.press("Enter");
+    await expect(editor(page, split.id)).toHaveText("D");
+    await placeCaret(editor(peer, newer.id), "end");
+    await peer.keyboard.type("!");
+    await expect
+      .poll(
+        async () =>
+          (await inspect()).nodes.find((n) => n.id === newer.id)?.text,
+      )
+      .toBe("EF!");
+    reconnect();
+    await expect(editor(peer, split.id)).toHaveText("D");
+    const merged = (await inspect()).nodes;
+    const right = merged.find((n) => n.prevSiblingId === split.id)!;
+    expect(right.text).toBe("-peer");
+    expect(merged.find((n) => n.id === newer.id)).toMatchObject({
+      text: "EF!",
+      prevSiblingId: right.id,
+    });
+    await expect(editor(page, newer.id)).toHaveText("EF!");
+
+    // Miss our echo and a peer edit. A third tab restores our exact text,
+    // so the gap snapshot alone cannot identify who last edited the row.
+    const third = await context.newPage();
+    await third.goto(origin);
+    await expect(editor(third, "a")).toHaveText("A");
+    dropChanges = true;
+    await placeCaret(editor(page, "a"), "end");
+    await page.keyboard.type("b");
+    await expect(editor(peer, "a")).toHaveText("Ab");
+    await placeCaret(editor(peer, "a"), "end");
+    await peer.keyboard.type("c");
+    await expect(editor(third, "a")).toHaveText("Abc");
+    dropChanges = false;
+    const beforeRecovery = snapshots;
+    await placeCaret(editor(third, "a"), "end");
+    await third.keyboard.press("Backspace");
+    await expect.poll(() => snapshots).toBeGreaterThan(beforeRecovery);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(
+      page.getByText("History cleared", { exact: true }),
+    ).toBeVisible();
+    await expect(editor(page, "a")).toHaveText("Ab");
+
+    // Lose the split response after a peer has joined the halves back together.
+    let releaseReply!: () => void;
+    const joined = new Promise<void>((resolve) => {
+      releaseReply = resolve;
+    });
+    await third.route(
+      "**/api/nodes",
+      async (route) => {
+        await route.fetch();
+        await joined;
+        await route.abort("failed");
+      },
+      { times: 1 },
+    );
+    await placeCaret(editor(third, "a"), 1);
+    await third.keyboard.press("Enter");
+    try {
+      await expect(editor(peer, "a")).toHaveText("A");
+      const half = (await inspect()).nodes.find(
+        (node) => node.prevSiblingId === "a",
+      )!;
+      await placeCaret(editor(peer, half.id), 0);
+      // Demote the bullet, delete the marker, then join the text.
+      for (let i = 0; i < 3; i++) await peer.keyboard.press("Backspace");
+      await expect(editor(page, "a")).toHaveText("Ab");
+    } finally {
+      releaseReply();
+    }
+    const retry = await third.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().endsWith("/api/nodes"),
+    );
+    expect(retry.status()).toBe(200);
+    await third.reload();
+    await expect(editor(third, "a")).toHaveText("Ab");
+    expect(
+      (await inspect()).nodes.find((node) => node.prevSiblingId === "a")?.id,
+    ).toBe(suffix.id);
   } finally {
     releaseSnapshot();
     await writeFile(
@@ -1072,11 +1273,9 @@ test("MCP sign-in requires consent and Settings revokes the issued grant", async
     page.getByText("Keep access through refresh tokens when you are away."),
   ).toBeVisible();
   await expect(
-    page.getByText("Send feedback when you ask and view what you've sent."),
+    page.getByText("Send feedback when you ask and view what you’ve sent."),
   ).toBeVisible();
-  await expect(
-    page.getByText("This admin connection can also read the feedback inbox."),
-  ).toHaveCount(0);
+  await expect(page.getByText("This admin connection")).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("consent.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(
@@ -1125,10 +1324,12 @@ test("MCP sign-in requires consent and Settings revokes the issued grant", async
   await page.screenshot({ path: info.outputPath("authorized-apps.png") });
   page.once("dialog", (dialog) => dialog.accept());
   await page
-    .getByRole("button", { name: "Revoke Local review client" })
+    .getByRole("button", { name: "Revoke access for Local review client" })
     .click();
   await expect(
-    connections.getByRole("button", { name: "Revoke Local review client" }),
+    connections.getByRole("button", {
+      name: "Revoke access for Local review client",
+    }),
   ).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("revoked.png") });
   expect(
@@ -1153,10 +1354,12 @@ test("MCP sign-in requires consent and Settings revokes the issued grant", async
     0,
   );
   await page.screenshot({ path: info.outputPath("consent-expired.png") });
-  const keyNotice = "This admin key can also read the feedback inbox.";
+  const keyNotice = "This admin key can also read the feedback inbox";
   const openKeys = async () => {
     await page.goto(`${origin}/settings#capture-keys`);
-    await page.getByRole("button", { name: "Manage", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Manage API keys", exact: true })
+      .click();
     await expect(page.getByRole("heading", { name: "API keys" })).toBeVisible();
   };
   await openKeys();
@@ -1188,7 +1391,9 @@ test("MCP sign-in requires consent and Settings revokes the issued grant", async
     .run();
   await page.goto(authorizeUrl);
   await expect(
-    page.getByText("This admin connection can also read the feedback inbox."),
+    page.getByText(
+      "This admin connection can also read the feedback inbox, mark reports complete, and reopen them.",
+    ),
   ).toBeVisible();
   await page.screenshot({ path: info.outputPath("consent-admin.png") });
   const created = await context.request.post(`${origin}/api/keys`, {
@@ -1199,7 +1404,7 @@ test("MCP sign-in requires consent and Settings revokes the issued grant", async
   await openKeys();
   await expect(page.getByText(keyNotice)).toHaveCount(0);
   await page.getByRole("button", { name: "Read-only", exact: true }).click();
-  await expect(page.getByText(keyNotice)).toBeVisible();
+  await expect(page.getByText(keyNotice)).toHaveText(`${keyNotice}.`);
   await page.screenshot({
     path: info.outputPath("keys-admin-read.png"),
     animations: "disabled",
@@ -1207,7 +1412,9 @@ test("MCP sign-in requires consent and Settings revokes the issued grant", async
   await page
     .getByRole("button", { name: "Read and write", exact: true })
     .click();
-  await expect(page.getByText(keyNotice)).toBeVisible();
+  await expect(page.getByText(keyNotice)).toContainText(
+    "mark reports complete, and reopen them",
+  );
   await page.screenshot({
     path: info.outputPath("keys-admin-write.png"),
     animations: "disabled",

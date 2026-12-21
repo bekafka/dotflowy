@@ -18,6 +18,7 @@ import { createPortal } from "react-dom";
 
 import { BanIcon, CheckIcon } from "@/lib/icons";
 import { cn } from "@/lib/utils";
+import { ActionButton } from "@/plugins/kit";
 
 import type { NodeCommands } from "../../components/node-commands";
 import type { PluginContext } from "../types";
@@ -35,7 +36,7 @@ import { replaceTokenInNode } from "../token-kit";
 /** Splice the recolored (or un-highlighted, with `color: null`) run over the
  *  old one in the node's LIVE text. Exported for tests; pure except the one
  *  tree read + the onTextChange write. */
-export function applyHighlightEdit(
+function applyHighlightEdit(
   nodeId: string,
   oldRun: string,
   color: HighlightColor | null,
@@ -88,7 +89,7 @@ const ROW_CLASS =
  * (right-click), clamped on screen, dismissed on outside pointerdown or
  * Escape -- TagColorMenu's mechanics on a Bear-shaped body.
  */
-export function HighlightColorMenu({
+function HighlightColorMenu({
   token,
   x,
   y,
@@ -119,9 +120,9 @@ export function HighlightColorMenu({
       style={{ left, top }}
     >
       {ROWS.map(({ color, label }) => (
-        <button
+        <ActionButton
           key={color}
-          type="button"
+
           role="menuitemradio"
           aria-checked={current === color}
           aria-label={
@@ -144,11 +145,10 @@ export function HighlightColorMenu({
             style={{ background: `var(--tag-${color})` }}
           />
           {label}
-        </button>
+        </ActionButton>
       ))}
       <div role="separator" className="my-1 h-px bg-border" />
-      <button
-        type="button"
+      <ActionButton
         role="menuitem"
         aria-label="Remove highlight"
         className={cn(ROW_CLASS, "text-muted-foreground")}
@@ -156,7 +156,7 @@ export function HighlightColorMenu({
       >
         <BanIcon className="size-3.5 shrink-0" />
         Remove highlight
-      </button>
+      </ActionButton>
     </div>,
     document.body,
   );

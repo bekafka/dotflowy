@@ -223,11 +223,16 @@ test("Pomodoro takes automatic breaks, waits for each round and excludes breaks 
   await band(page)
     .getByRole("button", { name: "Start round 2", exact: true })
     .click();
+  await expect(
+    band(page).getByRole("img", {
+      name: "Round 2; 2 rounds before a long break",
+    }),
+  ).toBeVisible();
   await page.clock.fastForward(2 * 60_000);
   await expect(band(page)).toHaveAttribute("data-focus-phase", "break");
-  await expect(band(page).getByLabel("Focus time remaining")).toHaveText(
-    "3:00",
-  );
+  await expect(
+    band(page).getByRole("timer", { name: "Focus time remaining" }),
+  ).toHaveText("3:00");
   await band(page).getByRole("button", { name: "Done", exact: true }).click();
   await band(page)
     .getByRole("textbox", { name: "How did it go?" })
@@ -366,10 +371,10 @@ test("slash start, remembered custom length, cross-tab pause, reload, extension 
     .click();
   // A length saves when its field is left; Enter leaves it.
   await page
-    .getByRole("spinbutton", { name: "Focus minutes", exact: true })
+    .getByRole("spinbutton", { name: "Focus time", exact: true })
     .fill("3");
   await page
-    .getByRole("spinbutton", { name: "Focus minutes", exact: true })
+    .getByRole("spinbutton", { name: "Focus time", exact: true })
     .press("Enter");
   await page.getByRole("switch", { name: "Sounds", exact: true }).click();
   await expect(
@@ -414,7 +419,7 @@ test("slash start, remembered custom length, cross-tab pause, reload, extension 
   await page.goto("/settings#focus");
   await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
   await expect(
-    page.getByRole("spinbutton", { name: "Focus minutes", exact: true }),
+    page.getByRole("spinbutton", { name: "Focus time", exact: true }),
   ).toHaveValue("3");
   await expect(
     page.getByRole("switch", { name: "Sounds", exact: true }),
@@ -513,11 +518,11 @@ test("Tab moves between Focus lengths while the previous one saves", async ({
   await seedOutline(page, TREE);
   await page.goto("/settings#focus");
   const focus = page.getByRole("spinbutton", {
-    name: "Focus minutes",
+    name: "Focus time",
     exact: true,
   });
   const pause = page.getByRole("spinbutton", {
-    name: "Break minutes",
+    name: "Short break",
     exact: true,
   });
   await expect(focus).toBeEnabled({ timeout: 15000 });
@@ -584,7 +589,7 @@ test("a rejected Focus sessions off-save keeps the running session", async ({
     releaseSave();
   }
   await expect(
-    page.getByText("Couldn't save this setting. Try again."),
+    page.getByText("Couldn’t save this setting. Try again."),
   ).toBeVisible();
   await expect(band(page)).toContainText("Finish the draft");
   expect(

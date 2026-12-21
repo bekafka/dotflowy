@@ -11,7 +11,6 @@ import { DialogTrigger } from "react-aria-components/Dialog";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
 
-import { MenuSheetButton, MenuSheetContent } from "../menu-sheet";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -23,6 +22,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuGroup,
 } from "./dropdown-menu";
+import { MenuSheetButton, MenuSheetContent } from "./menu-sheet";
 import { Separator } from "./separator";
 
 const MobileMenu = createContext<{
@@ -86,8 +86,10 @@ export function ResponsiveMenuTrigger(
 }
 
 export function ResponsiveMenuContent({
+  appearance,
   children,
   align,
+  sideOffset,
   className,
 }: ComponentProps<typeof DropdownMenuContent>) {
   const mobile = useContext(MobileMenu);
@@ -121,16 +123,22 @@ export function ResponsiveMenuContent({
       </div>
     </MenuSheetContent>
   ) : (
-    <DropdownMenuContent align={align} className={className}>
+    <DropdownMenuContent
+      appearance={appearance}
+      align={align}
+      sideOffset={sideOffset}
+      className={className}
+    >
       <DropdownMenuGroup>{children}</DropdownMenuGroup>
     </DropdownMenuContent>
   );
 }
 
 const itemClass =
-  "flex min-h-11 w-full items-center gap-3 rounded-md px-3 py-2 text-left text-sm hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0";
+  "flex min-h-11 w-full items-center gap-3 rounded-md px-3 py-2 text-start text-sm hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0";
 
 export function ResponsiveMenuItem({
+  appearance,
   children,
   onClick,
   onAfterClose,
@@ -139,7 +147,7 @@ export function ResponsiveMenuItem({
   ...props
 }: Pick<
   ComponentProps<typeof DropdownMenuItem>,
-  "children" | "className" | "variant" | "disabled"
+  "children" | "className" | "variant" | "appearance" | "disabled"
 > & {
   "data-unseen"?: string;
   onClick?: () => void;
@@ -154,6 +162,7 @@ export function ResponsiveMenuItem({
       role="menuitem"
       className={cn(
         itemClass,
+        appearance === "emphasis" && "font-medium",
         variant === "destructive" && "text-destructive",
         className,
       )}
@@ -167,6 +176,7 @@ export function ResponsiveMenuItem({
     </button>
   ) : (
     <DropdownMenuItem
+      appearance={appearance}
       onClick={() => {
         onClick?.();
         onAfterClose?.();
@@ -196,7 +206,7 @@ export function ResponsiveMenuCheckboxItem({
       onClick={() => onCheckedChange?.(!checked)}
     >
       {children}
-      <span aria-hidden="true" className="ml-auto">
+      <span aria-hidden="true" className="ms-auto">
         {checked ? "✓" : ""}
       </span>
     </button>
@@ -265,7 +275,7 @@ export function ResponsiveMenuRadioItem({
         }}
       >
         {children}
-        <span aria-hidden="true" className="ml-auto">
+        <span aria-hidden="true" className="ms-auto">
           {checked ? "✓" : ""}
         </span>
       </button>

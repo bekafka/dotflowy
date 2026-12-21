@@ -30,7 +30,7 @@ const row = (page: Page, id: string) =>
   page.locator(`li[data-node-id="${id}"]`);
 const suggestions = (page: Page) =>
   page.getByRole("dialog", { name: "Find" }).getByRole("group", {
-    name: "Suggestions",
+    name: /^(Suggestions|Your sources|Other sources)$/,
   });
 const option = (page: Page, name: string | RegExp) =>
   suggestions(page).getByRole("option", { name, exact: true });
@@ -65,12 +65,130 @@ test("browser autocomplete and Worker search register the same operator metadata
   expect(metadata.browser.map((info: { key: string }) => info.key)).toEqual([
     "is",
     "has",
+    "source",
+    "from",
     "highlight",
   ]);
   await summon(page);
   await findInput(page).fill("highlight:");
   await expect(option(page, "highlight:red")).toBeVisible();
   await expect(option(page, "highlight:blue")).toBeVisible();
+  await findInput(page).fill("from:");
+  await expect(
+    option(page, /Claude Code from:claude-code/)
+      .locator("svg")
+      .first(),
+  ).toBeVisible();
+  await option(page, /Sandbar Stream from:sandbar/).click();
+  await expect(findInput(page)).toHaveValue("from:sandbar ");
+});
+
+test("Find prioritizes used sources and quotes custom app names", async ({
+  page,
+}) => {
+  await seedOutline(page, [
+    {
+      id: "one",
+      parentId: null,
+      prevSiblingId: null,
+      text: "Flight",
+      origin: "Dots",
+    },
+    {
+      id: "two",
+      parentId: null,
+      prevSiblingId: "one",
+      text: "Train",
+      origin: "My Assistant",
+    },
+    {
+      id: "three",
+      parentId: null,
+      prevSiblingId: "two",
+      text: "Hotel",
+      origin: "my assistant",
+    },
+  ]);
+  await openSeededOutline(page, { anchorId: "one" });
+  await page.keyboard.press("ControlOrMeta+k");
+  const find = findInput(page);
+  await find.fill("from:");
+  await expect(suggestions(page).first()).toHaveAccessibleName("Your sources");
+  await expect(suggestions(page).first().getByRole("option")).toHaveCount(2);
+  await expect(option(page, /Dots from:dots/)).toHaveCount(1);
+  await expect(option(page, /Pi from:pi$/)).toHaveCount(1);
+  await find.fill("from:my");
+  await option(page, /My Assistant from:"my assistant"/).click();
+  await expect(find).toHaveValue('from:"my assistant" ');
+  await expect(page.locator('[data-result-id="two"]')).toBeVisible();
+  await expect(page.locator('[data-result-id="three"]')).toBeVisible();
+  await expect(page.locator('[data-result-id="one"]')).toHaveCount(0);
+});
+
+test("Command K filters lead to app, service, type, link and domain searches", async ({
+  page,
+}) => {
+  await seedOutline(
+    page,
+    [
+      {
+        id: "mail",
+        parentId: null,
+        prevSiblingId: null,
+        text: "Invoice https://example.com",
+        origin: "Muse",
+      },
+      {
+        id: "other",
+        parentId: null,
+        prevSiblingId: "mail",
+        text: "Invoice",
+        origin: "Claude",
+      },
+    ],
+    {
+      sourceLinks: [
+        {
+          nodeId: "mail",
+          url: "https://mail.google.com/mail/u/0/#inbox/0123456789abcdef",
+        },
+      ],
+    },
+  );
+  await openSeededOutline(page, { anchorId: "mail" });
+  await page.keyboard.press("ControlOrMeta+k");
+  const find = findInput(page);
+  await find.fill("Invoice");
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  await button("Filters").click();
+  await button("Created by").press("Enter");
+  await expect(find).toHaveValue("Invoice from:");
+  await expect(find).toBeFocused();
+  await page.keyboard.type("mu");
+  await expect(find).toHaveValue("Invoice from:mu");
+  await option(page, /Muse from:muse$/).click();
+  await expect(find).toHaveValue("Invoice from:muse ");
+  await expect(page.locator('[data-result-id="other"]')).toHaveCount(0);
+  await button("Original service").click();
+  await option(page, "source:gmail").click();
+  await button("Node type").click();
+  await option(page, "is:agent").click();
+  await page
+    .getByRole("group", { name: "Source link", exact: true })
+    .getByRole("button", { name: "Yes" })
+    .click();
+  await button("Link domain").click();
+  await find.pressSequentially("example.com");
+  await expect(find).toHaveValue(
+    "Invoice from:muse source:gmail is:agent has:source-link site:example.com",
+  );
+  await expect(button("Filters (5)")).toBeVisible();
+  await expect(page.locator('[data-result-id="mail"]')).toBeVisible();
+  await button("Remove Created by Muse filter").click();
+  await expect(find).toHaveValue(
+    "Invoice source:gmail is:agent has:source-link site:example.com",
+  );
 });
 
 test("typing `is:` lists its values incl. todo; click inserts, Shift+Enter filters", async ({

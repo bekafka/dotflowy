@@ -131,7 +131,7 @@ test("failed permission write makes zero embed requests", async ({ page }) => {
   const permission = await openPermission(page);
   await permission.getByRole("button", { name: "Allow embeds" }).click();
   await expect(permission.getByRole("alert")).toContainText(
-    "Couldn't save permission",
+    "Couldn’t save permission",
   );
   expect(requests()).toBe(0);
   await expect(page.locator("iframe")).toHaveCount(0);
@@ -166,6 +166,11 @@ test("disabled plugin keeps source links and children without provider requests"
     page.locator(".zoomed-title-text").getByRole("link"),
   ).toBeVisible();
   await expect(page.locator("iframe")).toHaveCount(0);
+  await page.getByRole("button", { name: "Present this page" }).click();
+  const slide = page.locator("[role=dialog] article");
+  await expect(slide.locator(".node-text a")).toHaveAttribute("href", URL);
+  await expect(slide.locator("[data-embed-body], iframe")).toHaveCount(0);
+  expect(requests()).toBe(0);
 });
 
 test("provider failure keeps notes and falls back to Link", async ({
@@ -230,12 +235,16 @@ test("X uses the official client widget without sending tweet data to the Worker
   );
   // The real left-aligned widget floats and grows after its initial render.
   // Both the body and following rows must accommodate its full outer height.
+  // Layout can land a 1/64px step short when the row sits at a fractional
+  // offset, so compare to the nearest pixel.
   const reveal = body(page).locator("[data-embed-reveal]");
-  await expect(reveal).toHaveCSS("height", "245px");
+  const revealHeight = () =>
+    reveal.evaluate((el) => Math.round(el.getBoundingClientRect().height));
+  await expect.poll(revealHeight).toBe(245);
   await page.getByTestId("official-x-widget").evaluate((el) => {
     el.style.height = "310px";
   });
-  await expect(reveal).toHaveCSS("height", "330px");
+  await expect.poll(revealHeight).toBe(330);
   expect(workerRequests).toBe(0);
 });
 
@@ -584,6 +593,99 @@ test("a preview resolving above the edited row preserves caret and screen positi
   ).toBe(true);
 });
 
+for (const [provider, viewport] of [
+  ["youtube", { width: 1280, height: 720 }],
+  ["youtube", { width: 390, height: 760 }],
+  ["x", { width: 1280, height: 720 }],
+  ["x", { width: 390, height: 760 }],
+] as const) {
+  test(`${provider === "x" ? "an X" : "a YouTube"} embed scrolled back into the window keeps its height at ${viewport.width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport);
+    await mockProvider(page);
+    // A real provider frame or widget takes a moment to reload on every remount.
+    await page.route("https://www.youtube.com/embed/**", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await route.fallback();
+    });
+    await page.route("https://platform.twitter.com/widgets.js", (route) =>
+      route.fulfill({
+        contentType: "application/javascript",
+        body: `window.twttr={widgets:{createTweet:async(id,element)=>{await new Promise(r=>setTimeout(r,400));const tweet=document.createElement("article");tweet.setAttribute("data-testid","official-x-widget");tweet.style.cssText="height:300px";tweet.textContent="Tweet "+id;element.append(tweet);return tweet}}};`,
+      }),
+    );
+    const tail = (prefix: string, n: number, after: string | null) =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `${prefix}${i}`,
+        parentId: null,
+        prevSiblingId: i ? `${prefix}${i - 1}` : after,
+        text: `Note ${prefix} ${i}`,
+      }));
+    await seedOutline(
+      page,
+      [
+        ...tail("above", 10, null),
+        {
+          ...TREE[0]!,
+          prevSiblingId: "above9",
+          text: provider === "x" ? "https://x.com/user/status/123456" : URL,
+        },
+        ...tail("below", 80, "media"),
+      ],
+      { kv: { "account-prefs": [allowed] } },
+    );
+    await page.goto("/");
+    const row = page.locator('li[data-node-id="media"]');
+    if (provider === "x")
+      await expect(page.getByTestId("official-x-widget")).toBeVisible({
+        timeout: 15000,
+      });
+    else
+      await expect(body(page).locator("iframe")).toHaveCSS("opacity", "1", {
+        timeout: 15000,
+      });
+    await expect
+      .poll(() => row.evaluate((el) => el.getBoundingClientRect().height))
+      .toBeGreaterThan(150);
+    // Let the reveal animation settle before reading the loaded height.
+    await page.waitForTimeout(300);
+    const height = await row.evaluate(
+      (el) => el.getBoundingClientRect().height,
+    );
+    await page.mouse.move(viewport.width / 2, viewport.height / 2);
+    await page.mouse.wheel(0, 3600);
+    await expect(row).toHaveCount(0);
+    // Scroll back until the row remounts in the overscan above the viewport,
+    // then sample its height every frame while the frame reloads.
+    const sampled = page.evaluate(
+      () =>
+        new Promise<number[]>((resolve) => {
+          const heights: number[] = [];
+          let start = 0;
+          const sample = () => {
+            const el = document.querySelector('li[data-node-id="media"]');
+            if (el) {
+              start ||= performance.now();
+              heights.push(el.getBoundingClientRect().height);
+            }
+            if (!start || performance.now() - start < 1_000)
+              requestAnimationFrame(sample);
+            else resolve(heights);
+          };
+          sample();
+        }),
+    );
+    await page.mouse.wheel(0, -1800);
+    await expect(async () => {
+      await page.mouse.wheel(0, -100);
+      await expect(row).toHaveCount(1, { timeout: 100 });
+    }).toPass({ intervals: [0] });
+    const heights = await sampled;
+    for (const h of heights) expect(h).toBeCloseTo(height, 0);
+  });
+}
+
 test("saved consent waits for the initial account read", async ({ page }) => {
   const requests = await mockProvider(page);
   await seedOutline(page, TREE, { kv: { "account-prefs": [allowed] } });
@@ -717,21 +819,24 @@ test("failed revocation stays locally off and Settings retries revocation, not a
   // The anchor opens Embeds' options, as the Cmd+K permission action does.
   await page.goto("/settings#embeds");
   const permission = page.getByRole("switch", {
-    name: "Allow external embeds",
+    name: "Load external embeds automatically",
   });
   await permission.waitFor({ state: "visible" });
   await expect(permission).toBeChecked();
   await permission.click();
   await expect(permission).not.toBeChecked();
   await expect(
-    page.getByRole("button", { name: "Retry revocation" }),
+    page.getByRole("alert").getByRole("button", { name: "Try again" }),
   ).toBeVisible();
   await page.screenshot({
     path: ".amp/in/artifacts/embed-settings-revoke.png",
     fullPage: true,
   });
   reject = false;
-  await page.getByRole("button", { name: "Retry revocation" }).click();
+  await page
+    .getByRole("alert")
+    .getByRole("button", { name: "Try again" })
+    .click();
   await expect(permission).toBeEnabled();
   expect(saved).toEqual([false, false]);
   await openSeededOutline(page, { anchorId: "media" });
@@ -872,7 +977,7 @@ for (const width of [1168, 320]) {
     await pencil.click();
     const editor = page.getByRole("dialog", { name: "Edit link" });
     await expect(editor).toBeVisible();
-    if (width < 768) await expect(editor.locator(".lg-sheet")).toBeVisible();
+    if (width < 768) await expect(editor).toBeVisible();
     await expect(viewport).toHaveJSProperty("clientWidth", viewportWidth);
     await expect(viewport).toHaveJSProperty("scrollLeft", scrollLeft);
     await page.keyboard.press("Escape");
@@ -956,7 +1061,7 @@ for (const width of [1280, 390]) {
     });
     const editor = page.getByRole("dialog", { name: "Edit link" });
     const settleEditor = async () => {
-      if (width < 768) await expect(editor.locator(".lg-sheet")).toBeVisible();
+      if (width < 768) await expect(editor).toBeVisible();
     };
     const saved = () =>
       page.evaluate(
@@ -1312,7 +1417,7 @@ test.describe("mobile link editor sheet", () => {
       .poll(() =>
         editor.evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
       )
-      .toBe(await page.evaluate(() => innerHeight));
+      .toBe(await page.evaluate(() => innerHeight - 8));
     await editor.getByRole("button", { name: "Cancel", exact: true }).tap();
     await expect(pencil).toBeFocused();
 
@@ -1351,9 +1456,9 @@ test.describe("mobile link editor sheet", () => {
       await expect(editor).toBeVisible();
       await expect
         .poll(() =>
-          editor
-            .locator(".lg-sheet")
-            .evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
+          editor.evaluate((el) =>
+            Math.round(el.getBoundingClientRect().bottom),
+          ),
         )
         .toBe(await page.evaluate(() => innerHeight - 8));
       // Opening the choices should not summon the keyboard before a field is tapped.
@@ -1363,7 +1468,9 @@ test.describe("mobile link editor sheet", () => {
       if (dismiss === "Escape") await page.keyboard.press("Escape");
       else if (dismiss === "backdrop") await page.touchscreen.tap(4, 4);
       else if (dismiss === "swipe") {
-        const handle = await page.locator(".lg-sheet-handle").boundingBox();
+        const handle = await page
+          .locator('[data-slot="drawer-swipe-handle"]')
+          .boundingBox();
         const x = handle!.x + handle!.width / 2;
         const y = handle!.y + handle!.height / 2;
         // Native snap positions are a viewport apart. A short partial pull is
@@ -1418,12 +1525,12 @@ test.describe("mobile link editor sheet", () => {
     await editor.getByLabel("Link text").fill("Keep my draft");
     await editor.getByRole("button", { name: "Plain URL", exact: true }).tap();
     await page.setViewportSize({ width: 768, height: 844 });
-    await expect(page.locator(".lg-sheet")).toHaveCount(0);
+    await expect(page.locator(".menu-sheet")).toHaveCount(0);
     await expect(editor.getByLabel("Link text")).toHaveValue("Keep my draft");
     await expect(editor.getByLabel("Link text")).toBeDisabled();
     await expect(editor.getByLabel("Link URL")).toBeFocused();
     await page.setViewportSize({ width: 320, height: 640 });
-    await expect(editor.locator(".lg-sheet")).toBeVisible();
+    await expect(editor).toBeVisible();
     await expect(editor.getByLabel("Link text")).toHaveValue("Keep my draft");
     await expect(
       editor.getByRole("button", { name: "Embed", exact: true }),
@@ -1433,15 +1540,13 @@ test.describe("mobile link editor sheet", () => {
     ).toBeVisible();
     await expect
       .poll(() =>
-        editor
-          .locator(".lg-sheet")
-          .evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
+        editor.evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
       )
       .toBe(632);
-    const box = await editor.locator(".lg-sheet").boundingBox();
+    const box = await editor.boundingBox();
     expect(box!.x).toBeGreaterThanOrEqual(8);
     expect(box!.x + box!.width).toBeLessThanOrEqual(312);
-    // The package sheet has no content inset; the form keeps every field and
+    // The form keeps every field and
     // action off its edges, and Done clear of the rounded bottom corner.
     const done = editor.getByRole("button", { name: "Done", exact: true });
     for (const control of [
@@ -1456,7 +1561,7 @@ test.describe("mobile link editor sheet", () => {
       expect(box!.x + box!.width - (inner.x + inner.width)).toBeGreaterThan(8);
     }
     await editor
-      .locator(".lg-sheet-content")
+      .locator(".menu-sheet-content")
       .evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
     const action = (await done.boundingBox())!;
     expect(box!.y + box!.height - (action.y + action.height)).toBeGreaterThan(

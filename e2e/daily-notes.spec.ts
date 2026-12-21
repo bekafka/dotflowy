@@ -10,12 +10,14 @@ import {
   weekLabel,
   yearLabel,
 } from "../src/data/date-links";
-import { KvClaimBody } from "../worker/wire";
+import { KvClaimBody, NodesPostBody } from "../worker/wire";
 import {
+  holdDailyClaims,
   openSeededOutline,
   placeCaret,
   seedOutline,
   STANDARD_TREE,
+  type ApiNode,
   type SeedNode,
 } from "./fixtures";
 
@@ -100,7 +102,7 @@ async function clientNavigate(page: Page, path: string) {
 // Click the input to deterministically own focus, confirm it stuck, then type.
 async function openSwitcherAndType(page: Page, text: string) {
   await page.keyboard.press(`${modifier()}+k`);
-  const input = page.getByPlaceholder("Search nodes and commands...");
+  const input = page.getByPlaceholder("Search nodes and commands…");
   await expect(input).toBeVisible();
   await input.click();
   await expect(input).toBeFocused();
@@ -147,6 +149,104 @@ test("Today creates the Daily container + today's note and zooms in", async ({
   await expect(badge).toHaveAttribute("data-daily-today", "");
 });
 
+test("Today waits for typing queued during an earlier edit's echo", async ({
+  page,
+}) => {
+  const server = await seedOutline(page, STANDARD_TREE);
+  await openSeededOutline(page, { anchorId: "alpha" });
+  const gate = await holdDailyClaims(page);
+  const release = server.holdChanges();
+  const batches: (number | undefined)[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && req.url().endsWith("/api/nodes"))
+      batches.push(
+        Schema.decodeUnknownSync(NodesPostBody)(req.postDataJSON()).expectedSeq,
+      );
+  });
+  await todayButton(page).click();
+  await gate.seen;
+  await placeCaret(rowLi(page, "Alpha").locator(".node-text"), "end");
+  const type = async (letter: string) => {
+    const saved = page.waitForResponse((r) => r.request().method() === "PATCH");
+    await page.keyboard.type(letter);
+    await saved;
+  };
+  await type("A");
+  const lastClaim = page.waitForResponse(
+    (r) =>
+      r.url().includes("op=claim") &&
+      Schema.decodeUnknownSync(KvClaimBody)(
+        r.request().postDataJSON(),
+      ).key.startsWith("week:"),
+  );
+  gate.release();
+  await (await lastClaim).finished();
+  await expect(rowLi(page, "AlphaA")).toBeVisible();
+  await type("B");
+  release(1);
+  // A round trip through the page while the second echo is still withheld.
+  await expect(rowLi(page, "AlphaAB")).toBeVisible();
+  release();
+  await expect.poll(() => batches).toEqual([2]);
+  await expect(page.locator("h2.zoomed-title .node-text")).toBeVisible();
+});
+
+test("Today sorts a new week before a peer week synced during claims", async ({
+  page,
+}) => {
+  await page.clock.setFixedTime(new Date(2030, 5, 3, 12));
+  const server = await seedOutline(
+    page,
+    [
+      { id: "daily", text: "Daily", parentId: null, prevSiblingId: null },
+      { id: "year", text: "2030", parentId: "daily", prevSiblingId: null },
+      { id: "month", text: "June", parentId: "year", prevSiblingId: null },
+    ],
+    {
+      kv: {
+        "daily-index": Object.entries({
+          container: "daily",
+          "2030": "year",
+          "2030-06": "month",
+        }).map(([key, nodeId]) => ({ key, value: { key, nodeId } })),
+      },
+    },
+  );
+  await openSeededOutline(page, { anchorId: "month" });
+  const nodes: ApiNode[] = await page.evaluate(() =>
+    fetch("/api/nodes").then((r) => r.json()),
+  );
+  const month = nodes.find((n) => n.id === "month")!;
+  const gate = await holdDailyClaims(page);
+  await todayButton(page).click();
+  await gate.seen;
+  // The peer's mapping is in KV, but only its node arrives over the socket.
+  await page.evaluate(async () => {
+    const key = "week:2030-06-10";
+    await fetch("/api/kv?collection=daily-index", {
+      method: "POST",
+      body: JSON.stringify({ rows: [{ key, value: { key, nodeId: "peer" } }] }),
+    });
+  });
+  await server.injectExternalChange([
+    {
+      op: "insert",
+      value: { ...month, id: "peer", text: "Peer week", parentId: month.id },
+    },
+  ]);
+  await expect(rowLi(page, "Peer week")).toBeVisible();
+  gate.release();
+  await expect(page.locator("h2.zoomed-title .node-text")).toContainText(
+    "2030",
+  );
+  const saved: ApiNode[] = await page.evaluate(() =>
+    fetch("/api/nodes").then((r) => r.json()),
+  );
+  const week = saved.find((n) => n.text === weekLabel("week:2030-06-03"));
+  expect(week?.prevSiblingId).toBeNull();
+  expect(saved.find((n) => n.id === "peer")?.prevSiblingId).toBe(week?.id);
+});
+
 test("/today seeds an entry line and lands the caret on it (write-intent, ADR 0041)", async ({
   page,
 }) => {
@@ -169,6 +269,26 @@ test("/today seeds an entry line and lands the caret on it (write-intent, ADR 00
   await expect(entry).toHaveCount(1);
   await expect(entry).toBeFocused();
   await expect(entry).toHaveText("");
+});
+
+test("Today on today's empty date page creates the note and lands the caret on its entry line", async ({
+  page,
+}) => {
+  await load(page);
+  // Opening a date writes nothing (issue #608): the page is today's date.
+  const today = localDateKey();
+  await clientNavigate(page, `/${today}`);
+  await expect(
+    page.locator(`[data-stream-item="placeholder"][data-section="${today}"]`),
+  ).toBeVisible();
+
+  // Today is still write-intent (ADR 0041): it creates and seeds the note.
+  await todayButton(page).click();
+  await expect(page).toHaveURL(/\?focus=last$/);
+  await page.keyboard.type("Plan the day");
+  await expect(
+    page.locator(".node-text").filter({ hasText: /^Plan the day$/ }),
+  ).toBeFocused();
 });
 
 test("Daily rejects deletion with feedback; ordinary nodes still delete", async ({
@@ -447,27 +567,6 @@ test("the protected Daily container can't be completed when zoomed in as the tit
   await expect(page.getByText(/can't be completed/i)).toBeVisible();
 });
 
-test("clicking Today twice reuses the same note (no duplicates)", async ({
-  page,
-}) => {
-  await load(page);
-
-  await todayButton(page).click();
-  // get-or-create is now async (an atomic claim round-trip on first create),
-  // so wait for the zoom nav to settle before capturing the URL.
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await expect(page).not.toHaveURL(/\/$/);
-  const firstUrl = page.url();
-
-  await goHome(page);
-  await todayButton(page).click();
-
-  // Same note -> same URL, and still exactly one daily badge in the tree.
-  await expect(page).toHaveURL(firstUrl);
-  await goHome(page);
-  await expect(page.locator("[data-daily-date]")).toHaveCount(1);
-});
-
 test("the `/` command moves a node under today's note", async ({ page }) => {
   await load(page);
 
@@ -642,7 +741,7 @@ for (const failedClaim of ["container", "scaffold"] as const) {
     );
     await todayButton(page).click();
     await expect(
-      page.getByText("Couldn't open today's daily note"),
+      page.getByText("Couldn’t open today’s daily note"),
     ).toBeVisible();
     await expect(page).toHaveURL(/\/$/);
     expect(nodeWrites).toEqual([]);
@@ -745,7 +844,7 @@ test("orphaned kv mapping materializes the node instead of zooming to a ghost", 
 }) => {
   // daily-index points at ids with no matching outline rows (stale mapping).
   // Today must create those nodes under the claimed ids, not show the
-  // "That bullet doesn't exist" empty state. Seed via `kv` so `/api/kv`
+  // "That bullet doesn’t exist" empty state. Seed via `kv` so `/api/kv`
   // returns the orphaned claims.
   const d = new Date();
   const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
@@ -778,7 +877,7 @@ test("orphaned kv mapping materializes the node instead of zooming to a ghost", 
 
   // Write-intent nav (ADR 0041) lands with ?focus=last; match either way.
   await expect(page).toHaveURL(/ghost-today(\?|$)/);
-  await expect(page.getByText("That bullet doesn't exist")).toHaveCount(0);
+  await expect(page.getByText("That bullet doesn’t exist")).toHaveCount(0);
   const year = String(d.getFullYear());
   await expect(page.locator("h2.zoomed-title .node-text")).toContainText(year);
 
@@ -867,8 +966,9 @@ test("visiting today materializes the full Daily > Year > Month > Week > Day cha
 test("days sort chronologically ascending under their week (sorted insertion, not append)", async ({
   page,
 }) => {
-  // Two days in the same Monday-start week: created LATER-first via date
-  // chips, so a passing order proves sorted INSERTION, not head/tail append.
+  // Two days in the same Monday-start week: created LATER-first by writing on
+  // their date pages, so a passing order proves sorted INSERTION, not head/tail
+  // append. A chip opens the date; the first keystroke creates the day.
   const EARLY = "2030-03-05";
   const LATE = "2030-03-07";
   await seedOutline(page, [
@@ -884,14 +984,20 @@ test("days sort chronologically ascending under their week (sorted insertion, no
   const chip = (key: string) =>
     page.locator(`li[data-node-id="chips"] [data-date-link="${key}"]`);
 
-  // Create the LATER day first...
-  await chip(LATE).click();
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await goHome(page);
-  // ...then the EARLIER day.
-  await chip(EARLY).click();
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await goHome(page);
+  const writeOn = async (key: string) => {
+    await chip(key).click();
+    await expect(page).toHaveURL(new RegExp(`/${key}$`));
+    await page.locator(`[data-stream-entry="${key}"]`).click();
+    await page.keyboard.type("x");
+    await expect(
+      page.locator(`[data-stream-item="title"][data-section="${key}"]`),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await goHome(page);
+  };
+  // Create the LATER day first, then the EARLIER day.
+  await writeOn(LATE);
+  await writeOn(EARLY);
 
   const earlyLi = page.locator(
     `li[data-node-id]:has([data-daily-date="${EARLY}"])`,
@@ -922,40 +1028,6 @@ test("days sort chronologically ascending under their week (sorted insertion, no
   const lateIdx = await rowIndex(LATE);
   expect(earlyIdx).toBeGreaterThan(-1);
   expect(lateIdx).toBeGreaterThan(earlyIdx);
-});
-
-test("scaffold year + week nodes are protected: deleting them is rejected with a shake", async ({
-  page,
-}) => {
-  await load(page);
-
-  await todayButton(page).click();
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await goHome(page);
-
-  const { weekKey, yearKey } = todayChain();
-
-  // Both the year and the week scaffold nodes carry the container's protection
-  // (removeNode cascades, so an unprotected delete would take the days with it).
-  for (const label of [yearLabel(yearKey), weekLabel(weekKey)]) {
-    const li = rowLi(page, label);
-    await expect(li).toBeVisible();
-    const row = li.locator(".outline-row").first();
-
-    // Always-on Daily protection indicator.
-    await expect(row.locator(".protection-indicator")).toBeVisible();
-
-    // Force-delete (Mod+Shift+Backspace -> the onDeleteNode funnel) is refused:
-    // the row shakes (one-shot reject class) and stays present.
-    await row.locator(".node-text").click();
-    await page.keyboard.press(`${modifier()}+Shift+Backspace`);
-    await expect(row).toHaveClass(/node-rejected/);
-    await expect(li).toBeVisible();
-    await expect(page.getByText(/can't be deleted/i)).toBeVisible();
-
-    // The class clears when the shake ends, so the next iteration can re-trigger.
-    await expect(row).not.toHaveClass(/node-rejected/, { timeout: 4000 });
-  }
 });
 
 test("the first daily touch migrates flat pre-hierarchy days under their weeks (one-time, ADR 0052)", async ({

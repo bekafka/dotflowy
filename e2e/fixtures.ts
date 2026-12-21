@@ -65,6 +65,25 @@ export async function mockKeyboardViewport(page: Page) {
   });
 }
 
+// Rows update before history finishes restoring focus and selection. The editor
+// intentionally blocks input during that interval, including clicks on rows.
+export async function replay(page: Page, kind: "undo" | "redo") {
+  const idle = () =>
+    expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const path = "/src/data/history.ts";
+          return (await import(path)).getHistoryState().busy;
+        }),
+      )
+      .toBe(false);
+  await idle();
+  await page.keyboard.press(
+    kind === "undo" ? "ControlOrMeta+z" : "ControlOrMeta+Shift+z",
+  );
+  await idle();
+}
+
 /**
  * Focus `target` and collapse the caret at a source offset, or at either edge.
  * Set the Selection directly instead of pressing Home/End or clicking at a
@@ -125,6 +144,19 @@ export async function placeCaret(
     };
     if (!visit(el)) edge(true);
   }, at);
+}
+
+/** Browsing must leave both note batches and daily-index claims untouched. */
+export function recordDailyWrites(page: Page) {
+  const writes: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (request.method() !== "POST") return;
+    if (url.pathname === "/api/nodes") writes.push("nodes");
+    if (url.pathname === "/api/kv" && url.searchParams.get("op") === "claim")
+      writes.push("claim");
+  });
+  return writes;
 }
 
 /** Hold Daily's real claim boundary to exercise capture before its destination exists. */
@@ -240,10 +272,16 @@ function toNode(n: SeedNode): ApiNode {
 }
 
 export interface SeedOutlineController {
+  /** Pause change frames without blocking HTTP responses or snapshots. */
+  holdChanges(): (count?: number) => void;
   /** Commit and broadcast a change not made by this page. */
   injectExternalChange(ops: readonly ApiChangeOp[]): Promise<number>;
   /** Reconcile the socket, optionally replacing server truth without deltas. */
-  sendSnapshot(nodes?: readonly ApiNode[]): void;
+  sendSnapshot(
+    nodes?: readonly ApiNode[],
+    historyFloor?: number,
+    restoredSeq?: number,
+  ): void;
   /** Hold initial/reconnect snapshots until the returned release runs. */
   holdSnapshots(): () => void;
   /** Reject the next structural REST write before it mutates the store. */
@@ -287,6 +325,7 @@ export async function seedOutline(
      *  side-collection already populated (e.g. an existing Daily container) to
      *  exercise the async-load path that a fresh, navigation-free load hits. */
     kv?: Record<string, { key: string; value: unknown }[]>;
+    sourceLinks?: import("../src/data/wire-schema").SourceLink[];
     /** Stamp `serverVersion` onto the `snapshot` frame, as the real DO does
      *  (ADR 0046). Omitted by default, which is faithful to a DO that predates
      *  the field AND keeps every other spec free of an update toast; pass a
@@ -318,6 +357,7 @@ export async function seedOutline(
   let seq = 0;
   let socket: WebSocketRoute | null = null;
   let snapshotGate: Promise<void> | null = null;
+  let heldChanges: string[] | null = null;
   const broadcast = (
     ops: readonly ApiChangeOp[],
     extraDelayMs = 0,
@@ -330,7 +370,10 @@ export async function seedOutline(
         ? { type: "change", seq: at, ops }
         : { type: "change", seq: at, ops, clientId },
     );
-    const deliver = () => socket?.send(frame);
+    const deliver = () => {
+      if (heldChanges) heldChanges.push(frame);
+      else socket?.send(frame);
+    };
     const delay = echoDelayMs + extraDelayMs;
     if (delay > 0) setTimeout(deliver, delay);
     else deliver();
@@ -586,6 +629,7 @@ export async function seedOutline(
           JSON.stringify({
             type: "snapshot",
             seq,
+            sourceLinks: opts.sourceLinks,
             nodes: [...store.values()],
             serverVersion: opts.serverVersion,
           }),
@@ -595,6 +639,14 @@ export async function seedOutline(
   );
 
   return {
+    holdChanges() {
+      const frames: string[] = [];
+      heldChanges = frames;
+      return (count = frames.length) => {
+        for (const frame of frames.splice(0, count)) socket?.send(frame);
+        if (!frames.length) heldChanges = null;
+      };
+    },
     async injectExternalChange(ops) {
       for (const op of ops) {
         if (op.op === "delete") store.delete(op.key);
@@ -602,16 +654,18 @@ export async function seedOutline(
       }
       return broadcast(ops);
     },
-    sendSnapshot(nodes) {
+    sendSnapshot(nodes, historyFloor, restoredSeq) {
       if (nodes) {
         store.clear();
         for (const node of nodes) store.set(node.id, node);
-        seq++;
+        seq = restoredSeq ?? seq + 1;
       }
       socket?.send(
         JSON.stringify({
           type: "snapshot",
           seq,
+          sourceLinks: opts.sourceLinks,
+          historyFloor,
           nodes: [...store.values()],
           serverVersion: opts.serverVersion,
         }),

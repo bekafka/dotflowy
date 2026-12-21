@@ -16,9 +16,10 @@
  * uses — so the two sides can't drift.
  */
 
-import { Data } from "effect";
+import { Data, Schema } from "effect";
 
 import type { NodeKind } from "../src/data/schema";
+import type { SourceService } from "../src/data/source-apps";
 import type { ChangeOp, Node } from "../src/data/wire-schema";
 
 import {
@@ -45,6 +46,7 @@ import {
   trueSourceOf,
   wouldMirrorCycle,
 } from "../src/data/tree";
+import { NodeSchema } from "../src/data/wire-schema";
 import { queryOperators } from "../src/plugins/filter-operators";
 
 export { buildTreeIndex, trueSourceOf };
@@ -174,6 +176,63 @@ function updateOp(
 }
 
 // --- Write planners -----------------------------------------------------------
+
+const sameNode = Schema.toEquivalence(NodeSchema);
+
+/** Recognize splitNode's insert, optional follower relink and source edit.
+ * Only reuse a stale plan if the two halves still spell the live source and
+ * the same slot is free. Never write the old follower's text over a peer edit. */
+export function rebaseSplit(
+  current: readonly Node[],
+  ops: readonly ChangeOp[],
+): ChangeOp[] | null {
+  if (ops.length !== 2 && ops.length !== 3) return null;
+  const insert = ops[0];
+  const left = ops.at(-1);
+  if (insert?.op !== "insert" || left?.op !== "update") return null;
+  const right = insert.value;
+  const source = current.find((n) => n.id === left.value.id);
+  if (
+    !source ||
+    source.mirrorOf !== null ||
+    right.mirrorOf !== null ||
+    right.parentId !== source.parentId ||
+    right.prevSiblingId !== source.id ||
+    current.some((n) => n.id === right.id) ||
+    !sameNode(source, {
+      ...left.value,
+      text: left.value.text + right.text,
+      updatedAt: source.updatedAt,
+    })
+  )
+    return null;
+
+  const followers = current.filter((n) => n.prevSiblingId === source.id);
+  if (followers.length === 0 && ops.length === 2) return [insert, left];
+  const next = followers[0];
+  const relink = ops[1];
+  if (
+    ops.length !== 3 ||
+    followers.length !== 1 ||
+    !next ||
+    next.parentId !== source.parentId ||
+    relink?.op !== "update" ||
+    !sameNode(
+      { ...next, prevSiblingId: right.id },
+      { ...relink.value, text: next.text, updatedAt: next.updatedAt },
+    )
+  )
+    return null;
+  return [
+    insert,
+    updateOp(
+      next,
+      { prevSiblingId: right.id },
+      Math.max(next.updatedAt, relink.value.updatedAt),
+    ),
+    left,
+  ];
+}
 
 /**
  * Insert a fresh node under `parentId` (null = top level). A mirror parent
@@ -573,6 +632,8 @@ export function planReparent(
  *  mints them), no mirror or collapsed state. Markdown intake also carries
  *  completed state; MCP's public schema still excludes it (ADR 0028). */
 export interface SubtreeInput {
+  readonly sourceService?: SourceService | null;
+  readonly sourceUrl?: string | null;
   readonly text: string;
   readonly isTask?: boolean | null;
   readonly completed?: boolean;
@@ -650,7 +711,7 @@ function emitForest(
   firstPrev: string | null,
   origin: string | null | undefined,
   timestamp: number,
-  newId: () => string,
+  newId: (node: SubtreeInput) => string,
 ): ForestPlan {
   const ops: ChangeOp[] = [];
   const walk = (
@@ -661,7 +722,7 @@ function emitForest(
     const ids: string[] = [];
     let prev = initialPrev;
     for (const input of siblings) {
-      const id = newId();
+      const id = newId(input);
       ops.push({
         op: "insert",
         value: newNode({
@@ -704,7 +765,7 @@ export function planAddSubtree(
     position: "first" | "last";
     origin?: string | null;
     timestamp: number;
-    newId: () => string;
+    newId: (node: SubtreeInput) => string;
     maxNodes: number;
   },
 ):
@@ -777,7 +838,7 @@ export function planAddSubtree(
 export const DAILY_CONTAINER_TEXT = "Daily";
 
 /** `YYYY-MM-DD`, the daily index's key shape. */
-export const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 const WEEKDAYS = [
   "Sunday",
@@ -1092,7 +1153,7 @@ export function planAddSubtreeToDaily(
     dateKey: string;
     origin?: string | null;
     timestamp: number;
-    newId: () => string;
+    newId: (node: SubtreeInput) => string;
     maxNodes: number;
   } & DailyScaffold,
 ): { ops: ChangeOp[]; rootIds: string[] } | EmptyForest | BatchTooLarge {
@@ -1270,12 +1331,14 @@ export function flattenSubtree(
  * a redacted index rather than by touching the serializer. See ADR 0043.
  */
 export function redactSpoilerIndex(index: TreeIndex): TreeIndex {
-  return buildTreeIndex(
+  const safe = buildTreeIndex(
     [...index.byId.values()].map((n) => ({
       ...n,
       text: redactSpoilers(n.text),
     })),
   );
+  if (index.sourceFacts) safe.sourceFacts = index.sourceFacts;
+  return safe;
 }
 
 /** Render flattened lines as the agent-facing text outline. */
