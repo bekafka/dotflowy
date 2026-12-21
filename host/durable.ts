@@ -423,6 +423,12 @@ export class DoNamespace {
         const open = [...sockets].filter((s) => !s.closed);
         return tag === undefined ? open : open.filter((s) => s.tags.includes(tag));
       },
+      // Hibernation API: the tags a socket was accepted with. Upstream v3.35
+      // reads them back to tell share-link sockets (tagged with their expiry)
+      // from the owner's untagged ones.
+      getTags(ws: HostSocket): string[] {
+        return [...ws.tags];
+      },
     } as unknown as DurableObjectState;
 
     // Construction is synchronous: `blockConcurrencyWhile` calls inside the
