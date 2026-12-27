@@ -6,10 +6,9 @@ import { transportRetries, withRequestBudget } from "./request-policy";
 /**
  * The Effect transport core for the /api/kv side-collections — a typed-error,
  * retrying, time-bounded kv REST client. Two shells consume it: the throwing
- * kv-api.ts (kvFetch/kvPut/kvDelete run these programs through `runPromise`, so
+ * kv-api.ts (runs these programs through `runPromise`, so
  * the TanStack DB mutation path keeps its throw contract) and `claimMapping`
  * (daily-index.ts), which only adopts a validated claim winner.
- * See docs/adr/0012-effect-replaces-errore.md.
  *
  * Design notes (Effect v4):
  *  - Domain errors are tagged classes via `Data.TaggedError('Tag')<{}>`.

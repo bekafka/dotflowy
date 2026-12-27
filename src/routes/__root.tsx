@@ -7,13 +7,25 @@ import type { ReactNode } from "react";
 
 import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import {
+  ClientOnly,
   Outlet,
   createRootRoute,
   HeadContent,
   Scripts,
   useLocation,
+  useRouter,
 } from "@tanstack/react-router";
-import { lazy, Suspense } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+
+import { CloudOffIcon } from "@/lib/icons";
 
 import { AmpFeedback } from "../components/amp-feedback";
 import { AppleShortcutDialog } from "../components/apple-shortcut-dialog";
@@ -42,10 +54,31 @@ import { SpotlightController } from "../components/spotlight-mode";
 import { TextSizeProvider } from "../components/text-size-provider";
 import { ThemeProvider } from "../components/theme-provider";
 import { TypefaceSync } from "../components/typeface";
+import { Button } from "../components/ui/button";
 import { UpdateAvailableToast } from "../components/update-available";
 import { AdminAccessProvider } from "../data/admin-access";
+import { nodesLoadError } from "../data/collection";
+import { getEditorFeatures, loadEditorFeatures } from "../data/editor-features";
 import { MembershipProvider } from "../data/membership";
-import { embedded } from "../data/outline-api";
+import {
+  isOfflineTrusted,
+  isRecoverySession,
+  offlineShell,
+  offlineUser,
+  pinRecoveryAccount,
+  recoveryEnabled,
+  setOfflineProfile,
+  subscribeOfflineProfile,
+} from "../data/offline-shell";
+import { embedded, firstUserId, pinOutlineAccount } from "../data/outline-api";
+import {
+  reloadAfterPause,
+  useDraftsReady,
+  useDraftsRevoked,
+  useOfflineStatus,
+  useTabOnlyDraft,
+} from "../data/save-failure";
+import { useHasNodes, useSyncReady } from "../data/tree-store";
 import { isDemoBoot } from "../demo/backend";
 import { isBrowser } from "../env";
 import { hardReset, useSession } from "../lib/auth-client";
@@ -86,13 +119,13 @@ const noFlashThemeScript = `
     if (dark) document.documentElement.classList.add('dark');
     var favicon = document.getElementById('dotflowy-favicon');
     if (favicon) favicon.href = dark ? '${FAVICON_DARK}' : '${FAVICON_LIGHT}';
-    // Color theme (ADR 0082): its classes, and the status bar color, which
+    // Color theme: its classes, and the status bar color, which
     // must match before the stylesheet can be read. Mirrors color-theme.ts.
     var colors = ${JSON.stringify(THEME_COLORS)};
     var id = localStorage.getItem('${COLOR_THEME_KEY}');
     var c = id && Object.prototype.hasOwnProperty.call(colors, id) ? colors[id] : null;
     if (c) document.documentElement.classList.add('themed', 'theme-' + id);
-    // A custom theme (ADR 0088) paints from this device's cache of its colors,
+    // A custom theme paints from this device's cache of its colors,
     // when the cache is for the saved value. Only #rrggbb values pass, the
     // same rule as customThemeCssFromTokens in custom-theme.ts.
     var custom = null;
@@ -231,6 +264,14 @@ function RootComponent() {
               </ShowCompletedProvider>
             </TextSizeProvider>
           </EmbedGate>
+        ) : offlineShell ? (
+          <ClientOnly fallback={<Opening />}>
+            {offlineUser ? (
+              <OfflineOutline userId={offlineUser} />
+            ) : (
+              <OfflineUnavailable />
+            )}
+          </ClientOnly>
         ) : isPublicRoute ? (
           // Bare Outlet: a public page leaves only via hardReset, so no
           // editor state can leak across.
@@ -239,6 +280,7 @@ function RootComponent() {
           <TextSizeProvider>
             <InstallProvider>
               <AuthGate>
+                <DailyLaunch />
                 <ShowCompletedProvider>
                   <Outlet />
                   {isBrowser() &&
@@ -265,7 +307,7 @@ function RootComponent() {
                   <TypefaceSync />
                   <SpotlightController />
                   <PluginEditorAppearance />
-                  {/* A distinct mechanism from the changelog (ADR 0046): the
+                  {/* A distinct mechanism from the changelog: the
                     changelog says WHAT changed; this says THIS TAB is stale. */}
                   <UpdateAvailableToast />
                   {/* Inside the gate: surfaces a failed "Connect Google" round
@@ -277,8 +319,8 @@ function RootComponent() {
             </InstallProvider>
           </TextSizeProvider>
         )}
-        {/* Outside the gate so auth-screen errors can still toast. */}
-        <Toaster />
+        {/* Auth errors can still toast. Offline notices live inside the lock. */}
+        {!offlineShell && <Toaster />}
       </ThemeProvider>
     </RootDocument>
   );
@@ -290,13 +332,199 @@ function RootComponent() {
  * data API it hits) require a session. The prerender and pending session show
  * the same public loading UI, without flashing sign-in or exposing user data.
  */
-/**
- * The user id this page's data-layer singletons first loaded under. A module
- * value (not a ref): it must survive the gate unmounting/remounting and be
- * remembered across an expiry (id → null → different id), where a previous-
- * render comparison would misread the new id as a fresh sign-in.
- */
-let firstUserId: string | null = null;
+
+// Mount once inside the signed-in shell, not on each visit to Home. Keep
+// Home usable if preferences are slow; any interaction wins over startup.
+function DailyLaunch() {
+  const router = useRouter();
+  useEffect(() => {
+    const entry = performance.getEntriesByType("navigation")[0];
+    if (
+      !entry ||
+      !("type" in entry) ||
+      entry.type !== "navigate" ||
+      entry.name !== `${location.origin}/` ||
+      router.history.location.href !== "/" ||
+      ("wasDiscarded" in document && document.wasDiscarded)
+    )
+      return;
+
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const unsubscribe = router.history.subscribe(cancel);
+    controller.signal.addEventListener("abort", unsubscribe);
+    for (const event of [
+      "pointerdown",
+      "keydown",
+      "beforeinput",
+      "wheel",
+      "pagehide",
+      "visibilitychange",
+    ]) {
+      window.addEventListener(event, cancel, {
+        capture: true,
+        signal: controller.signal,
+      });
+    }
+    void loadEditorFeatures().then(() => {
+      if (controller.signal.aborted) return;
+      cancel();
+      const { daily, startOnToday } = getEditorFeatures();
+      if (daily && startOnToday)
+        void router.navigate({ to: "/today", replace: true });
+    }, cancel);
+    return cancel;
+  }, [router]);
+  return null;
+}
+
+const unavailableCopy = {
+  // Offline access ended in this document: session expiry, an account
+  // mismatch or opt-out in another tab. The queue resumes after an online,
+  // signed-in reload. Restoring trust is the only way back to tab-only text.
+  locked: {
+    title: "Reload to sync your edits",
+    body: "Edits saved on this device sync when you’re online and signed in to the same account.",
+  },
+  tabOnly: {
+    title: "Keep this tab open",
+    body: "Some text is only in this tab. To copy it, sign in to the same account in another tab and turn on “Available offline” in Settings → Account, then return here.",
+  },
+  // Another tab confirmed sign-out or deletion and retired this generation.
+  revoked: {
+    title: "This tab can’t save changes",
+    body: "You may still be signed in. Reload to check your account.",
+  },
+  unavailable: {
+    title: "Outline unavailable offline",
+    body: "Reconnect to the internet, then reload to open your outline.",
+  },
+};
+
+function OfflineUnavailable({
+  reason = "unavailable",
+}: {
+  reason?: "locked" | "revoked" | "unavailable";
+}) {
+  const tabOnly = useTabOnlyDraft() && reason === "locked";
+  const { title, body } = unavailableCopy[tabOnly ? "tabOnly" : reason];
+  // Replacing the editor drops focus. Move it to the heading, not Reload,
+  // unless something else (such as Review) already holds it.
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!document.activeElement || document.activeElement === document.body)
+      heading.current?.focus();
+  }, []);
+  return (
+    <main className="grid min-h-dvh place-content-center justify-items-center gap-3 p-6 text-center">
+      <CloudOffIcon aria-hidden className="size-6 text-muted-foreground" />
+      <h1
+        ref={heading}
+        tabIndex={-1}
+        className="text-lg font-semibold outline-none"
+      >
+        {title}
+      </h1>
+      <p className="max-w-md" role="status">
+        {body}
+      </p>
+      {!tabOnly && (
+        <Button className="pointer-coarse:min-h-11" onClick={reloadAfterPause}>
+          Reload
+        </Button>
+      )}
+    </main>
+  );
+}
+
+function OfflineOutline({ userId }: { userId: string }) {
+  // Unmount the editor and Review, not the document that may hold the only
+  // copy of a draft. Only the original account can restore this profile.
+  const trusted = useSyncExternalStore(
+    subscribeOfflineProfile,
+    () => isOfflineTrusted(userId),
+    () => false,
+  );
+  const revoked = useDraftsRevoked();
+  const draftsReady = useDraftsReady();
+  const hasNodes = useHasNodes();
+  const ready = useSyncReady();
+  // Confirmed cleanup permanently retires this generation, even on re-trust.
+  if (revoked) return <OfflineUnavailable reason="revoked" />;
+  // Keep the toast host: Reload can still warn about a tab-only draft.
+  if (!trusted)
+    return (
+      <>
+        <OfflineUnavailable reason="locked" />
+        <Toaster />
+      </>
+    );
+  if (!ready) return <Opening />;
+  if (nodesLoadError()) return <OfflineUnavailable />;
+  // A peer can delete the last bullet while its text still needs Review.
+  // Keep the editor unmounted so it can't seed an empty offline copy.
+  return (
+    <TextSizeProvider>
+      <ShowCompletedProvider>
+        <RecoveryDrafts userId={userId} />
+        {!hasNodes ? (
+          <OfflineUnavailable />
+        ) : draftsReady ? (
+          <OfflineEditor />
+        ) : (
+          <Opening />
+        )}
+        <Toaster />
+      </ShowCompletedProvider>
+    </TextSizeProvider>
+  );
+}
+
+function OfflineEditor() {
+  // iOS can report a network even after the navigation failed. Give the
+  // worker one short chance to place the notice before painting the rows.
+  // A slow check must never block local editing or hide an open editor.
+  const checking = useOfflineStatus() === "checking";
+  const [opening, setOpening] = useState(checking);
+  useEffect(() => {
+    if (!opening) return;
+    const timer = setTimeout(() => setOpening(false), 150);
+    return () => clearTimeout(timer);
+  }, [opening]);
+  if (opening && !checking) setOpening(false);
+  if (opening) return <Opening />;
+  return (
+    <>
+      <Outlet />
+      <MoveDialog />
+      <MirrorPlaces />
+      <SpotlightController />
+    </>
+  );
+}
+
+function RevokedEditor({ userId }: { userId: string }) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    // Cleanup holds this lock through the auth response. A reload before
+    // then could reopen under the outgoing cookie without a draft watcher.
+    const done = () => setReady(true);
+    if (!navigator.locks) return done();
+    void navigator.locks
+      .request(`dotflowy-recovery:${userId}`, { mode: "shared" }, done)
+      .catch(done);
+  }, [userId]);
+  if (!ready) return <Opening />;
+  return (
+    <main className="grid min-h-dvh place-content-center justify-items-center gap-3 p-6 text-center">
+      <h1 className="text-lg font-semibold">This tab can’t save changes</h1>
+      <p role="status">
+        You may still be signed in. Reload to check your account.
+      </p>
+      <Button onClick={() => window.location.reload()}>Reload</Button>
+    </main>
+  );
+}
 
 function Opening() {
   return (
@@ -318,7 +546,23 @@ function Opening() {
 }
 
 function AuthGate({ children }: Readonly<{ children: ReactNode }>) {
-  const { data: session, isPending } = useSession();
+  const { data: session, isPending, error } = useSession();
+  const revoked = useDraftsRevoked();
+  const ready = useDraftsReady();
+  const userId = session?.user.id;
+  const recovery = !!session && isRecoverySession(session);
+  useLayoutEffect(() => {
+    if (isPending || isDemoBoot()) return;
+    // The network can drop between loading the page and checking the cookie.
+    // No session opens here, but a transport failure must not revoke trust.
+    if (!userId && error && (!error.status || error.status >= 500)) return;
+    if (!userId || !recovery || !isOfflineTrusted(userId)) setOfflineProfile();
+    if (!userId) return;
+    if (firstUserId === null) {
+      pinOutlineAccount(userId);
+      if (recovery) pinRecoveryAccount(userId);
+    } else if (firstUserId !== userId) hardReset();
+  }, [userId, isPending, recovery, error]);
   if (isPending) return <Opening />;
   if (!session) return <AuthScreen />;
   // Identity guard: the per-call-site reloads (signOutAndReload, AuthScreen)
@@ -327,24 +571,33 @@ function AuthGate({ children }: Readonly<{ children: ReactNode }>) {
   // user while its singletons and /api/sync socket still belong to the old one
   // — truthiness alone would keep the gate open and route writes to the wrong
   // account. A different id here always means stale in-memory state: reload.
-  if (firstUserId === null) {
-    firstUserId = session.user.id;
-  } else if (session.user.id !== firstUserId) {
-    hardReset();
-    return null;
-  }
+  if (firstUserId !== null && session.user.id !== firstUserId) return null;
+  // An outgoing cookie can still authenticate while a peer holds the cleanup
+  // lock. Mount the watcher first, before exposing any editor or account UI.
+  // Even an online-only editor needs the pinned account on its first socket.
+  const demo = isDemoBoot();
+  const waiting =
+    !demo &&
+    !ready &&
+    (import.meta.env.DOTFLOWY_OFFLINE_SHELL || recoveryEnabled(userId));
   return (
     <>
       <AmpFeedback userId={session.user.id} />
-      <MembershipProvider>
-        <AdminAccessProvider>
-          <MembershipWelcome />
-          {!isDemoBoot() && <RecoveryDrafts userId={session.user.id} />}
-          {children}
-          <MembershipDialog />
-          <FeedbackDialog />
-        </AdminAccessProvider>
-      </MembershipProvider>
+      {!revoked && !demo && <RecoveryDrafts userId={session.user.id} />}
+      {revoked ? (
+        <RevokedEditor userId={session.user.id} />
+      ) : waiting ? (
+        <Opening />
+      ) : (
+        <MembershipProvider>
+          <AdminAccessProvider>
+            <MembershipWelcome />
+            {children}
+            <MembershipDialog />
+            <FeedbackDialog />
+          </AdminAccessProvider>
+        </MembershipProvider>
+      )}
     </>
   );
 }
@@ -399,7 +652,7 @@ function RootDocument({ children }: Readonly<{ children: ReactNode }>) {
         ))}
         {/* PWA manifest + browser-UI theme color. One unscoped tag: the
             no-flash script sets it for the Mode and color theme, and
-            color-theme.ts keeps it current (ADR 0082). */}
+            color-theme.ts keeps it current. */}
         <link rel="manifest" href="/manifest.webmanifest" />
         <meta name="theme-color" content="#ffffff" />
         <script dangerouslySetInnerHTML={{ __html: noFlashThemeScript }} />

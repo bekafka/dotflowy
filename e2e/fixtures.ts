@@ -26,15 +26,20 @@ import {
 export const text = (page: Page, id: string): Locator =>
   page.locator(`li[data-node-id="${id}"] > .outline-row .node-text`);
 
-/** Find's search input (ADR 0083, 0089): the one search box. */
+export async function editLink(link: Locator) {
+  await link.click();
+  await link.page().getByRole("menuitem", { name: "Edit link" }).click();
+}
+
+/** Find's search input: the one search box. */
 export const findInput = (page: Page): Locator =>
   page.getByRole("combobox", { name: "Find nodes and actions" });
 
-/** The applied-filter pill in the subheader (ADR 0089). */
+/** The applied-filter pill in the subheader. */
 export const filterPill = (page: Page): Locator =>
   page.locator("[data-filter-pill]");
 
-/** Filter the current view the way a person does (ADR 0089): Cmd+F opens Find
+/** Filter the current view the way a person does: Cmd+F opens Find
  *  on this node, type the query, Shift+Enter shows the matches in the outline.
  *  An empty query clears the filter through the pill's X. */
 export async function applyFilter(page: Page, query: string): Promise<void> {
@@ -67,21 +72,23 @@ export async function mockKeyboardViewport(page: Page) {
 
 // Rows update before history finishes restoring focus and selection. The editor
 // intentionally blocks input during that interval, including clicks on rows.
+export async function waitForHistoryIdle(page: Page) {
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const path = "/src/data/history.ts";
+        return (await import(path)).getHistoryState().busy;
+      }),
+    )
+    .toBe(false);
+}
+
 export async function replay(page: Page, kind: "undo" | "redo") {
-  const idle = () =>
-    expect
-      .poll(() =>
-        page.evaluate(async () => {
-          const path = "/src/data/history.ts";
-          return (await import(path)).getHistoryState().busy;
-        }),
-      )
-      .toBe(false);
-  await idle();
+  await waitForHistoryIdle(page);
   await page.keyboard.press(
     kind === "undo" ? "ControlOrMeta+z" : "ControlOrMeta+Shift+z",
   );
-  await idle();
+  await waitForHistoryIdle(page);
 }
 
 /**
@@ -240,11 +247,11 @@ export interface SeedNode {
   bookmarkedAt?: number | null;
   /** Direct owner lock; descendant lock state is derived by the app. */
   locked?: boolean;
-  /** Source node id this is a mirror of (ADR 0022); omit/null for a normal node. */
+  /** Source node id this is a mirror of; omit/null for a normal node. */
   mirrorOf?: string | null;
   /** Provenance: agent harness name if created via MCP; omit/null for human. */
   origin?: string | null;
-  /** Node kind (ADR 0045); omit/null for a bullet-or-task. */
+  /** Node kind; omit/null for a bullet-or-task. */
   kind?: ApiNode["kind"];
   /** Optional timestamp for benchmark controls; ordinary tests default to zero. */
   updatedAt?: number;
@@ -326,8 +333,9 @@ export async function seedOutline(
      *  exercise the async-load path that a fresh, navigation-free load hits. */
     kv?: Record<string, { key: string; value: unknown }[]>;
     sourceLinks?: import("../src/data/wire-schema").SourceLink[];
-    /** Stamp `serverVersion` onto the `snapshot` frame, as the real DO does
-     *  (ADR 0046). Omitted by default, which is faithful to a DO that predates
+    timeline?: string;
+    /** Stamp `serverVersion` onto the `snapshot` frame, as the real DO does.
+     *  Omitted by default, which is faithful to a DO that predates
      *  the field AND keeps every other spec free of an update toast; pass a
      *  version different from package.json's to exercise the stale-tab path. */
     serverVersion?: string;
@@ -530,8 +538,8 @@ export async function seedOutline(
     },
   );
 
-  // The plugin side-collections (tag colors, daily index) are now D1-backed too
-  // (ADR 0024), so every spec's app load GETs /api/kv per collection and the
+  // The plugin side-collections (tag colors, daily index) are now D1-backed too,
+  // so every spec's app load GETs /api/kv per collection and the
   // daily specs WRITE through it (a failed write would roll back the optimistic
   // insert). Mock the generic kv store per collection namespace, starting empty.
   const kv = new Map<string, Map<string, unknown>>();
@@ -629,6 +637,7 @@ export async function seedOutline(
           JSON.stringify({
             type: "snapshot",
             seq,
+            timeline: opts.timeline,
             sourceLinks: opts.sourceLinks,
             nodes: [...store.values()],
             serverVersion: opts.serverVersion,
@@ -664,6 +673,7 @@ export async function seedOutline(
         JSON.stringify({
           type: "snapshot",
           seq,
+          timeline: opts.timeline,
           sourceLinks: opts.sourceLinks,
           historyFloor,
           nodes: [...store.values()],
@@ -711,3 +721,39 @@ export const STANDARD_TREE: SeedNode[] = [
     text: "Alpha two",
   },
 ];
+
+export const FILTER_TREE: SeedNode[] = [
+  {
+    id: "milk",
+    parentId: null,
+    prevSiblingId: null,
+    text: "Buy milk #work",
+    isTask: true,
+  },
+  { id: "mom", parentId: null, prevSiblingId: "milk", text: "Call mom" },
+  { id: "ship", parentId: null, prevSiblingId: "mom", text: "Ship it #work" },
+];
+
+// A move silently skips orphaned siblings. Check reachability independently
+// of the app's repair logic, including under nested parents.
+export function chainsAreClean(nodes: SeedNode[]): boolean {
+  const byParent = new Map<string | null, SeedNode[]>();
+  for (const n of nodes) {
+    if (!byParent.has(n.parentId)) byParent.set(n.parentId, []);
+    byParent.get(n.parentId)!.push(n);
+  }
+  for (const kids of byParent.values()) {
+    const byPrev = new Map<string | null, SeedNode>();
+    for (const k of kids) byPrev.set(k.prevSiblingId, k);
+    const reached = new Set<string>();
+    let cur: string | null = null;
+    for (let i = 0; i < kids.length + 1; i++) {
+      const next = byPrev.get(cur);
+      if (!next || reached.has(next.id)) break;
+      reached.add(next.id);
+      cur = next.id;
+    }
+    if (reached.size !== kids.length) return false;
+  }
+  return true;
+}

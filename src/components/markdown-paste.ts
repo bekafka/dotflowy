@@ -1,7 +1,7 @@
-// Structural markdown paste (ADR 0044): take the plan `markdown-import.ts`
+// Structural markdown paste: take the plan `markdown-import.ts`
 // produced and land it. Reuse, not invention -- one history `capture`, one
-// `runStructural` batch (so one Cmd+Z removes the whole paste, ADR 0009), the
-// same protection guards every command funnel runs (ADR 0015), and the OPML
+// `runStructural` batch (so one Cmd+Z removes the whole paste), the
+// same protection guards every command funnel runs, and the OPML
 // import's sliced apply once the batch is big enough to freeze the main thread.
 //
 // This is CORE, deliberately: structural paste *creates nodes*, and every guard
@@ -27,7 +27,7 @@ import {
 import { notifySaveFailed } from "../data/save-failure";
 import { runStructuralTracked, runStructuralSliced } from "../data/structural";
 import { buildTreeIndex, createNode, now, type TreeIndex } from "../data/tree";
-import { getTreeIndex } from "../data/tree-store";
+import { batchTreeChanges, getTreeIndex } from "../data/tree-store";
 import {
   getViewFilter,
   getViewIsHidden,
@@ -62,9 +62,11 @@ export interface MarkdownPasteArgs {
   /** Source text left of / right of the collapsed caret. */
   head: string;
   tail: string;
+  attachments: string;
   /** The `.outline-row` to shake when a protection guard rejects. */
   rowEl: Element | null;
   focus: PasteFocusSink;
+  beforeWrite?: () => void;
   onApplied?: (
     writes: Array<{ nodeId: string; before: string; text: string }>,
   ) => void;
@@ -100,7 +102,7 @@ export function pasteMarkdownTree(args: MarkdownPasteArgs): boolean {
   const count = countForest(forest);
   if (count > PASTE_MAX_NODES) {
     // Rejection is loud, because it is the ONLY disclosure surface a paste has:
-    // there is no confirm step to carry a degradation report (ADR 0044).
+    // there is no confirm step to carry a degradation report.
     toast.error(
       `That paste is ${count.toLocaleString()} bullets; the limit is ${PASTE_MAX_NODES.toLocaleString()}. Nothing was pasted.`,
     );
@@ -119,7 +121,7 @@ export function pasteMarkdownTree(args: MarkdownPasteArgs): boolean {
   });
   if (!plan) return false;
 
-  // Protection (ADR 0015): pasting a forest UNDER the Daily container is fine;
+  // Protection: pasting a forest UNDER the Daily container is fine;
   // blanking its canonical text, or converting it to a task, is not. Same
   // chokepoint every other command funnel uses -- a rejection shakes and toasts.
   const anchor = index.byId.get(anchorId);
@@ -128,17 +130,19 @@ export function pasteMarkdownTree(args: MarkdownPasteArgs): boolean {
   if (wouldBlank && guardProtected(anchorId, "blank", rowEl)) return true;
   if (plan.anchor.isTask && guardProtected(anchorId, "task", rowEl))
     return true;
+  plan.anchor.text += args.attachments;
 
   const timestamp = now();
   const opCount = 1 + plan.insertCount + plan.repoints.length;
 
   const writeAnchor = () => {
+    args.beforeWrite?.();
     nodesCollection.update(anchorId, (draft) => {
       draft.text = plan.anchor.text;
       if (plan.anchor.isTask !== null) draft.isTask = plan.anchor.isTask;
       if (plan.anchor.completed !== null)
         draft.completed = plan.anchor.completed;
-      // Kind exclusivity, the funnels' invariant applied here (ADR 0045): the
+      // Kind exclusivity, the funnels' invariant applied here: the
       // absorbed line converts the anchor to exactly one of the three kinds, so
       // whichever converts clears the other field.
       if (plan.anchor.kind !== null) {
@@ -192,9 +196,11 @@ export function pasteMarkdownTree(args: MarkdownPasteArgs): boolean {
     // destructive; a paste is additive and one Cmd+Z away.
     try {
       const { persisted } = runStructuralTracked(() => {
-        writeAnchor();
-        writeInserts(0, plan.inserts.length);
-        writeRepoints();
+        batchTreeChanges(() => {
+          writeAnchor();
+          writeInserts(0, plan.inserts.length);
+          writeRepoints();
+        });
       });
       void persisted.then(notify, notifySaveFailed);
     } catch (err) {
@@ -210,7 +216,7 @@ export function pasteMarkdownTree(args: MarkdownPasteArgs): boolean {
       focus.placeCaretHere(plan.anchor.text, seam.offset);
     else {
       // The seam row may not be mounted (a long paste in the windowed list), so
-      // scroll it in and let it claim the pending focus on mount (ADR 0019).
+      // scroll it in and let it claim the pending focus on mount.
       const key = focusKeyFor(seam.id, activeKey, fresh ?? undefined);
       focus.setPendingFocus(key, seam.offset);
       scrollRowIntoView(key);
@@ -237,7 +243,7 @@ export function pasteMarkdownTree(args: MarkdownPasteArgs): boolean {
  * Where the caret actually lands, once the tree is on screen.
  *
  * View transforms can hide what just landed and the paste must not fight them
- * (ADR 0044: a paste never mutates view state). So focus falls BACK: from the
+ * (a paste never mutates view state). So focus falls BACK: from the
  * seam (`tail`'s weld point) backward through the inserted nodes to the last
  * VISIBLE one, else the anchor. And when nothing inserted is visible the paste
  * changed nothing on screen -- the one silent outcome -- so it is disclosed,
@@ -318,8 +324,6 @@ async function runSliced(
       applied,
     });
   show();
-  // Let the modal paint before the first slice's burst (the OPML dialog's trick).
-  await new Promise((resolve) => setTimeout(resolve, 0));
   try {
     await runStructuralSliced(slices, show);
     setRestoreProgress({ kind: "closed" });

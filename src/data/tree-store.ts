@@ -37,7 +37,7 @@ import { buildVisibleRows, type VisibleRow } from "./visible-order";
  * object on every edit. Threading that object as a prop into every `OutlineRow`
  * defeats `React.memo` (a changed reference fails the shallow compare), so a
  * single keystroke re-rendered the entire visible tree -- O(visible nodes) per
- * keystroke, measured at 300 commits on a 300-node outline. See ADR 0014.
+ * keystroke, measured at 300 commits on a 300-node outline.
  *
  * The fix is a pull model: each `OutlineRow` reads *its own* node and child-id
  * list from this store. Because TanStack DB preserves object identity for
@@ -83,16 +83,33 @@ let fieldChanges: {
 // plain text/isTask edit never bumps it, so {@link useVisibleRows}' getSnapshot
 // is an O(1) rev compare on the typing hot path and rebuilds the flat list only
 // on a real structural change -- the Phase B counterpart to the field-edit Map
-// identity discipline below (ADR 0019).
+// identity discipline below.
 let structureRev = 0;
 
 function notify() {
   for (const l of listeners) l();
 }
 
+let pendingChanges: ChangeMessage<Node>[] | null = null;
+
+/** Only for synchronous writes that don't read the tree between operations.
+ * The collection stays live; publish one settled sibling chain before returning.
+ * Never hold changes across a persistence wait or a yielding restore slice. */
+export function batchTreeChanges(write: () => void) {
+  if (pendingChanges) return write();
+  const changes: ChangeMessage<Node>[] = [];
+  pendingChanges = changes;
+  try {
+    write();
+  } finally {
+    pendingChanges = null;
+    if (changes.length) applyChanges(changes);
+  }
+}
+
 /**
  * Apply a batch of collection changes to the shared index IN PLACE, rather than
- * rebuilding it from scratch. This is the Phase A scaling win (ADR 0019 / PRD
+ * rebuilding it from scratch. This is the Phase A scaling win (PRD
  * scale-outline): a text/field keystroke (the hot path) touches neither
  * `parentId` nor `prevSiblingId`, so it dirties NO parent -- the work is a single
  * `byId.set`, O(1), versus the old `buildTreeIndex(toArray)` that ran O(total
@@ -131,19 +148,19 @@ function applyChanges(changes: ReadonlyArray<ChangeMessage<Node>>) {
   // (hide-completed Seam-G + collapse). If a future Seam-G transform hides a node
   // by another field, add it here or useVisibleRows will show stale rows.
   let visibilityChanged = false;
-  // mirrorOf transitions (create/promote — ADR 0022) are rare and ride structural
+  // mirrorOf transitions (create/promote) are rare and ride structural
   // batches today, but tracked independently so the reverse index stays correct
   // (and its Map identity is refreshed) even on a bare field edit that flips it.
   let mirrorsChanged = false;
   // A direct lock flip changes effective state for its full rendered subtree.
   // Recompute once after the batch, never once per mounted row.
   let locksChanged = false;
-  // Outbound-link transitions (ADR 0032): a text edit that completes or deletes
+  // Outbound-link transitions: a text edit that completes or deletes
   // a `[[id]]` token. Tracked like mirrorsChanged so the backlink reverse index
   // refreshes on a bare field edit; parseNodeLinks bails on link-free text, so
   // the keystroke hot path pays two `includes` scans of the edited node's text.
   let linksChanged = false;
-  // Date-mention transitions (ADR 0056): same discipline as linksChanged for
+  // Date-mention transitions: same discipline as linksChanged for
   // `[[YYYY-MM-DD]]` tokens → dateMentionsByKey. parseDateLinkKeys bails on
   // `[[`-free text (shared early-out with parseNodeLinks).
   let dateMentionsChanged = false;
@@ -165,21 +182,13 @@ function applyChanges(changes: ReadonlyArray<ChangeMessage<Node>>) {
       removeChildId(key, prev.id);
       dirty.add(key);
       if (prev.mirrorOf) {
-        removeMirror(prev.mirrorOf, prev.id);
+        removeFromBucket(index.mirrorsBySource, prev.mirrorOf, prev.id);
         mirrorsChanged = true;
       }
-      for (const target of parseNodeLinks(prev.text)) {
-        removeLink(target, prev.id);
-        linksChanged = true;
-      }
-      for (const dateKey of parseDateLinkKeys(prev.text)) {
-        removeDateMention(dateKey, prev.id);
+      if (updateLinks(prev.id, prev.text, undefined)) linksChanged = true;
+      if (updateDates(prev.id, prev.text, undefined))
         dateMentionsChanged = true;
-      }
-      for (const tag of parseTags(prev.text)) {
-        removeTagOccurrence(tag);
-        tagsChanged = true;
-      }
+      if (updateTags(prev.id, prev.text, undefined)) tagsChanged = true;
       continue;
     }
     const next = change.value;
@@ -195,54 +204,10 @@ function applyChanges(changes: ReadonlyArray<ChangeMessage<Node>>) {
       }
     }
     if ((prev?.text ?? "") !== next.text) {
-      const before = prev ? parseNodeLinks(prev.text) : [];
-      const after = parseNodeLinks(next.text);
-      if (before.length > 0 || after.length > 0) {
-        for (const t of before) {
-          if (!after.includes(t)) {
-            removeLink(t, next.id);
-            linksChanged = true;
-          }
-        }
-        for (const t of after) {
-          if (!before.includes(t)) {
-            addLink(t, next.id);
-            linksChanged = true;
-          }
-        }
-      }
-      const datesBefore = prev ? parseDateLinkKeys(prev.text) : [];
-      const datesAfter = parseDateLinkKeys(next.text);
-      if (datesBefore.length > 0 || datesAfter.length > 0) {
-        for (const k of datesBefore) {
-          if (!datesAfter.includes(k)) {
-            removeDateMention(k, next.id);
-            dateMentionsChanged = true;
-          }
-        }
-        for (const k of datesAfter) {
-          if (!datesBefore.includes(k)) {
-            addDateMention(k, next.id);
-            dateMentionsChanged = true;
-          }
-        }
-      }
-      const tagsBefore = prev ? parseTags(prev.text) : [];
-      const tagsAfter = parseTags(next.text);
-      if (tagsBefore.length > 0 || tagsAfter.length > 0) {
-        for (const t of tagsBefore) {
-          if (!tagsAfter.includes(t)) {
-            removeTagOccurrence(t);
-            tagsChanged = true;
-          }
-        }
-        for (const t of tagsAfter) {
-          if (!tagsBefore.includes(t)) {
-            addTagOccurrence(t);
-            tagsChanged = true;
-          }
-        }
-      }
+      if (updateLinks(next.id, prev?.text, next.text)) linksChanged = true;
+      if (updateDates(next.id, prev?.text, next.text))
+        dateMentionsChanged = true;
+      if (updateTags(next.id, prev?.text, next.text)) tagsChanged = true;
     }
     if (
       prev &&
@@ -252,8 +217,10 @@ function applyChanges(changes: ReadonlyArray<ChangeMessage<Node>>) {
     }
     if ((prev?.mirrorOf ?? null) !== (next.mirrorOf ?? null)) {
       // null<->id or id<->id: leave the old source's bucket, join the new one.
-      if (prev?.mirrorOf) removeMirror(prev.mirrorOf, next.id);
-      if (next.mirrorOf) addMirror(next.mirrorOf, next.id);
+      if (prev?.mirrorOf)
+        removeFromBucket(index.mirrorsBySource, prev.mirrorOf, next.id);
+      if (next.mirrorOf)
+        addToBucket(index.mirrorsBySource, next.mirrorOf, next.id);
       mirrorsChanged = true;
     }
     if ((prev?.locked ?? false) !== next.locked) locksChanged = true;
@@ -300,8 +267,11 @@ function applyChanges(changes: ReadonlyArray<ChangeMessage<Node>>) {
   // reactivity flows through `useNode` (node-object identity), not Map identity,
   // and whole-collection readers are inert while a bullet is being edited.
   const structural = dirty.size > 0;
+  // Every direct lock covers at least its source. With no effective locks,
+  // only an incoming lock can start a locked subtree.
   const lockedContentIds =
-    structural || mirrorsChanged || locksChanged
+    locksChanged ||
+    ((structural || mirrorsChanged) && index.lockedContentIds.size > 0)
       ? computeLockedContentIds(index)
       : index.lockedContentIds;
   index = {
@@ -318,14 +288,14 @@ function applyChanges(changes: ReadonlyArray<ChangeMessage<Node>>) {
         ? new Map(index.mirrorsBySource)
         : index.mirrorsBySource,
     lockedContentIds,
-    // Same discipline for the backlink reverse index (ADR 0032): fresh on a
+    // Same discipline for the backlink reverse index: fresh on a
     // structural change or when a text edit flipped an outbound link. A plain
     // (link-free) keystroke keeps the reference.
     linksByTarget:
       structural || linksChanged
         ? new Map(index.linksByTarget)
         : index.linksByTarget,
-    // Same discipline for date mentions (ADR 0056).
+    // Same discipline for date mentions.
     dateMentionsByKey:
       structural || dateMentionsChanged
         ? new Map(index.dateMentionsByKey)
@@ -358,76 +328,74 @@ function addChildId(key: string, id: string) {
   }
 }
 
-/** Drop an id from a parent's child list; prune the entry when it empties. The
- *  caller marks the parent dirty so it's re-sorted from the settled byId (a
- *  mid-batch removal can leave a transient fan -- see applyChanges). */
+/** The caller marks the parent dirty for a re-sort from the settled byId. */
 function removeChildId(key: string, id: string) {
-  const ids = index.childrenByParent.get(key);
-  if (!ids) return;
-  const i = ids.indexOf(id);
-  if (i !== -1) ids.splice(i, 1);
-  if (ids.length === 0) index.childrenByParent.delete(key);
+  removeFromBucket(index.childrenByParent, key, id);
 }
 
-/** Register a mirror id under its source in the reverse index (ADR 0022).
- *  Guards against a duplicate from a redelivered change. */
-function addMirror(sourceId: string, id: string) {
-  const ids = index.mirrorsBySource.get(sourceId);
+/** Reverse indexes guard against duplicate ids from redelivered changes. */
+function addToBucket(buckets: Map<string, string[]>, key: string, id: string) {
+  const ids = buckets.get(key);
   if (ids) {
     if (!ids.includes(id)) ids.push(id);
   } else {
-    index.mirrorsBySource.set(sourceId, [id]);
+    buckets.set(key, [id]);
   }
 }
 
-/** Drop a mirror id from its source's bucket; prune the entry when it empties. */
-function removeMirror(sourceId: string, id: string) {
-  const ids = index.mirrorsBySource.get(sourceId);
+function removeFromBucket(
+  buckets: Map<string, string[]>,
+  key: string,
+  id: string,
+) {
+  const ids = buckets.get(key);
   if (!ids) return;
   const i = ids.indexOf(id);
   if (i !== -1) ids.splice(i, 1);
-  if (ids.length === 0) index.mirrorsBySource.delete(sourceId);
+  if (ids.length === 0) buckets.delete(key);
 }
 
-/** Register a referring node under a link target in the backlink reverse index
- *  (ADR 0032). Guards against a duplicate from a redelivered change. */
-function addLink(targetId: string, referrerId: string) {
-  const ids = index.linksByTarget.get(targetId);
-  if (ids) {
-    if (!ids.includes(referrerId)) ids.push(referrerId);
-  } else {
-    index.linksByTarget.set(targetId, [referrerId]);
-  }
+/** Bind callbacks once, not per keystroke. Compare exact spellings before
+ * folding tag keys so a case-only edit still updates the corpus. */
+function membershipUpdater(
+  parse: (text: string) => string[],
+  add: (key: string, id: string) => void,
+  remove: (key: string, id: string) => void,
+) {
+  return (id: string, from: string | undefined, to: string | undefined) => {
+    const before = from ? parse(from) : EMPTY_IDS;
+    const after = to ? parse(to) : EMPTY_IDS;
+    if (!before.length && !after.length) return false;
+    let changed = false;
+    for (const key of before) {
+      if (after.includes(key)) continue;
+      remove(key, id);
+      changed = true;
+    }
+    for (const key of after) {
+      if (before.includes(key)) continue;
+      add(key, id);
+      changed = true;
+    }
+    return changed;
+  };
 }
 
-/** Drop a referrer from a target's backlink bucket; prune when it empties. */
-function removeLink(targetId: string, referrerId: string) {
-  const ids = index.linksByTarget.get(targetId);
-  if (!ids) return;
-  const i = ids.indexOf(referrerId);
-  if (i !== -1) ids.splice(i, 1);
-  if (ids.length === 0) index.linksByTarget.delete(targetId);
-}
-
-/** Register a referring node under a date key in the date-mention reverse
- *  index (ADR 0056). Guards against a duplicate from a redelivered change. */
-function addDateMention(dateKey: string, referrerId: string) {
-  const ids = index.dateMentionsByKey.get(dateKey);
-  if (ids) {
-    if (!ids.includes(referrerId)) ids.push(referrerId);
-  } else {
-    index.dateMentionsByKey.set(dateKey, [referrerId]);
-  }
-}
-
-/** Drop a referrer from a date key's mention bucket; prune when it empties. */
-function removeDateMention(dateKey: string, referrerId: string) {
-  const ids = index.dateMentionsByKey.get(dateKey);
-  if (!ids) return;
-  const i = ids.indexOf(referrerId);
-  if (i !== -1) ids.splice(i, 1);
-  if (ids.length === 0) index.dateMentionsByKey.delete(dateKey);
-}
+const updateLinks = membershipUpdater(
+  parseNodeLinks,
+  (key, id) => addToBucket(index.linksByTarget, key, id),
+  (key, id) => removeFromBucket(index.linksByTarget, key, id),
+);
+const updateDates = membershipUpdater(
+  parseDateLinkKeys,
+  (key, id) => addToBucket(index.dateMentionsByKey, key, id),
+  (key, id) => removeFromBucket(index.dateMentionsByKey, key, id),
+);
+const updateTags = membershipUpdater(
+  parseTags,
+  addTagOccurrence,
+  removeTagOccurrence,
+);
 
 /** Register one occurrence of `tag` in the maintained corpus (the tags.ts
  *  split): first-seen casing wins the entry's display `tag`, same rule
@@ -454,14 +422,18 @@ function removeTagOccurrence(tag: string) {
  * callback fire immediately with the current rows (delivered as inserts), so the
  * first read is already populated; every later change is folded into the shared
  * index incrementally and notifies. Skipped on the server (SPA + prerender, no
- * socket) -- see ADR 0004.
+ * socket).
  */
 function ensureStarted() {
   if (started || !hasWindow()) return;
   started = true;
-  nodesCollection.subscribeChanges((changes) => applyChanges(changes), {
-    includeInitialState: true,
-  });
+  nodesCollection.subscribeChanges(
+    (changes) => {
+      if (!pendingChanges) return applyChanges(changes);
+      for (const change of changes) pendingChanges.push(change);
+    },
+    { includeInitialState: true },
+  );
 }
 
 /**
@@ -469,7 +441,7 @@ function ensureStarted() {
  * shell's own narrow slice hooks ({@link useTrail}, {@link useHasNodes}, and the
  * registry's `useViewFilter`) fold the same single collection subscription --
  * each re-renders only when its cached snapshot's identity changes, never on an
- * unrelated keystroke. See ADR 0014.
+ * unrelated keystroke.
  */
 export function subscribeTree(cb: () => void): () => void {
   ensureStarted();
@@ -545,15 +517,14 @@ export function useIsLocked(id: string): boolean {
 const NOOP_SUBSCRIBE = () => () => {};
 
 /**
- * Subscribe to how many mirror INSTANCES point at `id` as their source (ADR
- * 0022) -- the number behind the "appears in N places" chrome. A primitive
+ * Subscribe to how many mirror INSTANCES point at `id` as their source -- the number behind the "appears in N places" chrome. A primitive
  * snapshot, so a row re-renders only when its source's mirror count actually
  * changes (create / promote / delete), never on a keystroke -- the same per-node
  * budget as {@link useNode} / `useIsProtected`.
  *
  * `enabled` is the session-fixed mirrors flag, read once by the caller. When off
  * the hook subscribes to nothing and reports 0, so a mirror-free outline adds
- * zero reactive work to the hot path -- the "don't regress" rule (ADR 0019/0022).
+ * zero reactive work to the hot path -- the "don't regress" rule.
  * Always called (rules of hooks); only the subscribe target varies by the stable
  * flag.
  */
@@ -570,7 +541,7 @@ export function useMirrorCount(id: string, enabled = true): number {
 }
 
 /**
- * Subscribe to how many nodes link/mention `id` (ADR 0032 + ADR 0056) -- the
+ * Subscribe to how many nodes link/mention `id` -- the
  * number behind the zoomed view's "{n} backlinks" line. When `dayKey` is a
  * local `YYYY-MM-DD`, date-token mentions of that day join node-link referrers
  * (deduped; self + mirror instances excluded). A primitive snapshot, so the
@@ -589,7 +560,7 @@ export function useBacklinkCount(
 
 /**
  * Subscribe to a node's ordered, visibility-filtered child ids. `isHidden` is
- * the composed Seam-G prune predicate (ADR 0001): the store no longer hardcodes
+ * the composed Seam-G prune predicate: the store no longer hardcodes
  * `completed` -- it hides whatever the predicate hides (hide-completed today).
  * It must be referentially stable across keystrokes (the caller memoizes it on
  * its inputs), or this cache resets every render and parents re-render on typing.
@@ -675,6 +646,15 @@ export function useHasNodes(): boolean {
   );
 }
 
+/** All live rows, including the daily scaffold, as counted by the free-tier limit. */
+export function useNodeCount(): number {
+  return useSyncExternalStore(
+    subscribeTree,
+    () => getTreeIndex().byId.size,
+    () => 0,
+  );
+}
+
 /**
  * Whether the first sync frame has landed (see {@link isSyncReady}). A primitive
  * boolean snapshot that flips once, so it re-renders the shell exactly when
@@ -696,7 +676,7 @@ const EMPTY_ROWS: VisibleRow[] = [];
 
 /**
  * The flat, depth-tagged list of visible rows under `rootId` -- the windowed
- * render driver (ADR 0019). One subscription feeds the whole windowed list;
+ * render driver. One subscription feeds the whole windowed list;
  * {@link useVisibleChildIds} stays per-row (a row's own children slice).
  *
  * Identity discipline: getSnapshot rebuilds when {@link structureRev}, the
@@ -706,7 +686,7 @@ const EMPTY_ROWS: VisibleRow[] = [];
  * rows. Callers preserve `isHidden` and published visible sets across edits
  * that cannot change visibility.
  *
- * Mirror resolution (ADR 0022) is gated on {@link isMirrorsEnabled}, read here
+ * Mirror resolution is gated on {@link isMirrorsEnabled}, read here
  * rather than threaded as a dep: the flag is fixed for a session (set before the
  * first render), so a flip is picked up on the next structural rebuild -- it
  * never needs to invalidate the keystroke-hot cache.

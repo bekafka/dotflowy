@@ -15,7 +15,7 @@ import {
   type SeedNode,
 } from "./fixtures";
 
-// Color themes (ADR 0082). Every themed surface keeps WCAG contrast in every
+// Color themes. Every themed surface keeps WCAG contrast in every
 // theme and Mode, measured from the real stylesheet; and the choice is the
 // account's, so it survives losing this device's storage.
 
@@ -33,7 +33,7 @@ const THEMES = [
   "leaf",
 ];
 
-// Custom themes (ADR 0088) are derived, so sample the dot field: every hue
+// Custom themes are derived, so sample the dot field: every hue
 // band, both chroma extremes, both tint extremes, with and without a second
 // color whose hue sits far from the first.
 const CUSTOM_SEEDS = [
@@ -48,7 +48,7 @@ const CUSTOM_SEEDS = [
   return { ...seed, second: { h: (h + 150) % 360, c: MAX_CHROMA } };
 });
 
-/** Pick a theme from the Theme menu in Settings (ADR 0082). */
+/** Pick a theme from the Theme menu in Settings. */
 async function pickTheme(page: Page, name: string | RegExp) {
   await page.getByRole("button", { name: /^Theme, / }).click();
   await page.getByRole("menuitemradio", { name, exact: true }).click();
@@ -194,11 +194,19 @@ async function contrastFailures(
       .getContext("2d", { willReadFrequently: true })!;
     const probe = document.createElement("span");
     document.body.append(probe);
+    // Ancestor layers repeat across chips and switches. Resolve each color
+    // once per measurement, never across themes, modes or hover states.
+    const colors = new Map<string, string>();
     const paint = (layers: string[]): Rgb => {
       ctx.clearRect(0, 0, 1, 1);
       for (const layer of layers) {
-        probe.style.color = layer;
-        ctx.fillStyle = getComputedStyle(probe).color;
+        let color = colors.get(layer);
+        if (!color) {
+          probe.style.color = layer;
+          color = getComputedStyle(probe).color;
+          colors.set(layer, color);
+        }
+        ctx.fillStyle = color;
         ctx.fillRect(0, 0, 1, 1);
       }
       const [r = 0, g = 0, b = 0] = ctx.getImageData(0, 0, 1, 1).data;

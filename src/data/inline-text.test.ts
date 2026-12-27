@@ -7,6 +7,18 @@ import { flattenInline } from "./inline-text";
 // Flatten must agree and NOT eat the asterisks.
 test.each([
   ["plain reading text", "plain reading text"],
+  [
+    'Trail[East Loop.pdf](files/12345678-1234-1234-1234-123456789abc.pdf "324")',
+    "Trail East Loop.pdf",
+  ],
+  [
+    'Trail![Sunrise](images/12345678-1234-1234-1234-123456789abc.png "thumbnail 720x405")',
+    "Trail Sunrise",
+  ],
+  [
+    '![](images/12345678-1234-1234-1234-123456789abc.jpg "60% 405x720")',
+    "Image",
+  ],
   ["run `bun test` first", "run bun test first"],
   ["`a` `b` `c`", "a b c"], // back-to-back runs
   ["a `stray tick", "a `stray tick"],
@@ -14,6 +26,8 @@ test.each([
   ["`a\nb`", "`a\nb`"], // a run cannot span a line break
   ["**bold** ==🔴hot== ||secret||", "bold hot secret"],
   ["see [the docs](https://x.com)", "see the docs"],
+  ["[`x\\]y`](https://x.test) `x\\]y`", "x]y x\\]y"],
+  ["[`C:\\\\work`](https://x.test)", "C:\\work"],
   ["`**x**`", "**x**"], // a code span shields its emphasis interior
   ["`~~strike~~`", "~~strike~~"],
   ["`==highlight==`", "==highlight=="],
@@ -28,6 +42,7 @@ test.each([
   ["a `stray tick with **bold**", "a `stray tick with bold"],
   ["`*a*` `*b*`", "*a* *b*"],
   ["`[literal](https://example.com)`", "[literal](https://example.com)"],
+  ["  `[x](images/a)`", "  [x](images/a)"],
   ["`[[2026-07-08]]`", "[[2026-07-08]]"],
   ["_THIS **IS** ITALIC_", "THIS IS ITALIC"],
   ["**foo*bar**", "foo*bar"],

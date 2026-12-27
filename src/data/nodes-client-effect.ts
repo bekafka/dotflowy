@@ -2,7 +2,9 @@ import { Context, Data, Effect, Schema } from "effect";
 
 import type { ChangeOp } from "./realtime";
 import type { Node } from "./schema";
+import type { OfflineActionSchema, StoredReceiptSchema } from "./wire-schema";
 
+import { offlineUser } from "./offline-shell";
 import { outlineApi } from "./outline-api";
 import { transportRetries, withRequestBudget } from "./request-policy";
 import { OutlineSeqSchema } from "./wire-schema";
@@ -13,8 +15,7 @@ import { getWriteClientId } from "./write-origin";
  * user's Durable Object) — a typed-error, retrying, time-bounded REST client,
  * the outline twin of kv-client-effect.ts. `api.ts` is the throwing shell over
  * it (so the TanStack DB mutation path keeps its throw-on-failure rollback
- * contract); see docs/adr/0021-effect-first-one-schema-language.md and the
- * conversion plan in .scratch/effect-tightening/.
+ * contract).
  *
  * Why this exists: the primary data path (the outline itself) used to be raw
  * `fetch` with none of the resilience the kv side-collections already had. This
@@ -69,6 +70,18 @@ export type FieldUpdate = {
 /** Request bodies /api/nodes accepts, one shape per verb. */
 type NodesRequestBody =
   | { nodes: Node[]; clientId: string }
+  | {
+      storedAction: typeof OfflineActionSchema.Type;
+      timeline: string;
+      clientId: string;
+      receipt: typeof StoredReceiptSchema.Type;
+    }
+  | {
+      storedText: FieldUpdate;
+      timeline: string;
+      clientId: string;
+      receipt: typeof StoredReceiptSchema.Type;
+    }
   | {
       updates: FieldUpdate[];
       clientId: string;
@@ -161,19 +174,33 @@ function request<A>(
   method: string,
   body: NodesRequestBody,
   read: (response: Response) => Effect.Effect<A, NodesError>,
+  account?: string,
+  timeline?: string,
 ): Effect.Effect<A, NodesError> {
+  if (offlineUser)
+    return Effect.fail(new NodesTransportError({ cause: "offline profile" }));
   return withRequestBudget(
     Effect.gen(function* () {
       const fetch = yield* Effect.service(NodesFetch);
       const signal = yield* Effect.abortSignal;
+      const headers: HeadersInit = {
+        "content-type": "application/json",
+        "x-dotflowy-numbered": "true",
+      };
+      if (account !== undefined) {
+        // x-dotflowy-account selects the separate stored-edit protocol.
+        if ("storedText" in body || "storedAction" in body)
+          headers["x-dotflowy-account"] = account;
+        else {
+          headers["x-dotflowy-expected-account"] = account;
+          if (timeline) headers["x-dotflowy-timeline"] = timeline;
+        }
+      }
       const send = Effect.tryPromise({
         try: () =>
           fetch(ENDPOINT, {
             method,
-            headers: {
-              "content-type": "application/json",
-              "x-dotflowy-numbered": "true",
-            },
+            headers,
             body: JSON.stringify(body),
             signal,
           }),
@@ -231,13 +258,25 @@ function isNodeLimitBody(
 // --- Public API (Effect-shaped) ---------------------------------------------
 
 /** Seed/create nodes (first-run + non-structural creates). */
-export const createNodesE = (nodes: Node[]): Effect.Effect<void, NodesError> =>
-  request("POST", { nodes, clientId: getWriteClientId() }, () => Effect.void);
+export const createNodesE = (
+  nodes: Node[],
+  expectedAccount?: string,
+  timeline?: string,
+): Effect.Effect<void, NodesError> =>
+  request(
+    "POST",
+    { nodes, clientId: getWriteClientId() },
+    () => Effect.void,
+    expectedAccount,
+    timeline,
+  );
 
 /** Field-edit PATCH (text, completed, …) — one or more `{ id, changes }`. */
 export const updateNodesE = (
   updates: FieldUpdate[],
   since: number,
+  expectedAccount?: string,
+  timeline?: string,
 ): Effect.Effect<{ seq: number }, NodesError> =>
   request(
     "PATCH",
@@ -247,11 +286,65 @@ export const updateNodesE = (
       receipt: { id: crypto.randomUUID(), since },
     },
     decodeSeq,
+    expectedAccount,
+    timeline,
   );
 
+/** Only for explicit delivery of a persisted, account-bound edit. */
+export const sendStoredTextE = (
+  account: string,
+  edit: {
+    action?: typeof OfflineActionSchema.Type;
+    timeline: string;
+    nodeId: string;
+    expectedText: string;
+    text: string;
+    updatedAt: number;
+    clientId: string;
+    receipt: typeof StoredReceiptSchema.Type;
+  },
+) =>
+  edit.action
+    ? request(
+        "POST",
+        {
+          storedAction: edit.action,
+          timeline: edit.timeline,
+          clientId: edit.clientId,
+          receipt: edit.receipt,
+        },
+        decodeSeq,
+        account,
+      )
+    : request(
+        "PATCH",
+        {
+          timeline: edit.timeline,
+          storedText: {
+            id: edit.nodeId,
+            expectedText: edit.expectedText,
+            changes: { text: edit.text, updatedAt: edit.updatedAt },
+          },
+          clientId: edit.clientId,
+          receipt: edit.receipt,
+        },
+        decodeSeq,
+        account,
+      );
+
 /** Delete nodes by id. */
-export const deleteNodesE = (ids: string[]): Effect.Effect<void, NodesError> =>
-  request("DELETE", { ids, clientId: getWriteClientId() }, () => Effect.void);
+export const deleteNodesE = (
+  ids: string[],
+  expectedAccount?: string,
+  timeline?: string,
+): Effect.Effect<void, NodesError> =>
+  request(
+    "DELETE",
+    { ids, clientId: getWriteClientId() },
+    () => Effect.void,
+    expectedAccount,
+    timeline,
+  );
 
 /**
  * Persist a structural batch and return the committed frame's seq. Validates
@@ -264,6 +357,8 @@ export const sendBatchE = (
   ops: ChangeOp[],
   expectedSeq?: number,
   baseSeq?: number,
+  expectedAccount?: string,
+  timeline?: string,
 ): Effect.Effect<{ seq: number }, NodesError> => {
   const body: Extract<NodesRequestBody, { ops: ChangeOp[] }> = {
     ops,
@@ -274,7 +369,7 @@ export const sendBatchE = (
     body.baseSeq = baseSeq;
     body.batchId = crypto.randomUUID();
   }
-  return request("POST", body, decodeSeq);
+  return request("POST", body, decodeSeq, expectedAccount, timeline);
 };
 
 function decodeSeq(res: Response): Effect.Effect<{ seq: number }, NodesError> {

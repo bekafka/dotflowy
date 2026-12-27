@@ -2,7 +2,7 @@
  * The MCP endpoint (worker/mcp.ts + worker/mcp-tools.ts) against an in-memory
  * `OutlineStore` fake — the same seam the DO stub satisfies in production.
  * Unit-tested here because the whole surface is request/response-pure below
- * auth: JSON-RPC dispatch, the Effect-Schema tool-input gate (ADR 0014 — the
+ * auth: JSON-RPC dispatch, the Effect-Schema tool-input gate (the
  * published schema and the enforcing decoder are one value), and the tool
  * handlers' plan->applyBatch flow. e2e can't reach any of it (`seedOutline`
  * mocks the Worker, and MCP has no browser caller).
@@ -247,9 +247,9 @@ interface RpcRequestBody {
   params?: RpcParams;
 }
 
-/** Every node-creating tool requires `sourceApp` (ADR 0081). Tool calls in
+/** Every node-creating tool requires `sourceApp`. Tool calls in
  *  these tests name a fixed test app, so the stamping assertions have something
- *  to check; read tools ignore the extra key. The requirement itself is tested
+ *  to check. The requirement itself is tested
  *  through `raw`, which sends arguments untouched. */
 const withSourceApp = (args: RpcParams) => ({
   sourceApp: "TestAgent",
@@ -305,7 +305,15 @@ async function callTool(
   const res = await rpc(
     store,
     "tools/call",
-    { name, arguments: withSourceApp(args) },
+    {
+      name,
+      arguments:
+        name.startsWith("add_") ||
+        name.startsWith("mirror_") ||
+        name === "import_opml"
+          ? withSourceApp(args)
+          : args,
+    },
     1,
     true,
     now,
@@ -548,7 +556,7 @@ test("tools/list publishes the Effect Schema inputs agents rely on", async () =>
   expect(updateKind).toContain("bullet");
 
   // The recursive SubtreeNode shape is emitted as a referenced $def, and it
-  // carries `kind` so a whole forest can land as prose (ADR 0028).
+  // carries `kind` so a whole forest can land as prose.
   const addSubtree = tool("add_subtree").inputSchema;
   expect(addSubtree.required).toEqual(["sourceApp", "nodes"]);
   expect(JSON.stringify(addSubtree.$defs.SubtreeNode)).toContain("paragraph");
@@ -557,10 +565,20 @@ test("tools/list publishes the Effect Schema inputs agents rely on", async () =>
 
   // search_nodes publishes both its input bounds and its output contract.
   const search = tool("search_nodes");
+  expect(search.inputSchema.additionalProperties).toBe(false);
+  expect(tool("get_outline").inputSchema.additionalProperties).toBe(false);
+  expect(tool("get_outline").inputSchema.properties.cursor).toBeDefined();
+  expect(search.inputSchema.properties.startDate).toBeDefined();
+  expect(search.inputSchema.properties.endDate).toBeDefined();
   expect(search.inputSchema.required).toEqual(["query"]);
+  expect(search.inputSchema.properties.format.enum).toEqual([
+    "full",
+    "compact",
+    "count",
+  ]);
   expect(search.inputSchema.properties.limit).toMatchObject({
     minimum: 1,
-    maximum: 100,
+    maximum: 500,
   });
   expect(search.inputSchema.properties.nodeId).toBeDefined();
   expect(search.inputSchema.properties.cursor).toBeDefined();
@@ -774,6 +792,224 @@ test("DQL search returns validated structured pages and explicit continuation", 
   expect(fake.batches).toEqual([]);
 });
 
+test("unsupported read arguments never silently broaden the result", async () => {
+  const { store } = makeStore(fixture());
+  for (const [name, args, hint] of [
+    ["get_outline", { depth: 1, maxNodes: 800 }, "maxDepth"],
+    [
+      "search_nodes",
+      { query: "alpha", parentId: "a", completed: false, isTask: true },
+      "is:todo -is:complete",
+    ],
+  ] satisfies Array<[string, RpcParams, string]>) {
+    const reply = await callTool(store, name, args);
+    expect(reply.error?.code).toBe(-32602);
+    for (const key of Object.keys(args).filter((k) => k !== "query"))
+      expect(reply.error?.message).toContain(key);
+    expect(reply.error?.message).toContain(hint);
+  }
+});
+
+test("outline continuation reaches unseen siblings and refuses changed views", async () => {
+  const { store, nodes } = makeStore(
+    Array.from({ length: 501 }, (_, i) =>
+      createNode({ id: `n${i}`, prevSiblingId: i ? `n${i - 1}` : null }),
+    ),
+  );
+  const first = await callTool(store, "get_outline", {});
+  const cursor = first.result?.structuredContent?.nextCursor;
+  if (!cursor) throw new Error("Missing outline continuation");
+  expect(toolText(first)).toContain(cursor);
+  expect(toolText(first)).toContain("id: n499)");
+  expect(toolText(first)).not.toContain("id: n500)");
+  const shifted = btoa(
+    JSON.stringify({ ...JSON.parse(atob(cursor)), offset: 1 }),
+  );
+  expect(
+    (await callTool(store, "get_outline", { cursor: shifted })).result?.isError,
+  ).toBe(true);
+  const last = await callTool(store, "get_outline", { cursor });
+  expect(toolText(last)).toBe("- (empty) (id: n500)");
+  expect(last.result?.structuredContent?.nextCursor).toBeNull();
+  expect(
+    (await callTool(store, "get_outline", { cursor, maxDepth: 1 })).result
+      ?.isError,
+  ).toBe(true);
+  nodes.delete("n0");
+  expect(
+    (await callTool(store, "get_outline", { cursor })).result?.isError,
+  ).toBe(true);
+});
+
+test("Daily search uses indexed calendar days across month folders, without creating missing days", async () => {
+  const days = ["2026-06-28", "2026-06-29", "2026-07-01"] as const;
+  const { store, kv, nodes } = makeStore(
+    [
+      createNode({ id: "June" }),
+      createNode({ id: "July", prevSiblingId: "June" }),
+      ...days.flatMap((id, i) => [
+        createNode({
+          id,
+          // The user moved July 1 under June 29, which belongs to July's first week.
+          parentId: i === 2 ? days[1] : i ? "July" : "June",
+          prevSiblingId: i === 2 ? "task1" : null,
+        }),
+        createNode({ id: `task${i}`, parentId: id, isTask: true }),
+      ]),
+      createNode({
+        id: "done",
+        parentId: days[0],
+        prevSiblingId: "task0",
+        isTask: true,
+        completed: true,
+      }),
+    ],
+    days.map((key) => ({ key, nodeId: key })),
+  );
+  const args = {
+    query: "is:todo -is:complete",
+    startDate: "2026-06-01",
+    endDate: "2026-06-30",
+    limit: 1,
+  };
+  const first = await callTool(store, "search_nodes", args);
+  expect(first.result?.structuredContent?.nodes.map((n) => n.id)).toEqual([
+    "task0",
+  ]);
+  const cursor = first.result?.structuredContent?.nextCursor;
+  if (!cursor) throw new Error("Missing search continuation");
+  nodes.set(
+    "task2",
+    createNode({
+      id: "task2",
+      parentId: days[2],
+      text: "Unrelated July edit",
+      isTask: true,
+    }),
+  );
+  const last = await callTool(store, "search_nodes", { ...args, cursor });
+  expect(last.result?.structuredContent?.nodes.map((n) => n.id)).toEqual([
+    "task1",
+  ]);
+  expect(last.result?.structuredContent?.nextCursor).toBeNull();
+  for (const query of ["", args.query]) {
+    const both = await callTool(store, "search_nodes", {
+      ...args,
+      query,
+      limit: 100,
+      endDate: "2026-07-01",
+    });
+    expect(
+      both.result?.structuredContent?.nodes
+        .filter((n) => n.id === "task2")
+        .map((n) => n.path),
+    ).toEqual([["2026-07-01"]]);
+    const june = await callTool(store, "search_nodes", {
+      ...args,
+      query,
+      limit: 100,
+    });
+    expect(june.result?.structuredContent?.nodes.map((n) => n.id)).toEqual(
+      query ? ["task0", "task1"] : [days[0], "task0", "done", days[1], "task1"],
+    );
+  }
+  expect(kv.size).toBe(3);
+  const range = { startDate: args.startDate, endDate: args.endDate };
+  const total = await callTool(store, "search_nodes", {
+    ...range,
+    query: args.query,
+    format: "count",
+  });
+  expect(total.result?.structuredContent).toEqual({
+    nodes: [],
+    count: 2,
+    nextCursor: null,
+  });
+  expect(toolText(total)).toBe("Matches: 2");
+  const compact = await callTool(store, "search_nodes", {
+    ...range,
+    query: "",
+    format: "compact",
+  });
+  expect(compact.result?.structuredContent).toEqual({
+    nodes: [],
+    text: "## 2026-06-28\n[ ] (empty)\n[x] (empty)\n## 2026-06-29\n[ ] (empty)",
+    nextCursor: null,
+  });
+  const invalidCountOptions: RpcParams[] = [{ limit: 1 }, { cursor }];
+  for (const options of invalidCountOptions) {
+    expect(
+      (
+        await callTool(store, "search_nodes", {
+          ...range,
+          query: args.query,
+          format: "count",
+          ...options,
+        })
+      ).error?.code,
+    ).toBe(-32602);
+  }
+  nodes.set(
+    "alias",
+    createNode({
+      id: "alias",
+      parentId: days[0],
+      prevSiblingId: "done",
+      mirrorOf: days[2],
+    }),
+  );
+  const aliases = await callTool(store, "search_nodes", {
+    ...range,
+    query: "is:mirror",
+    format: "count",
+  });
+  expect(aliases.result?.structuredContent?.count).toBe(1);
+  const withMirror = await callTool(store, "search_nodes", {
+    ...range,
+    query: "",
+  });
+  expect(withMirror.result?.structuredContent?.nodes.map((n) => n.id)).toEqual([
+    days[0],
+    "task0",
+    "done",
+    "alias",
+    days[1],
+    "task1",
+  ]);
+  const extended = await callTool(store, "search_nodes", {
+    ...range,
+    endDate: days[2],
+    query: args.query,
+  });
+  expect(extended.result?.structuredContent?.nodes.at(-1)?.path).toEqual([
+    days[2],
+  ]);
+  nodes.delete("alias");
+  kv.set("2026-06-29", { key: "2026-06-29", nodeId: "July" });
+  expect(
+    (await callTool(store, "search_nodes", { ...args, cursor })).result
+      ?.isError,
+  ).toBe(true);
+  expect(
+    (
+      await callTool(store, "search_nodes", {
+        ...args,
+        cursor,
+        endDate: "2026-07-01",
+      })
+    ).result?.isError,
+  ).toBe(true);
+  for (const invalid of [
+    { ...args, nodeId: "June" },
+    { ...args, endDate: "2026-06-31" },
+    { query: "x", startDate: args.startDate },
+  ]) {
+    expect((await callTool(store, "search_nodes", invalid)).error?.code).toBe(
+      -32602,
+    );
+  }
+});
+
 test("DQL search rejects invalid page bounds and reports empty and missing scopes", async () => {
   const { store } = makeStore(fixture());
   for (const limit of [0, 101, 2.5]) {
@@ -920,9 +1156,25 @@ test("source overrides replace the whole inherited item, before any daily claim"
         ],
       },
       { text: "conversation" },
+      {
+        text: "note",
+        sourceUrl:
+          "obsidian://open?vault=My%20Vault&file=Projects%2FBrief%23Scope",
+      },
+      {
+        text: "channel",
+        sourceUrl: "slack://channel?team=T12345&id=C123ABC456",
+      },
+      { text: "dm", sourceUrl: "slack://user?id=U12345&team=T12345" },
+      { text: "file", sourceUrl: "slack://file?team=T12345&id=F12345" },
+      {
+        text: "issue",
+        sourceUrl:
+          "https://github.com/example/project/issues/42#issuecomment-12",
+      },
     ],
   });
-  expect(toolText(added)).toContain("3 linked, 1 service only");
+  expect(toolText(added)).toContain("8 linked, 1 service only");
   expect(JSON.stringify(added)).not.toContain(mail);
   const search = async (query: string) =>
     (
@@ -934,7 +1186,10 @@ test("source overrides replace the whole inherited item, before any daily claim"
   ]);
   expect(await search("source:gmail -has:source-link")).toEqual(["label"]);
   expect(await search("source:amp")).toEqual(["conversation"]);
-  expect(await search("from:amp -source:gmail -source:amp")).toEqual([
+  expect(await search("source:web has:source-link")).toEqual(["issue"]);
+  expect(await search("source:obsidian")).toEqual(["note"]);
+  expect(await search("source:slack")).toEqual(["channel", "dm", "file"]);
+  expect(await search("from:amp -has:source-link -source:gmail")).toEqual([
     "alone",
     "independent",
   ]);
@@ -947,7 +1202,7 @@ test("source overrides replace the whole inherited item, before any daily claim"
   expect(await search("source:gmail separate")).toEqual([]);
 });
 
-test("every node-creating tool requires sourceApp and stamps its canonical name (ADR 0081)", async () => {
+test("every node-creating tool requires sourceApp and stamps its canonical name", async () => {
   const { store } = makeStore();
   // SAFETY: parsed from the tools/list response our own handler serializes; fields checked by the expects below.
   const list = (await (await rpc(store, "tools/list")).json()) as any;
@@ -966,7 +1221,8 @@ test("every node-creating tool requires sourceApp and stamps its canonical name 
     for (const field of ["sourceService", "sourceUrl"]) {
       const property = t.inputSchema.properties?.[field];
       expect(!!property).toBe(original);
-      if (original) expect(property.description).toContain("Gmail");
+      if (original && field === "sourceUrl")
+        expect(property.description).toContain("any site");
     }
   }
   // Published as "a listed app, or any name": the enum offers the logos.
@@ -993,7 +1249,7 @@ test("every node-creating tool requires sourceApp and stamps its canonical name 
   // Missing or blank is refused before anything is written.
   expect((await send({ text: "x" })).error.code).toBe(-32602);
   expect((await send({ text: "x", sourceApp: "  " })).error.code).toBe(-32602);
-  // External capture names mark non-AI captures (ADR 0097); an agent cannot
+  // External capture names mark non-AI captures; an agent cannot
   // claim them in any casing.
   expect(
     (await send({ text: "x", sourceApp: "Sandbar Stream" })).error.code,
@@ -1011,6 +1267,29 @@ test("every node-creating tool requires sourceApp and stamps its canonical name 
     ["Amp", url.replace("ampcode.com", "ampcode.com.example")],
     ["Amp", url.replace("ampcode.com", "user@ampcode.com")],
     ["Amp", url.slice(0, -1)],
+    [
+      "Muse",
+      "https://mail.google.com.example/mail/u/0/#inbox/0123456789abcdef",
+    ],
+    ["Muse", "https://mail.google.com/mail/u/0/#search/0123456789abcdef"],
+    ["Muse", "https://trusted.test@evil.test/item"],
+    ["Muse", "https://trusted.test\\@evil.test/item"],
+    ["Muse", "https://example.test/a\nb"],
+    ["Muse", "javascript:alert(1)"],
+    ["Muse", "data:text/html,hello"],
+    ["Muse", "file:///etc/passwd"],
+    ["Muse", "obsidian://new?vault=work&file=log&overwrite=true"],
+    ["Muse", "obsidian://open?vault=work&file=log&x-success=evil%3A%2F%2Fgo"],
+    ["Muse", "obsidian://open?vault=work&file=..%2Fsecret"],
+    ["Muse", "obsidian://open?vault=work&file=log&file=other"],
+    ["Muse", "obsidian://open?vault=work&file=%00"],
+    ["Muse", "obsidian://open?path=%2Fetc%2Fpasswd"],
+    ["Muse", "slack://share-file?team=T12345&id=F12345"],
+    ["Muse", "slack://channel?team=T12345&id=C12345&text=send"],
+    ["Muse", "slack://channel?team=T12345&id=F12345"],
+    ["Muse", "slack://channel@evil?team=T12345&id=C12345"],
+    ["Muse", "slack://channel?team=T12345&id=C12345#other"],
+    ["Muse", "http://example.test/item"],
   ] as const) {
     const rejected = await send({ text: "x", sourceApp, sourceUrl });
     expect(rejected.result.isError).toBe(true);
@@ -1169,7 +1448,7 @@ test("add_subtree and import_opml refuse bad targets without writing or claiming
     }),
     callTool(fake.store, "import_opml", { opml, parentId: "ghost" }),
     // An empty forest onto a day: the size guard runs before the kv claims,
-    // so no orphan container/day mapping is left behind (ADR 0028).
+    // so no orphan container/day mapping is left behind.
     callTool(fake.store, "add_subtree", { date: "2026-07-03", nodes: [] }),
     // A truncated document.
     callTool(fake.store, "import_opml", {
@@ -1210,7 +1489,7 @@ test("update_node and delete_node edit, cascade, and refuse as tool errors", asy
   expect(ghost.error).toBeUndefined();
   expect(ghost.result?.isError).toBe(true);
 
-  // Deleting an ancestor of a surviving mirror is refused (ADR 0022 v1).
+  // Deleting an ancestor of a surviving mirror is refused.
   const orphan = await callTool(fake.store, "delete_node", { nodeId: "a" });
   expect(orphan.result?.isError).toBe(true);
   expect(fake.nodes.has("a")).toBe(true);
@@ -1319,7 +1598,7 @@ test("add_to_today claims every calendar level, files entries under the day, and
     date: "2026-07-03",
   });
   expect(json.result?.isError).toBeUndefined();
-  // The whole chain + entry lands as ONE batch (ADR 0009).
+  // The whole chain + entry lands as ONE batch.
   expect(fake.batches).toHaveLength(1);
   // Every calendar level is claimed in the kv index (issue #271), and the
   // claimed ids are the ones the batch wired together.

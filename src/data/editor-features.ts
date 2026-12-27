@@ -22,12 +22,20 @@ import { outlineApi } from "./outline-api";
 import { queryClient } from "./query-client";
 import { withRequestBudget } from "./request-policy";
 import {
+  initialTips,
+  mergeTips,
+  tipProgress,
+  type Lesson,
+  type TipProgress,
+} from "./tip-progress";
+import {
   OutlineSeqSchema,
   WeekStartPreferenceSchema,
   WeekStartSchema,
 } from "./wire-schema";
 
 const KEYS = {
+  tips: "tips:enabled",
   bible: "editor-feature:bible",
   daily: "editor-feature:daily",
   embeds: "editor-feature:embeds",
@@ -37,6 +45,7 @@ const KEYS = {
   // A pre-suspension daily:day-stream opt-in is not consent to the experiment.
   dayStream: "experiment:day-stream",
   weekStrip: "daily:week-strip",
+  startOnToday: "daily:start-on-today",
   emptyDays: "daily:empty-days",
   focus: "focus:settings",
   presentation: "presentation:display",
@@ -47,15 +56,20 @@ const KEYS = {
   alloFont: "experiment:allo-font",
   alloSettings: "experiment:allo-font-settings",
 } as const;
-export type EditorFeature = "bible" | "daily" | "embeds" | "focusSessions";
+export type EditorFeature =
+  | "bible"
+  | "daily"
+  | "embeds"
+  | "focusSessions"
+  | "tips";
 /** An Appearance on/off switch; a missing row means on. */
 export type AppearanceToggle = "aiAppIcons" | "indentGuides";
 /** An opt-in Settings experiment; a missing row means off. */
 export type ExperimentToggle = "sandbarStream" | "alloFont";
-/** A Daily notes option that is a plain on/off switch (ADR 0070). */
-export type DailyToggle = "dayStream" | "weekStrip";
+/** A Daily notes option that is a plain on/off switch. */
+export type DailyToggle = "dayStream" | "weekStrip" | "startOnToday";
 export const EMPTY_DAYS_MODES = ["show", "fold", "skip"] as const;
-/** How the Day stream presents Empty days (ADR 0070). */
+/** How the Day stream presents Empty days. */
 export type EmptyDaysMode = (typeof EMPTY_DAYS_MODES)[number];
 
 const presentationSchema = Schema.Struct({
@@ -69,6 +83,7 @@ export type PresentationDisplay = Schema.Schema.Type<typeof presentationSchema>;
 
 const featureRowSchema = Schema.Struct({
   key: Schema.Literals([
+    KEYS.tips,
     KEYS.bible,
     KEYS.daily,
     KEYS.embeds,
@@ -82,7 +97,7 @@ const featureRowSchema = Schema.Struct({
   enabled: Schema.Boolean,
 });
 const dailyToggleRowSchema = Schema.Struct({
-  key: Schema.Literals([KEYS.dayStream, KEYS.weekStrip]),
+  key: Schema.Literals([KEYS.dayStream, KEYS.weekStrip, KEYS.startOnToday]),
   enabled: Schema.Boolean,
 });
 const emptyDaysRowSchema = Schema.Struct({
@@ -90,6 +105,7 @@ const emptyDaysRowSchema = Schema.Struct({
   emptyDays: Schema.Literals(EMPTY_DAYS_MODES),
 });
 const rowSchema = Schema.Union([
+  tipProgress,
   featureRowSchema,
   WeekStartPreferenceSchema,
   dailyToggleRowSchema,
@@ -103,13 +119,13 @@ const rowSchema = Schema.Union([
     display: presentationSchema,
   }),
   // Any string: an id from a newer client must not fail the whole decode.
-  // color-theme.ts maps an unknown id to the default theme (ADR 0082).
+  // color-theme.ts maps an unknown id to the default theme.
   Schema.Struct({
     key: Schema.Literal(KEYS.colorTheme),
     theme: Schema.String,
   }),
   // Undecoded here, like the theme id: allo-font.ts decodes it, so a value
-  // from a newer client falls back to the default knobs (ADR 0104).
+  // from a newer client falls back to the default knobs.
   Schema.Struct({
     key: Schema.Literal(KEYS.alloSettings),
     settings: Schema.Unknown,
@@ -119,6 +135,8 @@ type PreferenceRow = Schema.Schema.Type<typeof rowSchema>;
 const isPreferenceKey = Schema.is(
   Schema.Struct({
     key: Schema.Literals([
+      KEYS.tips,
+      initialTips.key,
       KEYS.bible,
       KEYS.daily,
       KEYS.embeds,
@@ -131,6 +149,7 @@ const isPreferenceKey = Schema.is(
       KEYS.weekStart,
       KEYS.dayStream,
       KEYS.weekStrip,
+      KEYS.startOnToday,
       KEYS.emptyDays,
       KEYS.focus,
       KEYS.presentation,
@@ -139,6 +158,25 @@ const isPreferenceKey = Schema.is(
     ]),
   }),
 );
+
+async function savePreferences({
+  transaction,
+}: {
+  transaction: Parameters<typeof toKvRows>[0];
+}) {
+  const rows = toKvRows(transaction);
+  await kvPut("account-prefs", rows);
+  // A calendar refresh can still be returning the signup default when a
+  // user changes their starting page. Reconcile before dropping the overlay.
+  return {
+    refetch: rows.some(
+      (row) =>
+        row.key === KEYS.startOnToday ||
+        row.key === KEYS.tips ||
+        row.key === initialTips.key,
+    ),
+  };
+}
 
 const collection = createCollection(
   queryCollectionOptions({
@@ -158,18 +196,14 @@ const collection = createCollection(
     },
     getKey: (row: PreferenceRow) => row.key,
     schema: Schema.toStandardSchemaV1(rowSchema),
-    onInsert: async ({ transaction }) => {
-      await kvPut("account-prefs", toKvRows(transaction));
-      return { refetch: false };
-    },
-    onUpdate: async ({ transaction }) => {
-      await kvPut("account-prefs", toKvRows(transaction));
-      return { refetch: false };
-    },
+    onInsert: savePreferences,
+    onUpdate: savePreferences,
   }),
 );
 
 interface FeatureSnapshot {
+  tips: boolean;
+  progress: TipProgress;
   bible: boolean;
   daily: boolean;
   embeds: boolean;
@@ -180,10 +214,11 @@ interface FeatureSnapshot {
   weekStartSaving: boolean;
   dayStream: boolean;
   weekStrip: boolean;
+  startOnToday: boolean;
   emptyDays: EmptyDaysMode;
   focus: FocusSettings;
   presentation: PresentationDisplay;
-  /** The synced color theme id, or null when the account has none (ADR 0082). */
+  /** The synced color theme id, or null when the account has none. */
   colorTheme: string | null;
   aiAppIcons: boolean;
   indentGuides: boolean;
@@ -194,6 +229,8 @@ interface FeatureSnapshot {
   error: boolean;
 }
 const INITIAL: FeatureSnapshot = {
+  tips: false,
+  progress: initialTips,
   bible: true,
   daily: true,
   embeds: true,
@@ -204,6 +241,7 @@ const INITIAL: FeatureSnapshot = {
   weekStartSaving: false,
   dayStream: false,
   weekStrip: true,
+  startOnToday: false,
   emptyDays: "show",
   focus: DEFAULT_FOCUS_SETTINGS,
   presentation: {
@@ -235,6 +273,9 @@ const listeners = new Set<() => void>();
 
 function rebuild(ready = snapshot.ready, error = snapshot.error) {
   const rows = collection.toArray;
+  const tips = rows.some((row) => row.key === KEYS.tips && row.enabled);
+  const progress =
+    rows.find((row) => row.key === initialTips.key) ?? initialTips;
   const bibleRow = rows.find((r) => r.key === KEYS.bible);
   const dailyRow = rows.find((r) => r.key === KEYS.daily);
   const embedsRow = rows.find((r) => r.key === KEYS.embeds);
@@ -281,7 +322,10 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
   const streamRow = rows.find((r) => r.key === KEYS.dayStream);
   const dayStream =
     ready && streamRow?.key === KEYS.dayStream && streamRow.enabled;
-  // Missing rows mean the defaults (ADR 0070).
+  const startOnToday = rows.some(
+    (row) => row.key === KEYS.startOnToday && row.enabled,
+  );
+  // Missing rows mean the defaults.
   const weekStrip =
     weekStripRow && "enabled" in weekStripRow ? weekStripRow.enabled : true;
   const emptyDays =
@@ -310,6 +354,8 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
       : DEFAULT_WEEK_START);
   if (
     snapshot.bible === bible &&
+    snapshot.tips === tips &&
+    snapshot.progress === progress &&
     snapshot.daily === daily &&
     snapshot.embeds === embeds &&
     snapshot.focusSessions === focusSessions &&
@@ -319,6 +365,7 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
     snapshot.weekStartSaving === weekStartSaving &&
     snapshot.dayStream === dayStream &&
     snapshot.weekStrip === weekStrip &&
+    snapshot.startOnToday === startOnToday &&
     snapshot.emptyDays === emptyDays &&
     snapshot.focus === focus &&
     snapshot.presentation === presentation &&
@@ -333,6 +380,8 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
   )
     return;
   snapshot = {
+    tips,
+    progress,
     bible,
     daily,
     embeds,
@@ -343,6 +392,7 @@ function rebuild(ready = snapshot.ready, error = snapshot.error) {
     weekStartSaving,
     dayStream,
     weekStrip,
+    startOnToday,
     emptyDays,
     focus,
     presentation,
@@ -411,6 +461,48 @@ export function peekEditorFeatures(): FeatureSnapshot {
   return snapshot;
 }
 
+async function saveProgress(progress: TipProgress) {
+  const transaction = collection.has(progress.key)
+    ? collection.update(progress.key, (draft) => {
+        if (draft.key === progress.key) Object.assign(draft, progress);
+      })
+    : collection.insert(progress);
+  return transaction.isPersisted.promise;
+}
+
+export async function resetTips() {
+  await saveProgress({
+    ...initialTips,
+    generation: snapshot.progress.generation + 1,
+  });
+}
+
+export function canTeach(lesson: Lesson) {
+  const { ready, error, tips, progress } = snapshot;
+  return (
+    ready &&
+    !error &&
+    tips &&
+    (lesson === "slash"
+      ? progress.commands.length < 3
+      : !progress.retired.includes(lesson))
+  );
+}
+
+export function learn(lesson: Lesson) {
+  if (!canTeach(lesson)) return;
+  const progress = mergeTips(snapshot.progress, {
+    ...initialTips,
+    generation: snapshot.progress.generation,
+    ...(lesson === "slash"
+      ? { commands: [crypto.randomUUID()] }
+      : { retired: [lesson] }),
+  });
+  // Learning is best effort. The collection rolls back failed saves; never
+  // interrupt writing or the command that triggered one.
+  void saveProgress(progress).catch(() => rebuild());
+}
+
 export function useEditorFeatures(): FeatureSnapshot {
   return useSyncExternalStore(
     subscribeEditorFeatures,
@@ -465,7 +557,7 @@ export async function setEditorFeature(
   }
 }
 
-/** Persist one Daily notes on/off option (ADR 0070). Optimistic, like
+/** Persist one Daily notes on/off option. Optimistic, like
  *  {@link setEditorFeature}: the collection rolls back on a failed save. */
 export async function setDailyToggle(
   option: DailyToggle,
@@ -481,7 +573,7 @@ export async function setDailyToggle(
   await transaction.isPersisted.promise;
 }
 
-/** Persist how the Day stream presents Empty days (ADR 0070). */
+/** Persist how the Day stream presents Empty days. */
 export async function setEmptyDaysMode(mode: EmptyDaysMode): Promise<void> {
   await loadEditorFeatures();
   const key = KEYS.emptyDays;
@@ -527,7 +619,7 @@ export function setPresentationOption(
   return save;
 }
 
-/** Persist the account's color theme (ADR 0082). Optimistic: a failed save
+/** Persist the account's color theme. Optimistic: a failed save
  *  rolls back, and the synced snapshot carries the old theme again. */
 export async function setColorThemePreference(theme: string): Promise<void> {
   await loadEditorFeatures();
@@ -540,9 +632,9 @@ export async function setColorThemePreference(theme: string): Promise<void> {
   await transaction.isPersisted.promise;
 }
 
-/** Persist an Appearance switch, such as source logos (ADR 0081) or indent
- *  guides (ADR 0093), or an opt-in experiment such as Sandbar Stream
- *  (ADR 0097) or the Allo font (ADR 0104). Optimistic: a failed save rolls back. */
+/** Persist an Appearance switch, such as source logos or indent
+ *  guides, or an opt-in experiment such as Sandbar Stream
+ *  or the Allo font. Optimistic: a failed save rolls back. */
 export async function setAppearanceToggle(
   toggle: AppearanceToggle | ExperimentToggle,
   enabled: boolean,
@@ -557,7 +649,7 @@ export async function setAppearanceToggle(
   await transaction.isPersisted.promise;
 }
 
-/** Persist the Allo font knobs (ADR 0104). Optimistic: a failed save rolls
+/** Persist the Allo font knobs. Optimistic: a failed save rolls
  *  back. */
 export async function setAlloSettingsPreference(
   settings: AlloSettings,
@@ -649,7 +741,7 @@ async function requestWeekStartMigration(
       new WeekStartMigrationError({ cause: "Week start request timed out" }),
   );
   // A lost reply need not mean the transaction failed. Recover via sync,
-  // never by resending the change. The echo has its own deadline (ADR 0068).
+  // never by resending the change. The echo has its own deadline.
   const result = await Effect.runPromise(
     receipt.pipe(
       Effect.tap(({ seq }) => waitForSeqStrictE(seq)),

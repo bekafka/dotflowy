@@ -17,11 +17,11 @@ import { Menu } from "./ui/menu";
 /**
  * The bullet actions menu (issue #192). One menu per editor; a row's More
  * button and Mod+Shift+. open it for one row KEY. Its rows are the Cmd+K
- * "Acting on" actions (ADR 0034), so the two surfaces share one action list.
+ * "Acting on" actions, so the two surfaces share one action list.
  * Phones have no row button: the `/` palette carries these verbs there.
  */
 interface Request {
-  /** The row key: mirror instances keep their own address (ADR 0022). */
+  /** The row key: mirror instances keep their own address. */
   key: string;
   anchor: HTMLElement | null;
   /** Whether the opening gesture came from the keyboard (enter the menu). */
@@ -269,7 +269,7 @@ function MenuItem({
       <action.icon className="size-4 shrink-0 opacity-70" />
       <span className="truncate">{action.label}</span>
       {action.hotkey && action.hotkey.length > 0 && (
-        <KbdGroup className="ms-auto">
+        <KbdGroup className="ms-auto [@media(pointer:coarse)]:hidden">
           {action.hotkey.map((k, i) => (
             <Kbd key={i}>{k}</Kbd>
           ))}

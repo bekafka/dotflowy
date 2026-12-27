@@ -1,6 +1,6 @@
-// Pure link layer for rich links (ADR 0005). A link is `[label](url)` living
+// Pure link layer for rich links. A link is `[label](url)` living
 // literally in `node.text` -- never a stored field, exactly like a `code` run
-// or a `#tag`. The links plugin (src/plugins/links, ADR 0001) reuses
+// or a `#tag`. The links plugin (src/plugins/links) reuses
 // LINK_PATTERN to decorate the same runs as a token; while a bullet is focused
 // they show as raw markdown, while blurred they fold to a clean <a>.
 //
@@ -10,14 +10,57 @@
 
 import { spliceToken } from "../plugins/token-splice";
 
-// A link token: `[label](url)`. The label is "anything but `]`", the url is
-// "anything but `)`". Kept deliberately simple -- URLs that would break it (a
-// literal `)`, `(`, or space) are percent-encoded by encodeUrlForMarkdown when
-// WE insert a link, so every machine-made link parses. A hand-typed URL with a
-// raw `)` is the accepted rough edge (ADR 0005).
-export const LINK_PATTERN = "\\[[^\\]]*\\]\\([^)]*\\)";
+// Escapes consume a whole pair, so an escaped ]( never starts a destination.
+const character = String.raw`(?:[^\\\[\]]|\\(?:[\\\[\]]|(?![\\\[\]])))`;
+const pair = String.raw`\[${character}*\](?!\()`;
+const pairedLabel = String.raw`(?:${character}|${pair})*`;
+const validTitle = new RegExp(`^${pairedLabel}$`);
+// Stop at the next `](` so incomplete links cannot swallow a later link
+// or rescan the whole remaining line for each missing closing parenthesis.
+const destination = String.raw`(?:[^)\]]|\](?!\())*`;
+// A complete `[[id]](url)` or `[[date]](url)` is an external link, even
+// for indexers that scan native references without the editor tokenizer.
+export const NOT_LINK_DESTINATION = String.raw`(?!\(${destination}\))`;
+// Allow an extra bracket typed at the end and old [[APP-1 fix](url)
+// labels. Don't start a link at an unrelated earlier '[' in prose.
+// A legacy backslash wins only if the permissive bracket rule would swallow
+// an empty neighbor [](url) or a neighbor ending in an extra ] like [x]](url).
+// Otherwise prefer the complete label, including raw edits around an escaped ](.
+// Stop at another escaped delimiter rather than rescanning the same suffix
+// for each possible legacy backslash. Bracketed prose is not a link boundary.
+const betweenLinks = String.raw`(?:(?!\\\]\()${character}|${pair})*`;
+const legacyNeighbor = String.raw`${pairedLabel}\\(?=\]\(${destination}\)${betweenLinks}\[(?:${character}*\])?\]\()`;
+// Before escaping, a path like C:\[Archive]\report used literal backslashes.
+// A literal pair must close unescaped: otherwise an earlier prose bracket
+// could swallow a neighbor whose label ends in an escaped closing bracket.
+const literalPairs = String.raw`(?:[^\[\]]|\[[^\[\]]*(?<!\\)\](?!\())*`;
+const legacyPath = String.raw`(?=${pairedLabel}\\\[)${literalPairs}`;
+const literalTitle = new RegExp(`^${legacyPath}$`);
+const labelPattern = String.raw`(?:${legacyNeighbor}|${pairedLabel}[\[\]]?|\[[^\[\]\\]*|${pairedLabel}\\|${legacyPath})`;
+export const LINK_PATTERN = String.raw`\[(${labelPattern})\]\((${destination})\)`;
+export const LINK_PARTS = new RegExp(`^${LINK_PATTERN}$`);
+const LINK_RE = () => new RegExp(LINK_PATTERN, "g");
 
-const LINK_RE = () => new RegExp(`\\[([^\\]]*)\\]\\(([^)]*)\\)`, "g");
+// Keep ordinary pairs readable in Markdown. When brackets would change the
+// token boundary, use Markdown escapes. Old literal HTML entities stay literal.
+export function encodeLinkLabel(title: string): string {
+  const label = title.replace(/\\/g, "\\\\");
+  return validTitle.test(label) ? label : label.replace(/[[\]]/g, "\\$&");
+}
+
+export function sanitizeLinkLabel(title: string): string {
+  return encodeLinkLabel(title.replace(/\s+/g, " ").trim());
+}
+
+export function decodeLinkLabel(label: string): string {
+  if (
+    label.includes("\\") &&
+    !validTitle.test(label) &&
+    literalTitle.test(label)
+  )
+    return label;
+  return label.replace(/\\([\\[\]])/g, "$1");
+}
 
 export interface LinkAtOffset {
   label: string;
@@ -32,19 +75,20 @@ export function hasLink(text: string): boolean {
 }
 
 /** Flatten links to their label text -- the projection used for fuzzy search
- *  and for clean display in result rows (ADR 0005). Bails before building the
+ *  and for clean display in result rows. Bails before building the
  *  regex when `text` can't contain a link (no `[`) -- `flattenInline` chains
  *  this on every node text in the `[[` node-link picker's scan while it's
  *  open, so a link-free node should cost one `includes` check. */
 export function stripLinks(text: string): string {
   if (!text.includes("[")) return text;
-  return text.replace(LINK_RE(), (_full, label: string) => label);
+  return text.replace(LINK_RE(), (_full, label: string) =>
+    decodeLinkLabel(label),
+  );
 }
 
 /** The lowercase hosts of every http(s) URL in `text`, without a leading
  *  `www.`: link targets, bare URLs, and embeds alike. Search matches plain
- *  words and `site:` against these, since a folded link hides its URL
- *  (ADR 0103). */
+ *  words and `site:` against these, since a folded link hides its URL. */
 export function linkHosts(text: string): string[] {
   if (!text.includes("://")) return [];
   const hosts: string[] = [];
@@ -79,7 +123,7 @@ export function linkUrlAtOffset(text: string, offset: number): string | null {
   return linkAtOffset(text, offset)?.url ?? null;
 }
 
-/** http(s) only -- the single URL shape v1 auto-detects (ADR 0005). */
+/** http(s) only -- the single URL shape v1 auto-detects. */
 export function isHttpUrl(s: string): boolean {
   return /^https?:\/\//i.test(s.trim());
 }
@@ -119,22 +163,7 @@ export function encodeUrlForMarkdown(url: string): string {
   return url.replace(/ /g, "%20").replace(/\(/g, "%28").replace(/\)/g, "%29");
 }
 
-// --- Title unfurl (ADR 0016) -----------------------------------------------
-// A pasted bare URL inserts the placeholder `[url](url)`; a Worker fetches the
-// page title and the label is swapped in async. These two pure helpers own the
-// client half: make a fetched title safe to live in a `[label](url)` label, and
-// perform the verbatim-match-or-drop swap. DOM-free, side-effect-free, tested.
-
-/** Make a fetched page title safe to use as a link LABEL. The label grammar is
- *  `[^\]]*`, so a literal `]` is fatal -- it would close the label early and
- *  corrupt every token after it on the line. Strip `]`, collapse whitespace
- *  (titles arrive multi-line), and trim. May return "" -- the caller keeps the
- *  url placeholder when it does. */
-export function sanitizeLinkLabel(title: string): string {
-  return title.replace(/]/g, "").replace(/\s+/g, " ").trim();
-}
-
-/** Verbatim-match-or-drop label swap (ADR 0016): replace the FIRST occurrence
+/** Verbatim-match-or-drop label swap: replace the FIRST occurrence
  *  of the placeholder `[oldLabel](encodedUrl)` with `[newLabel](encodedUrl)`,
  *  or null when the placeholder is gone. */
 export function swapLinkLabel(

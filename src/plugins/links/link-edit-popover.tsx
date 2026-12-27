@@ -1,18 +1,28 @@
-// The Edit Link popover (ADR 0005, bracket reveal). The URL half of a link
+// The Edit Link popover (bracket reveal). The URL half of a link
 // never expands into the line -- editing it happens HERE, opened from the
-// pencil affordance on a folded <a> or the `(✎)` chip of a revealed link.
+// link actions or the `(✎)` chip of a revealed link.
 // URL, title, and display tiles share one draft, committed only on Done.
 //
 // Write-back captures the source and clicked range at open time. If the line
-// changes underneath it (another device, a late unfurl), Done drops the edit
+// changes underneath it (e.g. another device), Done drops the edit
 // rather than guessing which occurrence the user meant.
 
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { EmbedIcon, LinkIcon, TextIcon } from "@/lib/icons";
+import {
+  EmbedIcon,
+  ExternalLinkIcon,
+  LinkIcon,
+  PencilIcon,
+  TextIcon,
+} from "@/lib/icons";
 import {
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
   Input,
   Field,
   FieldGroup,
@@ -27,24 +37,72 @@ import type { NodeCommands } from "../../components/node-commands";
 import type { PluginContext } from "../types";
 
 import { useDismissable } from "../../components/use-dismissable";
+import { splitAttachments } from "../../data/attachment-references";
 import {
   getEditorFeatures,
   useEditorFeatures,
 } from "../../data/editor-features";
 import { embedResource } from "../../data/embed-providers";
-import { encodeUrlForMarkdown, sanitizeLinkLabel } from "../../data/links";
+import {
+  decodeLinkLabel,
+  encodeUrlForMarkdown,
+  sanitizeLinkLabel,
+} from "../../data/links";
 import { getTreeIndex } from "../../data/tree-store";
 import { useIsMobile } from "../../hooks/use-mobile";
 import { requestPermission } from "../embeds/permission";
-import { cancelNodeUnfurl, unfurlNodeLinks } from "./unfurl";
+import { cancelNodeUnfurl, deferLinkTitles, unfurlNodeLinks } from "./unfurl";
 
 type DisplayAs = "link" | "plain" | "embed";
+
+export function openLinkActions(
+  anchor: HTMLAnchorElement,
+  ctx: PluginContext,
+  visit: () => void,
+  edit: () => void,
+): void {
+  ctx.openOverlay(
+    <DropdownMenu
+      open
+      modal={false}
+      onOpenChange={(open, details) => {
+        if (open) return;
+        ctx.openOverlay(null);
+        if (details.reason === "escape-key")
+          anchor.focus({ preventScroll: true });
+      }}
+    >
+      <DropdownMenuContent
+        anchor={anchor}
+        appearance="touch"
+        className="w-44"
+        aria-label="Link actions"
+        finalFocus={false}
+      >
+        <DropdownMenuGroup className="pointer-coarse:*:py-3">
+          <DropdownMenuItem onClick={visit}>
+            <ExternalLinkIcon /> Open link
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            closeOnClick={false}
+            onClick={() => {
+              ctx.openOverlay(null);
+              edit();
+            }}
+          >
+            <PencilIcon /> Edit link
+          </DropdownMenuItem>
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>,
+  );
+}
 
 /** Build the edited token and splice it over the old one in the node's LIVE
  *  text (read at submit time, not open time -- the user may have typed since).
  *  A mirror row edits its SOURCE node (`mirrorOf`), matching where the text
  *  lives. Display conversions use the existing kind command and leave children
- *  untouched. Cancel pending metadata before applying the explicit edit. */
+ *  untouched. */
 function submitLinkEdit(
   nodeId: string,
   oldToken: string,
@@ -56,13 +114,14 @@ function submitLinkEdit(
 ): { before: string; text: string; nodeId: string } | undefined {
   const trimmedUrl = url.trim();
   if (!trimmedUrl) return;
-  const safeLabel = sanitizeLinkLabel(label) || trimmedUrl;
+  const safeLabel = sanitizeLinkLabel(label) || sanitizeLinkLabel(trimmedUrl);
   const index = getTreeIndex();
   const clicked = index.byId.get(nodeId);
   const targetId = clicked?.mirrorOf ?? nodeId;
   const node = index.byId.get(targetId);
   if (!node) return;
-  const before = node.text;
+  const parts = splitAttachments(node.text);
+  const before = parts.text + parts.attachments;
   if (
     before !== range.source ||
     before.slice(range.start, range.end) !== oldToken
@@ -82,7 +141,7 @@ function submitLinkEdit(
       : trimmedUrl;
   const text =
     before.slice(0, range.start) + newToken + before.slice(range.end);
-  cancelNodeUnfurl(targetId);
+  cancelNodeUnfurl(targetId, range);
   if (display === "embed" || node.kind === "embed") {
     if (!wholeNode) return;
     mutations.onSetKind(targetId, display === "embed" ? "embed" : null, text);
@@ -111,6 +170,7 @@ export function openLinkEditPopover(
   const clicked = index.byId.get(args.nodeId);
   const node = index.byId.get(clicked?.mirrorOf ?? args.nodeId);
   const standalone = node?.text.trim() === args.token.trim();
+  const label = decodeLinkLabel(args.label);
   const display: DisplayAs =
     node?.kind === "embed"
       ? "embed"
@@ -128,7 +188,12 @@ export function openLinkEditPopover(
   };
   ctx.openOverlay(
     <LinkEditPopover
-      label={args.label === args.url ? "" : args.label}
+      nodeId={node?.id ?? args.nodeId}
+      label={
+        args.label === args.url || encodeUrlForMarkdown(label) === args.url
+          ? ""
+          : label
+      }
       url={args.url}
       x={args.x}
       y={args.y}
@@ -169,7 +234,7 @@ export function openLinkEditPopover(
   );
 }
 
-/** CREATE a link over a selection (ADR 0036): build `[label](url)` and splice it
+/** CREATE a link over a selection: build `[label](url)` and splice it
  *  into the node's LIVE text at the captured range. Verbatim-safe like
  *  submitLinkEdit -- if the line is unchanged since the popover opened we splice
  *  by offset, otherwise we fall back to the first occurrence of the selected
@@ -189,16 +254,18 @@ function submitLinkCreate(
 ): { before: string; text: string } | undefined {
   const trimmedUrl = url.trim();
   if (!trimmedUrl) return;
-  const safeLabel = sanitizeLinkLabel(label) || trimmedUrl;
+  const safeLabel = sanitizeLinkLabel(label) || sanitizeLinkLabel(trimmedUrl);
   const token = `[${safeLabel}](${encodeUrlForMarkdown(trimmedUrl)})`;
-  const current = getTreeIndex().byId.get(args.nodeId)?.text;
-  if (current == null) return;
+  const stored = getTreeIndex().byId.get(args.nodeId)?.text;
+  if (stored == null) return;
+  const parts = splitAttachments(stored);
+  const current = parts.text + parts.attachments;
 
   let next: string | null = null;
   if (current === args.source) {
     next = current.slice(0, args.start) + token + current.slice(args.end);
   } else if (args.selText) {
-    const at = current.indexOf(args.selText);
+    const at = parts.text.indexOf(args.selText);
     if (at >= 0)
       next =
         current.slice(0, at) + token + current.slice(at + args.selText.length);
@@ -226,6 +293,7 @@ export function openLinkCreatePopover(
 ): void {
   ctx.openOverlay(
     <LinkEditPopover
+      nodeId={args.nodeId}
       label={args.selText}
       url=""
       focus="url"
@@ -245,13 +313,14 @@ export function openLinkCreatePopover(
 }
 
 /**
- * The popover itself: anchored below the clicked pencil (fixed, clamped on
+ * The popover itself: anchored below the clicked link (fixed, clamped on
  * screen), dismissed on outside pointerdown or Escape, submitted on Done or
  * Enter. Opened through ctx.openOverlay (the same thin host as the tag color
  * picker), so it owns its own positioning + dismiss on desktop. Below 768px,
  * the shared native sheet owns gestures, keyboard accommodation and dismissal.
  */
 function LinkEditPopover({
+  nodeId,
   label: initialLabel,
   url: initialUrl,
   x,
@@ -264,6 +333,7 @@ function LinkEditPopover({
   onSubmit,
   onClose,
 }: {
+  nodeId: string;
   label: string;
   url: string;
   x: number;
@@ -278,6 +348,7 @@ function LinkEditPopover({
   onSubmit: (label: string, url: string, display: DisplayAs) => void;
   onClose: () => void;
 }) {
+  useLayoutEffect(() => deferLinkTitles(nodeId), [nodeId]);
   const ref = useRef<HTMLFormElement | null>(null);
   const [label, setLabel] = useState(initialLabel);
   const [url, setUrl] = useState(initialUrl);
@@ -365,8 +436,8 @@ function LinkEditPopover({
                 if (value === "link" || value === "plain" || value === "embed")
                   setDisplay(value);
               }}
-              variant="outline"
-              className="w-full"
+              variant="selection"
+              className="w-full forced-colors:[&_[aria-pressed=true]]:outline-2 forced-colors:[&_[aria-pressed=true]]:outline-solid forced-colors:[&_button:focus-visible]:outline-double"
               spacing={2}
             >
               <ToggleGroupItem

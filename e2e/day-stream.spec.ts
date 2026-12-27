@@ -17,7 +17,7 @@ const experiment = {
   value: { key: "experiment:day-stream", enabled: true },
 };
 
-// ADR 0070: a zoomed day note continues into the days around it. Fixed days far
+// a zoomed day note continues into the days around it. Fixed days far
 // from "now", so the stream around them is all Empty days but these two.
 const DAY = "2030-06-12";
 const PREV = "2030-06-11";
@@ -362,6 +362,8 @@ test.describe("day navigation on touch", () => {
       await seated();
 
       await dismissKeyboard(page);
+      // A tap can scroll the pill into the still-collapsed, 1px week strip.
+      await expect(pill(page, PREV)).toBeInViewport({ ratio: 1 });
       await pill(page, PREV).tap();
       await expect(section(page, PREV, "title")).toBeInViewport();
       await controller.injectExternalChange([
@@ -488,6 +490,7 @@ test.describe("day navigation on touch", () => {
         .toBe("Entry 79 appended");
       await last.evaluate((el) => el.blur());
       await dismissKeyboard(page);
+      await expect(pill(page, PREV)).toBeInViewport({ ratio: 1 });
       await pill(page, PREV).tap();
       await expect(page).toHaveURL(/day=2030-06-11/);
       // The node snapshot can beat daily-index on a cold direct focus=last
@@ -1388,7 +1391,7 @@ test("writing in an Empty day creates its note and keeps every keystroke", async
   await page.keyboard.type("Gym at 7");
   await claim.claimSeen;
   await expect(entry).toHaveText("Gym at 7");
-  await expect(entry).toHaveCSS("font-family", '"Redacted Script"');
+  await expect(entry).toHaveCSS("font-family", /Redacted Script/);
   claim.release();
 
   // The placeholder became a real day, and the caret moved into its row.
@@ -1396,14 +1399,17 @@ test("writing in an Empty day creates its note and keeps every keystroke", async
   await expect(section(page, NEXT, "placeholder")).toHaveCount(0);
   const active = page.locator(":focus");
   await expect(active).toHaveText("Gym at 7");
-  await expect(active).toHaveCSS("font-family", '"Redacted Script"');
+  await expect(active).toHaveCSS("font-family", /Redacted Script/);
   await page.keyboard.type("!");
   await expect(active).toHaveText("Gym at 7!");
   const written = page.locator(".node-text").filter({ hasText: /^Gym at 7!$/ });
   // Moving the pointer restores the header after typing.
   await page.mouse.move(100, 100);
   await page.getByRole("button", { name: "Turn off Scribble mode" }).click();
-  await expect(written).not.toHaveCSS("font-family", '"Redacted Script"');
+  await expect(written).not.toHaveCSS(
+    "font-family",
+    /Redacted Script|Dotflowy Scribble/,
+  );
 });
 
 for (const key of [NEXT, "week:2030-06-10"]) {

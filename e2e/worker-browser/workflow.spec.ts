@@ -1,6 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import { Predicate, type Schema } from "effect";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 
 import type { OutlineSnapshot } from "../../worker/backup";
@@ -226,7 +226,7 @@ test.describe("native WebMCP", () => {
         "not available in the browser",
       );
 
-      await page.goto(origin);
+      await page.goto(`${origin}/#home`);
       const tools = () =>
         page.evaluate(async () => {
           // SAFETY: the test fixture launches Chromium with WebMCPTesting.
@@ -334,15 +334,52 @@ test.describe("native WebMCP", () => {
 
       await execute("open_outline_node", { nodeId: "branch" });
       await expect(page).toHaveURL(`${origin}/branch`);
+      const sourceUrl =
+        "https://notes.example.org/design?section=one%20two#intro";
       const write = await execute("add_node", {
         expectedBranchId: observed.openBranch.id,
         text: "Through browser tools",
         sourceApp: "Codex",
+        sourceUrl,
       });
       expect(write.content[0].text).toContain("Added");
+      expect(JSON.stringify(write)).not.toContain(sourceUrl);
       await expect(
         page.getByText("Through browser tools", { exact: true }),
       ).toBeVisible();
+      const noteUrl =
+        "obsidian://open?vault=My%20Vault&file=Projects%2FBrief%23Scope";
+      const note = await execute("add_node", {
+        parentId: "branch",
+        text: "Review project notes",
+        sourceApp: "Muse",
+        sourceUrl: noteUrl,
+      });
+      expect(note.content[0].text).toContain("1 linked");
+      expect(JSON.stringify(note)).not.toContain(noteUrl);
+      await page.reload();
+      await context.route("https://notes.example.org/**", (route) =>
+        route.fulfill({ contentType: "text/html", body: "Original item" }),
+      );
+      await page.getByRole("button", { name: "Codex source actions" }).click();
+      const popup = page.waitForEvent("popup");
+      await page.getByRole("link", { name: "Open notes.example.org" }).click();
+      const opened = await popup;
+      await expect(opened).toHaveURL(sourceUrl);
+      expect(await opened.evaluate(() => document.referrer)).toBe("");
+      await opened.close();
+      // Chromium requests external navigation even without an installed handler.
+      const session = await context.newCDPSession(page);
+      await session.send("Page.enable");
+      const requests: string[] = [];
+      session.on("Page.frameRequestedNavigation", ({ url }) =>
+        requests.push(url),
+      );
+      await page.getByRole("button", { name: "Muse source actions" }).click();
+      await page.getByRole("link", { name: "Open in Obsidian" }).click();
+      await expect.poll(() => requests).toContain(noteUrl);
+      await session.detach();
+      await expect.poll(names).toContain("get_editor_context");
       await page.locator(".zoomed-title-text").focus();
       const beforeFocusedUpdate = (await inspect()).nodes;
       expect(
@@ -486,6 +523,819 @@ test("the icon splash opens before the app bundle and hands off to sign-in", asy
   await expect(splash).toHaveCount(0);
 });
 
+test("a new account starts on Today and can choose Home for later launches", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  const credentials = {
+    email: "daily@worker-browser.test",
+    password: "disposable-browser-password",
+  };
+  const signup = await context.request.post(
+    `${origin}/api/auth/sign-up/email`,
+    {
+      headers: { origin },
+      data: { ...credentials, name: "Daily test" },
+    },
+  );
+  expect(signup.status()).toBe(200);
+  const { user } = await signup.json();
+  await backend.db
+    .prepare('UPDATE "user" SET emailVerified=1 WHERE id=?')
+    .bind(user.id)
+    .run();
+  const signIn = await context.request.post(
+    `${origin}/api/auth/sign-in/email`,
+    {
+      headers: { origin },
+      data: credentials,
+    },
+  );
+  expect(signIn.status()).toBe(200);
+  await page.goto(origin);
+  await expect(
+    page.locator("h2.zoomed-title [data-daily-today]"),
+  ).toBeVisible();
+  await expect(
+    page.locator("li[data-node-id] > .outline-row .node-text"),
+  ).toBeFocused();
+  await page.goto(`${origin}/settings#daily`);
+  const start = page.getByRole("switch", { name: "Start on Today" });
+  await expect(start).toBeChecked();
+  // Hold a refresh of the signup default until the opt-out has been saved.
+  const prefs = `${origin}/api/kv?collection=account-prefs`;
+  let markStale!: () => void;
+  const stale = new Promise<void>((resolve) => {
+    markStale = resolve;
+  });
+  const saved = page.waitForResponse(
+    (response) =>
+      response.url() === prefs && response.request().method() === "POST",
+  );
+  await page.route(
+    prefs,
+    async (route) => {
+      const response = await route.fetch();
+      markStale();
+      await saved;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await stale;
+  await start.click();
+  expect((await saved).status()).toBe(200);
+  await expect(start).toBeEnabled();
+  await expect(start).not.toBeChecked();
+  await page.goto(origin);
+  await expect(
+    page.getByRole("button", { name: "Today's daily note" }),
+  ).toBeVisible();
+  await expect(page).toHaveURL(`${origin}/`);
+});
+
+async function signInNewAccount(context: BrowserContext, email: string) {
+  const { origin, db } = backend;
+  const password = randomUUID();
+  const signup = await context.request.post(
+    `${origin}/api/auth/sign-up/email`,
+    { headers: { origin }, data: { email, password, name: "Recovery test" } },
+  );
+  expect(signup.status()).toBe(200);
+  const { user }: { user: { id: string } } = await signup.json();
+  await db
+    .prepare('UPDATE "user" SET emailVerified=1 WHERE id=?')
+    .bind(user.id)
+    .run();
+  const signIn = await context.request.post(
+    `${origin}/api/auth/sign-in/email`,
+    {
+      headers: { origin },
+      data: { email, password },
+    },
+  );
+  expect(signIn.status()).toBe(200);
+  return user.id;
+}
+
+// A mounted editor can still send through the shared device queue. Exercise
+// the reconnect check before a test needs live writes and their echoes.
+async function resumeLiveWrites(tab: Page) {
+  const status = tab.locator("[data-offline-status]");
+  await expect
+    .poll(async () => {
+      await tab.evaluate(() => window.dispatchEvent(new Event("offline")));
+      return status.isVisible();
+    })
+    .toBe(true);
+  await tab.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(status).toBeHidden();
+}
+
+test("a lost attachment reply preserves file order, actions and bytes after reload", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  await signInNewAccount(context, "files@worker-browser.test");
+  const seeded = await context.request.post(`${origin}/api/nodes`, {
+    data: { nodes: [createNode({ id: "trip", text: "Trip planning" })] },
+  });
+  expect(seeded.status()).toBe(200);
+  await page.goto(`${origin}/#home`);
+  await editor(page, "trip").waitFor();
+  await resumeLiveWrites(page);
+  await placeCaret(editor(page, "trip"), "end");
+  const uploads: string[] = [];
+  await page.route("**/api/images", async (route) => {
+    const filename = await route.request().headerValue("x-dotflowy-filename");
+    if (!filename) return route.continue();
+    uploads.push(filename);
+    if (filename !== "East.csv") return route.continue();
+    expect((await route.fetch()).status()).toBe(200);
+    await route.abort();
+  });
+  await page.keyboard.type(" /file");
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("option", { name: /^Attach file/ }).click();
+  const names = ["West.csv", "East.csv", "North.csv"];
+  await (
+    await picker
+  ).setFiles(
+    names.map((name) => ({
+      name,
+      mimeType: "text/csv",
+      buffer: Buffer.from(`Route,Cost\n${name},25`),
+    })),
+  );
+  const rows = page.locator("[data-file-row]");
+  await expect(rows).toContainText(names);
+  expect(uploads).toEqual(names);
+  const actions = (name: string) =>
+    page.getByRole("button", { name: `File actions for ${name}` });
+  await actions("West.csv").click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  await expect(rows).toHaveCount(2);
+  await actions("East.csv").click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  await expect(rows).toHaveCount(1);
+  // Optimistic rows can render while history still blocks input awaiting the
+  // echo. Probe a harmless key instead of racing or retrying Undo itself.
+  const ready = () =>
+    expect
+      .poll(() =>
+        editor(page, "trip").evaluate((el) =>
+          el.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Shift",
+              bubbles: true,
+              cancelable: true,
+            }),
+          ),
+        ),
+      )
+      .toBe(true);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows).toContainText(["East.csv", "North.csv"]);
+  await ready();
+  // Toast Undo consumes the second removal. Keyboard Undo must now restore
+  // West, not undo a new edit that reinserted East.
+  await editor(page, "trip").focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(rows).toContainText(names);
+  await ready();
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect(rows).toHaveCount(2);
+  await expect(rows).toContainText(["East.csv", "North.csv"]);
+  await ready();
+  await actions("East.csv").click();
+  await page.getByRole("menuitem", { name: "Rename" }).click();
+  const input = page.getByRole("textbox", { name: "File name" });
+  await expect(input).toHaveValue("East");
+  await input.fill("East budget");
+  const saved = page.waitForResponse(
+    (r) => r.request().postData()?.includes("East budget.csv") === true,
+  );
+  await input.press("Enter");
+  expect((await saved).ok()).toBe(true);
+  await page.reload();
+  await expect(rows).toHaveCount(2);
+  await expect(rows).toContainText(["East budget.csv", "North.csv"]);
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download East budget.csv" }).click();
+  const download = await downloaded;
+  expect(download.suggestedFilename()).toBe("East budget.csv");
+  expect(
+    await (
+      await download.createReadStream()
+    )
+      .toArray()
+      .then((parts) => Buffer.concat(parts).toString()),
+  ).toBe("Route,Cost\nEast.csv,25");
+});
+
+test("ordinary accounts recover unsynced edits and restore isolated version history without offline trust", async ({
+  browser,
+  context,
+}) => {
+  const { origin } = backend;
+  const nodeId = "plan";
+  const history = `${origin}/api/version-history`;
+  const restore = `${history}/restore`;
+  async function review(profile: BrowserContext, text: string) {
+    const id = await signInNewAccount(profile, `${text}@worker-browser.test`);
+    const seeded = await profile.request.post(`${origin}/api/nodes`, {
+      data: { nodes: [createNode({ id: nodeId, text })] },
+    });
+    expect(seeded.status()).toBe(200);
+    const first = await profile.newPage();
+    const snapshot = first.waitForResponse(`${origin}/api/nodes`);
+    await first.goto(`${origin}/#home`);
+    await editor(first, nodeId).waitFor();
+    const response = await snapshot;
+    expect(response.status()).toBe(200);
+    expect(await response.finished()).toBeNull();
+    await profile.setOffline(true);
+    const status = first.locator("[data-offline-status]");
+    await expect(status).toContainText("Offline");
+    await placeCaret(editor(first, nodeId), "end");
+    await first.keyboard.insertText(" revised");
+    await expect(status).toContainText("Saved on this device");
+    // The queue lives at id; a full offline snapshot would also store [id].
+    const keys = await first.evaluate(
+      () =>
+        new Promise<IDBValidKey[]>((resolve, reject) => {
+          const open = indexedDB.open("dotflowy-local-text");
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const read = db
+              .transaction("accounts")
+              .objectStore("accounts")
+              .getAllKeys();
+            read.onsuccess = () => resolve(read.result);
+            read.onerror = () => reject(read.error);
+            db.close();
+          };
+        }),
+    );
+    expect(keys).toEqual([id]);
+    await first.close();
+    const stored = async () => {
+      const state: OutlineSnapshot = await backend.control("inspect", id);
+      return state.nodes.find((node) => node.id === nodeId)?.text;
+    };
+    expect(await stored()).toBe(text);
+
+    await profile.setOffline(false);
+    const page = await profile.newPage();
+    await page.goto(`${origin}/#home`);
+    await editor(page, nodeId).waitFor();
+    await expect.poll(stored).toBe(`${text} revised`);
+    await expect(editor(page, nodeId)).toHaveText(`${text} revised`);
+    await page.getByLabel(`More actions for ${text} revised`).click();
+    await page.getByRole("menuitem", { name: "Version history" }).click();
+    const dialog = page.getByRole("dialog", { name: "Version history" });
+    await expect(
+      dialog.getByRole("region", { name: "Earlier text" }),
+    ).toContainText(text);
+    await expect(dialog.getByRole("option")).toHaveCount(1);
+    const button = dialog.getByRole("button", { name: "Restore this version" });
+    return { page, button, id, stored };
+  }
+
+  const second = await browser.newContext();
+  try {
+    const [a, b] = await Promise.all([
+      review(context, "Paris"),
+      review(second, "Tokyo"),
+    ]);
+    const snapshot = await second.request.get(`${origin}/api/nodes`, {
+      headers: { "x-dotflowy-account": a.id },
+    });
+    expect(snapshot.status()).toBe(412);
+    const headers = { origin, "x-dotflowy-expected-account": a.id };
+    const foreign = await second.request.post(history, {
+      headers,
+      data: { nodeId },
+    });
+    expect(foreign.status()).toBe(412);
+    const restored = a.page.waitForResponse(restore);
+    await a.button.click();
+    const response = await restored;
+    expect(response.status()).toBe(200);
+    await expect(editor(a.page, nodeId)).toHaveText("Paris");
+
+    // Both outlines have the same node and revision numbers. Neither a stale
+    // account header nor rebinding a real review to the new session may work.
+    const data = response.request().postDataJSON();
+    const switched = await second.request.post(restore, { headers, data });
+    expect(switched.status()).toBe(412);
+    const replay = await second.request.post(restore, {
+      headers: { origin, "x-dotflowy-expected-account": b.id },
+      data,
+    });
+    expect(replay.status()).toBe(409);
+    expect(await b.stored()).toBe("Tokyo revised");
+    const own = b.page.waitForResponse(restore);
+    await b.button.click();
+    const allowed = await own;
+    expect(allowed.status()).toBe(200);
+    const ownData = allowed.request().postDataJSON();
+    expect(ownData.timeline).not.toBe(data.timeline);
+    expect(ownData).toEqual({ ...data, timeline: ownData.timeline });
+    await expect(editor(b.page, nodeId)).toHaveText("Tokyo");
+    expect(await a.stored()).toBe("Paris");
+    expect(await b.stored()).toBe("Tokyo");
+    for (const { page } of [a, b]) {
+      await page.goto(`${origin}/settings#account`);
+      const trust = page.getByRole("switch", {
+        name: "Available offline",
+      });
+      await expect(trust).toBeVisible();
+      await expect(trust).not.toBeChecked();
+    }
+  } finally {
+    await second.close();
+  }
+});
+
+test("a fresh browser denied local storage can still save online without bypassing an existing queue", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  const id = await signInNewAccount(context, "restricted@worker-browser.test");
+  const nodes = `${origin}/api/nodes`;
+  const seed = await context.request.post(nodes, {
+    data: { nodes: [createNode({ id: "note", text: "Trail" })] },
+  });
+  expect(seed.status()).toBe(200);
+  await page.addInitScript(() => {
+    indexedDB.open = () => {
+      throw new DOMException("Blocked by browser policy", "SecurityError");
+    };
+  });
+  const home = `${origin}/#home`;
+  await page.goto(home);
+  const note = editor(page, "note");
+  await placeCaret(note, "end");
+  const patch = page.waitForResponse(
+    (r) => r.url() === nodes && r.request().method() === "PATCH",
+  );
+  await page.keyboard.insertText(" map");
+  const saved = await patch;
+  expect(saved.request().headers()["x-dotflowy-expected-account"]).toBe(id);
+  expect(saved.status()).toBe(200);
+  await page.reload();
+  await expect(note).toHaveText("Trail map");
+
+  // Without Web Locks there's no queue startup to delay the first socket.
+  // It must still reject a cookie that switched to another account.
+  const online = await context.newPage();
+  await online.addInitScript(() => {
+    Object.defineProperty(navigator, "locks", { value: undefined });
+  });
+  const socket = online.waitForEvent("websocket");
+  await online.goto(home);
+  expect(
+    new URL((await socket).url()).searchParams.get("expectedAccount"),
+  ).toBe(id);
+  await expect(editor(online, "note")).toHaveText("Trail map");
+  await online.close();
+
+  // A second tab with working storage has a pending edit. The first tab
+  // must not assume a failed open means the queue is still empty.
+  const peer = await context.newPage();
+  // The first socket frame can render the note before the recovery read.
+  const snapshot = peer.waitForResponse(nodes);
+  await peer.goto(home);
+  await expect(editor(peer, "note")).toHaveText("Trail map");
+  const response = await snapshot;
+  expect(response.status()).toBe(200);
+  expect(await response.finished()).toBeNull();
+  await context.setOffline(true);
+  await expect(peer.locator("[data-offline-status]")).toContainText("Offline");
+  await placeCaret(editor(peer, "note"), "end");
+  await peer.keyboard.insertText(" draft");
+  await expect(peer.locator("[data-offline-status]")).toContainText(
+    "Saved on this device",
+  );
+  await peer.close();
+  await context.setOffline(false);
+  await page.reload();
+  await expect(page.getByText("Couldn’t sync this device")).toBeVisible();
+  const fresh = await context.newPage();
+  await fresh.goto(home);
+  await expect(editor(fresh, "note")).toHaveText("Trail map draft");
+});
+
+// A final visibility assertion misses a warning that appeared for one frame.
+async function watchConnectionNotices(page: Page) {
+  await page.addInitScript(() => {
+    const notices = new Set<string>();
+    new MutationObserver(() => {
+      const status = document.querySelector("[data-offline-status]");
+      if (status) notices.add(status.querySelector("span")?.textContent ?? "");
+    }).observe(document, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    Object.assign(window, { notices });
+  });
+  return () =>
+    page.evaluate(() => {
+      const observed: Window & { notices?: Set<string> } = window;
+      return observed.notices && [...observed.notices];
+    });
+}
+
+test("an installed app prepares offline access once and respects turning it off", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  await signInNewAccount(context, "installed@worker-browser.test");
+  const seeded = await context.request.post(`${origin}/api/nodes`, {
+    data: { nodes: [createNode({ id: "plan", text: "Weekend trip" })] },
+  });
+  expect(seeded.status()).toBe(200);
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "standalone", { value: true });
+  });
+  const settings = `${origin}/settings#account`;
+  await page.goto(`${origin}/#home`);
+  const notice = page.getByText("Your outline is available offline");
+  await expect(notice).toBeVisible({ timeout: 15000 });
+  await page
+    .locator("[data-sonner-toast]")
+    .filter({ has: notice })
+    .getByRole("button", { name: "Settings" })
+    .click();
+  await expect(page).toHaveURL(settings);
+  const trust = page.getByRole("switch", {
+    name: "Available offline",
+  });
+  await expect(trust).toBeChecked({ timeout: 15000 });
+  await page.reload();
+  await expect(trust).toBeChecked();
+  await expect(notice).toBeHidden();
+  // A checked switch must mean a new document can actually open the copy.
+  await context.route(`${origin}/`, (route) =>
+    route.request().serviceWorker()
+      ? route.abort("internetdisconnected")
+      : route.continue(),
+  );
+  const offline = await context.newPage();
+  await context.setOffline(true);
+  // iOS can still report a network when the origin is unreachable. A fast
+  // failed check should put the notice above the rows on their first paint.
+  // Hold timers so the real worker can answer even on slow CI. The clock
+  // also controls Settings, including its session check on the next reload.
+  await context.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+  await context.clock.pauseAt(new Date("2026-01-01T00:01:00Z"));
+  await offline.addInitScript(() => {
+    Object.defineProperty(navigator, "onLine", { value: true });
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector(".outline-row .node-text")) return;
+      observer.disconnect();
+      if (!document.querySelector("[data-offline-status]"))
+        performance.mark("rows-before-notice");
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  });
+  await offline.goto(`${origin}/#home`);
+  await expect(editor(offline, "plan")).toHaveText("Weekend trip");
+  await expect(offline.locator("[data-offline-status]")).toContainText(
+    "Offline",
+  );
+  expect(
+    await offline.evaluate(
+      () => performance.getEntriesByName("rows-before-notice").length,
+    ),
+  ).toBe(0);
+  await offline.close();
+  await context.clock.resume();
+  await context.setOffline(false);
+  await context.unroute(`${origin}/`);
+  await trust.click();
+  await expect(trust).not.toBeChecked();
+  await expect(trust).toBeEnabled();
+  // Reconnecting can leave an old read in flight. Its headers can arrive
+  // during reload even though navigation discards the body.
+  const snapshot = page.waitForRequest(`${origin}/api/nodes`);
+  await page.reload();
+  const response = await (await snapshot).response();
+  expect(response?.status()).toBe(200);
+  expect(await response?.finished()).toBeNull();
+  await expect(trust).toBeEnabled();
+  await expect(trust).not.toBeChecked();
+  await trust.click();
+  await expect(trust).toBeChecked();
+  await expect(notice).toBeHidden();
+});
+
+test("turning on offline access during startup keeps the new copy", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  const id = await signInNewAccount(context, "setup@worker-browser.test");
+  const nodes = `${origin}/api/nodes`;
+  const seed = await context.request.post(nodes, {
+    data: { nodes: [createNode({ id: "plan", text: "Trip" })] },
+  });
+  expect(seed.status()).toBe(200);
+  // Both requests start at the same revision. Finish the startup read first,
+  // after Settings has already asked for the full offline copy.
+  await page.addInitScript((account) => {
+    let start!: () => void;
+    const setup = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    let commit!: () => void;
+    const startup = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (key === account && value?.cursor)
+        this.transaction.addEventListener("complete", commit, { once: true });
+      return put.call(this, value, key);
+    };
+    const fetch = window.fetch;
+    let reads = 0;
+    window.fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (new URL(response.url).pathname === "/api/nodes") {
+        if (++reads === 1) {
+          performance.mark("startup-read");
+          await setup;
+        } else {
+          start();
+          await startup;
+        }
+      }
+      return response;
+    };
+  }, id);
+  await page.goto(`${origin}/settings#account`);
+  await page.waitForFunction(
+    () => performance.getEntriesByName("startup-read").length,
+  );
+  const access = page.getByRole("switch", { name: "Available offline" });
+  await access.click();
+  await expect(access).toBeChecked();
+  const next = await context.newPage();
+  await next.goto(`${origin}/settings#account`);
+  await expect(
+    next.getByRole("switch", { name: "Available offline" }),
+  ).toBeChecked();
+});
+
+test("a locked offline tab keeps memory-only text private until the original account returns", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  await signInNewAccount(context, "writer@worker-browser.test");
+  const writer = await context.cookies();
+  const seed = await context.request.post(`${origin}/api/nodes`, {
+    data: { nodes: [createNode({ id: "plan", text: "Trip" })] },
+  });
+  expect(seed.status()).toBe(200);
+  const enable = async () => {
+    const settings = await context.newPage();
+    await settings.goto(`${origin}/settings#account`);
+    const access = settings.getByRole("switch", { name: "Available offline" });
+    await access.click();
+    await expect(access).toBeChecked();
+    await settings.close();
+  };
+  await enable();
+  await context.route(`${origin}/`, (route) =>
+    route.request().serviceWorker()
+      ? route.abort("internetdisconnected")
+      : route.continue(),
+  );
+  await context.setOffline(true);
+  await page.goto(`${origin}/#home`);
+  await placeCaret(editor(page, "plan"), "end");
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function () {
+      IDBObjectStore.prototype.put = put;
+      throw new DOMException("Full", "QuotaExceededError");
+    };
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("dotflowy:draft:"))
+        throw new DOMException("Full", "QuotaExceededError");
+      set.call(this, key, value);
+    };
+  });
+  await page.keyboard.insertText(" private");
+  const review = page.getByRole("button", { name: "Review text" });
+  await review.click();
+  await expect(page.getByRole("dialog")).toContainText("Trip private");
+  await context.clearCookies();
+  await context.setOffline(false);
+  const locked = page.getByRole("heading", { name: "Keep this tab open" });
+  await expect(locked).toBeFocused();
+  await expect(page.getByRole("button", { name: "Reload" })).toHaveCount(0);
+  await context.unroute(`${origin}/`);
+  await signInNewAccount(context, "other@worker-browser.test");
+  const other = await context.request.post(`${origin}/api/nodes`, {
+    data: { nodes: [createNode({ id: "plan", text: "Other trip" })] },
+  });
+  expect(other.status()).toBe(200);
+  await enable();
+  await expect(locked).toBeVisible();
+  await expect(page.getByText("Trip private")).toHaveCount(0);
+  await expect(review).toHaveCount(0);
+  await context.clearCookies();
+  await context.addCookies(writer);
+  await enable();
+  await review.click();
+  await expect(page.getByRole("dialog")).toContainText("Trip private");
+  await expect(
+    page.getByRole("button", { name: "Copy", exact: true }),
+  ).toBeEnabled();
+});
+
+test("a short socket interruption while online stays quiet", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  await signInNewAccount(context, "resume@worker-browser.test");
+  const nodes = `${origin}/api/nodes`;
+  const seeded = await context.request.post(nodes, {
+    data: { nodes: [createNode({ id: "plan", text: "Weekend trip" })] },
+  });
+  expect(seeded.status()).toBe(200);
+  const notices = await watchConnectionNotices(page);
+  let drop!: () => Promise<void>;
+  await page.routeWebSocket("**/api/sync*", (socket) => {
+    socket.connectToServer();
+    drop = () => socket.close();
+  });
+  const read = () =>
+    page.waitForResponse((r) => new URL(r.url()).pathname === "/api/nodes");
+  const initial = read();
+  await page.goto(`${origin}/#home`);
+  await expect(editor(page, "plan")).toHaveText("Weekend trip");
+  expect(await (await initial).finished()).toBeNull();
+  await drop();
+  const resumed = read();
+  const peer = await context.request.patch(nodes, {
+    data: {
+      clientId: "peer",
+      updates: [{ id: "plan", changes: { text: "Sunday trip" } }],
+    },
+  });
+  expect(peer.status()).toBe(200);
+  await expect(editor(page, "plan")).toHaveText("Sunday trip");
+  expect(await (await resumed).finished()).toBeNull();
+  expect(await notices()).toEqual([]);
+});
+
+test("a trusted cold offline launch reconnects without replacing the document or moving the caret", async ({
+  page,
+  context,
+}) => {
+  const { origin } = backend;
+  const id = await signInNewAccount(context, "offline@worker-browser.test");
+  const nodes = `${origin}/api/nodes`;
+  const seeded = await context.request.post(nodes, {
+    data: {
+      nodes: [
+        createNode({ id: "pack", text: "Pack camera" }),
+        createNode({ id: "trip", text: "Weekend trip", prevSiblingId: "pack" }),
+      ],
+    },
+  });
+  expect(seeded.status()).toBe(200);
+  await page.goto(`${origin}/settings#account`);
+  const trust = page.getByRole("switch", {
+    name: "Available offline",
+  });
+  await trust.click();
+  await expect(trust).toBeChecked();
+  await page.close();
+
+  // Chromium can leave the service worker online. Fail its network fetch,
+  // not the navigation it answers with the installed fallback document.
+  await context.route(`${origin}/`, (route) =>
+    route.request().serviceWorker()
+      ? route.abort("internetdisconnected")
+      : route.continue(),
+  );
+  // One navigation fails while the authenticated sync endpoint still works.
+  await peerEdit("trip", "Saturday trip");
+  const transient = await context.newPage();
+  const notices = await watchConnectionNotices(transient);
+  await transient.goto(`${origin}/#home`);
+  await expect(
+    transient.locator('meta[name="dotflowy-offline-shell"]'),
+  ).toHaveCount(1);
+  await expect(editor(transient, "trip")).toHaveText("Saturday trip");
+  expect(await notices()).toEqual([]);
+  await transient.close();
+
+  await context.setOffline(true);
+  const cold = await context.newPage();
+  await cold.goto(`${origin}/#home`);
+  await expect(cold.locator('meta[name="dotflowy-offline-shell"]')).toHaveCount(
+    1,
+  );
+  const opened = await cold.evaluate(() => performance.timeOrigin);
+  const pack = editor(cold, "pack");
+  const trip = editor(cold, "trip");
+  await pack.waitFor();
+  await expect(trip).toHaveText("Saturday trip");
+  await expect(cold.locator("[data-offline-status]")).toContainText("Offline");
+  await placeCaret(pack, 5);
+  await cold.keyboard.insertText("red ");
+  await expect(
+    cold.getByRole("status").filter({ hasText: "Saved on this device" }),
+  ).toBeVisible();
+
+  // The API client shares the session but not the browser's network outage.
+  async function peerEdit(nodeId: string, text: string) {
+    const peer = await context.request.patch(nodes, {
+      data: {
+        clientId: "peer",
+        updates: [{ id: nodeId, changes: { text } }],
+      },
+    });
+    expect(peer.status()).toBe(200);
+  }
+  await peerEdit("trip", "Sunday trip");
+  const stored = async () => {
+    const snapshot: OutlineSnapshot = await backend.control("inspect", id);
+    return snapshot.nodes.find((node) => node.id === "pack")?.text;
+  };
+  expect(await stored()).toBe("Pack camera");
+  const position = () =>
+    pack.evaluate((row) => row.getBoundingClientRect().top);
+  const top = await position();
+  await context.unroute(`${origin}/`);
+  await context.setOffline(false);
+  await expect.poll(stored).toBe("Pack red camera");
+  await expect(trip).toHaveText("Sunday trip");
+  const status = cold.locator("[data-offline-status]");
+  await expect(status).toHaveText("Synced");
+  expect(await position()).toBeCloseTo(top, 0);
+  expect(
+    await cold.evaluate(() => performance.timeOrigin),
+    "reconnect replaced the document",
+  ).toBe(opened);
+  await expect(pack).toBeFocused();
+  // Keep typing without refocusing or resetting the selection.
+  await cold.keyboard.insertText("film ");
+  await expect(pack).toHaveText("Pack red film camera");
+  // The first edit must clear the previous receipt before its timer expires.
+  await expect(status).toBeHidden({ timeout: 1000 });
+  await expect.poll(stored).toBe("Pack red film camera");
+  expect(await position()).toBeCloseTo(top, 0);
+  await peerEdit("trip", "Monday trip");
+  await expect(trip).toHaveText("Monday trip");
+  // Only the worker gets network access, even after the editor reconnects.
+  expect(
+    await cold.evaluate(() =>
+      fetch("/api/nodes").then(
+        () => true,
+        () => false,
+      ),
+    ),
+  ).toBe(false);
+
+  await context.setOffline(true);
+  await cold.keyboard.insertText("and ");
+  await expect(cold.getByText("Saved on this device.")).toBeVisible();
+  await peerEdit("pack", "Pack binoculars");
+  await context.setOffline(false);
+  const review = cold.getByRole("button", { name: "Review text" });
+  await expect(review).toBeVisible();
+  await cold.keyboard.insertText("spare ");
+  await expect(pack).toHaveText("Pack red film and spare camera");
+  await review.click();
+  await expect(cold.getByRole("dialog")).toContainText(
+    "Pack red film and spare camera",
+  );
+  await expect(cold.getByRole("dialog")).toBeFocused();
+  await expect(pack).toHaveText("Pack binoculars");
+  expect(await stored()).toBe("Pack binoculars");
+  await cold.keyboard.press("Escape");
+  await expect(review).toBeFocused();
+  expect(await cold.evaluate(() => performance.timeOrigin)).toBe(opened);
+});
+
 test("acknowledged splits survive missing echoes, resync, peer edits and reload", async ({
   page,
   context,
@@ -548,7 +1398,7 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     releaseSnapshot = resolve;
   });
   // All frames originate in the real Worker. Only this client's delivery is held.
-  await page.routeWebSocket("**/api/sync", (socket) => {
+  await page.routeWebSocket("**/api/sync*", (socket) => {
     const server = socket.connectToServer();
     server.onMessage(async (raw) => {
       const frame = JSON.parse(String(raw));
@@ -581,11 +1431,12 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     });
   });
   try {
-    await page.goto(origin);
+    await page.goto(`${origin}/#home`);
     await expect(editor(page, "a")).toHaveText("ABCDEF");
     const peer = await context.newPage();
-    await peer.goto(origin);
+    await peer.goto(`${origin}/#home`);
     await expect(editor(peer, "a")).toHaveText("ABCDEF");
+    await Promise.all([resumeLiveWrites(page), resumeLiveWrites(peer)]);
     dropChanges = true;
     await placeCaret(editor(page, "a"), 3);
     const acknowledgement = page.waitForResponse(
@@ -707,6 +1558,7 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
 
     // Hold the HTTP acknowledgement, not the echo. TanStack can queue a peer
     // frame behind the persisting split even after the socket delivered it.
+    await resumeLiveWrites(page);
     let acknowledge!: () => void;
     const held = new Promise<void>((resolve) => {
       acknowledge = resolve;
@@ -754,12 +1606,14 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
 
     // Lose the first send, then reconnect. Both the text
     // retry and the queued split were planned against the unsplit BC.
+    await resumeLiveWrites(page);
     let reconnect!: () => void;
     offline = new Promise<void>((resolve) => {
       reconnect = resolve;
     });
     let attempts = 0;
     await page.route("**/api/nodes", async (route) => {
+      if (route.request().method() === "GET") return route.continue();
       if (++attempts === 1) return route.abort("internetdisconnected");
       await offline;
       await route.continue();
@@ -804,6 +1658,7 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     expect((await inspect()).nodes).toEqual(saved.nodes);
 
     // Splitting D-peer only needs to relink EF, not rewrite its text.
+    await resumeLiveWrites(page);
     offline = new Promise<void>((resolve) => {
       reconnect = resolve;
     });
@@ -832,8 +1687,9 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     // Miss our echo and a peer edit. A third tab restores our exact text,
     // so the gap snapshot alone cannot identify who last edited the row.
     const third = await context.newPage();
-    await third.goto(origin);
+    await third.goto(`${origin}/#home`);
     await expect(editor(third, "a")).toHaveText("A");
+    await resumeLiveWrites(third);
     dropChanges = true;
     await placeCaret(editor(page, "a"), "end");
     await page.keyboard.type("b");
@@ -857,15 +1713,15 @@ test("acknowledged splits survive missing echoes, resync, peer edits and reload"
     const joined = new Promise<void>((resolve) => {
       releaseReply = resolve;
     });
-    await third.route(
-      "**/api/nodes",
-      async (route) => {
-        await route.fetch();
-        await joined;
-        await route.abort("failed");
-      },
-      { times: 1 },
-    );
+    let splitHeld = false;
+    await third.route("**/api/nodes", async (route) => {
+      if (route.request().method() !== "POST" || splitHeld)
+        return route.continue();
+      splitHeld = true;
+      await route.fetch();
+      await joined;
+      await route.abort("failed");
+    });
     await placeCaret(editor(third, "a"), 1);
     await third.keyboard.press("Enter");
     try {
@@ -962,7 +1818,7 @@ test("legacy clients read numbered nodes without losing their Kind through write
       }),
     );
   });
-  await page.goto(origin);
+  await page.goto(`${origin}/#home`);
   await expect(editor(page, "numbered")).toHaveText("First step");
   for (const modern of [false, true]) {
     await page.evaluate(

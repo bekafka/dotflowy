@@ -1,25 +1,24 @@
 /**
  * The MCP tool registry: outline operations and user-directed feedback. Each tool is an
  * Effect Schema input (the validator IS the published contract — the schema in
- * `tools/list` is derived from the same value that gates `tools/call`, ADR
- * 0014's one-source rule) plus an Effect handler over an `OutlineStore` (the
+ * `tools/list` is derived from the same value that gates `tools/call`) plus an Effect handler over an `OutlineStore` (the
  * caller's per-user DO stub in production, an in-memory fake in tests).
  * Feedback uses the authenticated account context supplied separately by ingress.
  *
  * Agent-native posture: whatever a human can do in the editor, within reason —
  * read/search the outline, add/edit/delete nodes, put things on today's daily
  * note, mirror nodes. Every write is planned purely (worker/outline-ops.ts)
- * and committed through the DO's `applyBatch` as ONE atomic frame (ADR 0009),
+ * and committed through the DO's `applyBatch` as ONE atomic frame,
  * so a connected editor sees an agent's edit live over the same sync socket a
  * second device would. The core protection rule holds here too: the daily
- * container can't be deleted, blanked, made a task, or completed (ADR 0015).
+ * container can't be deleted, blanked, made a task, or completed.
  */
 
 import { Clock, Data, Effect, Iterable, Schema } from "effect";
 
 import type { PermissionPath } from "../src/data/permissions";
 import type { ChangeOp, Node } from "../src/data/wire-schema";
-import type { KvClaim } from "./outline-do";
+import type { KvClaim, UserOutlineDO } from "./outline-do";
 
 import {
   DEFAULT_WEEK_START,
@@ -53,8 +52,7 @@ import {
 import {
   collectUsedSources,
   serviceForUrl,
-  SOURCE_SERVICES,
-  type SourceFact,
+  NAMED_SOURCE_SERVICES,
   SOURCE_APPS,
   knownCaptureSource,
   knownSourceApp,
@@ -98,10 +96,14 @@ import {
   redactSpoilerIndex,
   trueSourceOf,
 } from "./outline-ops";
-import { SearchInput, SearchPage, searchPage } from "./search";
+import {
+  DailyRowSchema,
+  dailyReverseMap,
+  SearchInput,
+  SearchPage,
+  readContinuation,
+} from "./search";
 import { APP_VERSION } from "./version";
-
-type SearchSnapshot = { nodes: Node[]; sourceFacts: Map<string, SourceFact> };
 
 /**
  * The slice of the per-user DO a tool needs. `DurableObjectStub<UserOutlineDO>`
@@ -109,7 +111,7 @@ type SearchSnapshot = { nodes: Node[]; sourceFacts: Map<string, SourceFact> };
  * cover an in-process fake in tests).
  */
 export interface OutlineStore {
-  getSearchSnapshot(): SearchSnapshot | Promise<SearchSnapshot>;
+  search: UserOutlineDO["search"];
   getNodes(): Node[] | Promise<Node[]>;
   getNodesWithSeq():
     | { nodes: Node[]; seq: number }
@@ -159,6 +161,7 @@ export interface ToolResult {
   content: Array<{ type: "text"; text: string }>;
   structuredContent?:
     | SearchPage
+    | typeof OutlinePage.Type
     | typeof SourceList.Type
     | typeof FeedbackReceipt.Type
     | FeedbackList
@@ -201,7 +204,7 @@ export interface ToolDef {
   input: Schema.Top & { readonly DecodingServices: never };
   /** Published contract for tools that return structuredContent. */
   output?: Schema.Top & { readonly DecodingServices: never };
-  /** Every permission the caller must hold (ADR 0100). A tool without
+  /** Every permission the caller must hold. A tool without
    *  `outline.write` never writes and publishes `readOnlyHint`; one without
    *  `agent.use` is open on every plan. Discovery and calls both read this. */
   requires: readonly ToolPermission[];
@@ -227,17 +230,24 @@ export interface ToolDef {
 const toolErrorFrom = (error: Error): ToolError =>
   new ToolError({ reason: error.message });
 
-const loadIndex = (
+const loadSearch = Effect.fn("MCP.loadSearch")(function* (
   store: OutlineStore,
-  query?: string,
-): Effect.Effect<TreeIndex, ToolError> =>
+  input: typeof SearchInput.Type,
+) {
+  const page = yield* Effect.tryPromise({
+    try: () => store.search(input),
+    catch: (error) =>
+      new ToolError({
+        reason: error instanceof Error ? error.message : String(error),
+      }),
+  });
+  if ("error" in page) return yield* new ToolError({ reason: page.error });
+  return page;
+});
+
+const loadIndex = (store: OutlineStore): Effect.Effect<TreeIndex, ToolError> =>
   Effect.tryPromise({
-    try: async () => {
-      if (!query || !/source:|has:source-link/i.test(query))
-        return buildTreeIndex(await store.getNodes());
-      const { nodes, sourceFacts } = await store.getSearchSnapshot();
-      return { ...buildTreeIndex(nodes), sourceFacts };
-    },
+    try: async () => buildTreeIndex(await store.getNodes()),
     // SAFETY: Effect's catch hands us the untyped rejection; Error messages carry the real diagnostics (e.g. the shard's SQLite error), anything else stringifies.
     catch: (error) =>
       error instanceof Error
@@ -389,11 +399,6 @@ const normalizeForest = (
 const KV_DAILY = "daily-index";
 const CONTAINER_KEY = "container";
 
-const DailyRowSchema = Schema.Struct({
-  key: Schema.String,
-  nodeId: Schema.String,
-});
-
 /** Atomically claim `key -> candidate` in the daily index and return the
  *  authoritative winner — the DO-side twin of the client's `claimMapping`. */
 const claimDailyId = (
@@ -440,12 +445,7 @@ const loadDailyReverseMap = (
           ? toolErrorFrom(error)
           : new ToolError({ reason: String(error) }),
     });
-    const map = new Map<string, string>();
-    for (const raw of rows) {
-      const row = Schema.decodeUnknownOption(DailyRowSchema)(raw);
-      if (row._tag === "Some") map.set(row.value.nodeId, row.value.key);
-    }
-    return map;
+    return dailyReverseMap(rows);
   });
 
 const loadWeekStart = (
@@ -610,10 +610,10 @@ const resolveDateKey = (
   return Effect.succeed(key);
 };
 
-// --- Protection (ADR 0015, server-enforced) -----------------------------------
+// --- Protection (server-enforced) -----------------------------------
 // The daily container AND every intermediate calendar scaffold node (year,
-// month, week) are protected: no delete / blank / to-do / complete (issue #271
-// decision 6). Deleting any of them cascades — an unprotected week delete would
+// month, week) are protected: no delete / blank / to-do / complete (issue #271).
+// Deleting any of them cascades — an unprotected week delete would
 // take its days with it. Days themselves are content, so they stay editable and
 // deletable. A node's protection is resolved from the daily-index reverse map:
 // its key's `scaffoldKeyKind` tells container/year/month/week apart from day.
@@ -722,7 +722,7 @@ const timeZoneField = optional(
   }),
 );
 
-/** Required on every tool that creates nodes (ADR 0081): the app the agent is
+/** Required on every tool that creates nodes: the app the agent is
  *  running in, stamped write-once into `Node.origin` so the editor can show that
  *  app's logo. Published as "one of the listed apps, or any short name". */
 const sourceAppField = Schema.Union([
@@ -731,7 +731,7 @@ const sourceAppField = Schema.Union([
     Schema.isTrimmed(),
     Schema.isMinLength(1),
     Schema.isMaxLength(64),
-    // External capture names mark non-AI captures (ADR 0097); an agent must
+    // External capture names mark non-AI captures; an agent must
     // not make its writes look human-sent.
     Schema.makeFilter((name: string) => knownCaptureSource(name) === null),
   ),
@@ -743,13 +743,13 @@ const sourceAppField = Schema.Union([
 const itemFields = {
   sourceUrl: Schema.optionalKey(Schema.NullOr(Schema.String)).annotate({
     description:
-      "Use the exact private Gmail thread URL or, in Amp, the current Amp conversation URL when it is the original item. Never guess from an ID, generate share links, change permissions or paste the URL into note text.",
+      "Use the original item's exact HTTPS link from any site, obsidian://open with vault and optional file, or slack://channel, slack://user or slack://file with team and id. Use HTTPS for Slack messages. Omit sourceService when linking. Gmail requires a direct mailbox thread and Amp requires the current conversation with sourceApp Amp. Never guess from an ID, generate share links, change permissions or paste the URL into note text.",
   }),
   sourceService: Schema.optionalKey(
-    Schema.NullOr(Schema.Literals(SOURCE_SERVICES)),
+    Schema.NullOr(Schema.Literals(NAMED_SOURCE_SERVICES)),
   ).annotate({
     description:
-      "Original service, e.g. Gmail for mail saved by Muse. Inferred from sourceUrl. If the service is known but no reliable URL is available, supply just the service.",
+      "Optional attribution for a listed service when no reliable URL is available. This list does not limit sourceUrl.",
   }),
 };
 const sourceFields = { sourceApp: sourceAppField, ...itemFields };
@@ -764,7 +764,7 @@ const resolveSource = Effect.fnUntraced(function* (
   const service = sourceUrl == null ? sourceService : serviceForUrl(sourceUrl);
   if (sourceUrl != null && !service)
     return yield* new ToolError({
-      reason: `${path}.sourceUrl: use a direct https://mail.google.com/mail/u/0/#inbox/<thread> or https://ampcode.com/threads/T-<uuid> URL, or omit it and supply sourceService.`,
+      reason: `${path}.sourceUrl: use HTTPS without credentials, obsidian://open (vault, optional file), or slack://channel, user or file (team and id). Gmail requires a direct mailbox thread and Amp requires https://ampcode.com/threads/T-<uuid>.`,
     });
   if (sourceService && service !== sourceService)
     return yield* new ToolError({
@@ -781,17 +781,21 @@ const originOf = (sourceApp: string) => knownSourceApp(sourceApp) ?? sourceApp;
 const sourcesFor = (
   { sourceService, sourceUrl }: SourceInput,
   nodeId: string,
-): SourceLink[] =>
-  sourceService
+): SourceLink[] => {
+  // Older tabs only decode Amp and Gmail. Infer new services from the URL on read.
+  if (sourceUrl && sourceService !== "Amp" && sourceService !== "Gmail")
+    return [{ nodeId, url: sourceUrl }];
+  return sourceService
     ? [{ nodeId, service: sourceService, url: sourceUrl ?? "" }]
     : [];
+};
 const sourceReceipt = (sources: SourceLink[]) => {
   if (!sources.length) return "";
   const linked = sources.filter((s) => s.url).length;
   return `\nSources: ${linked} linked, ${sources.length - linked} service only.`;
 };
 
-const GetOutlineInput = Schema.Struct({
+const ShowOutlineInput = Schema.Struct({
   nodeId: optional(
     Schema.String.annotate({
       description:
@@ -800,9 +804,24 @@ const GetOutlineInput = Schema.Struct({
   ),
   maxDepth: optional(
     Schema.Int.annotate({
-      description: "How many levels deep to read (default: unlimited).",
+      description:
+        "Maximum depth, counting the selected root or top-level bullets as 0 (default: unlimited).",
     }),
   ),
+});
+
+const GetOutlineInput = Schema.Struct({
+  ...ShowOutlineInput.fields,
+  cursor: Schema.optionalKey(
+    Schema.String.check(Schema.isMaxLength(512)).annotate({
+      description:
+        "Pass nextCursor with the same nodeId and maxDepth to continue.",
+    }),
+  ),
+});
+const OutlinePage = Schema.Struct({
+  text: Schema.String,
+  nextCursor: Schema.NullOr(Schema.String),
 });
 
 const AddNodeInput = Schema.Struct({
@@ -827,7 +846,7 @@ const AddNodeInput = Schema.Struct({
 });
 
 /** One node in an `add_subtree` forest — recursive via `Schema.suspend`, which
- *  publishes as a named `$ref`/`$defs` in `tools/list` (ADR 0028). Fresh content
+ *  publishes as a named `$ref`/`$defs` in `tools/list`. Fresh content
  *  only: text + optional to-do flag + optional nested children. The decoded type
  *  IS the planner's own `SubtreeInput` — one shape, one source. */
 const SubtreeNodeInput: Schema.Codec<SubtreeInput> = Schema.Struct({
@@ -976,7 +995,7 @@ const MirrorToTodayInput = Schema.Struct({
   timeZone: timeZoneField,
 });
 
-// The OPML pair (ADR 0037). The document travels as a plain string — a
+// The OPML pair. The document travels as a plain string — a
 // non-recursive input, so no `identifier` annotation is needed (unlike
 // add_subtree's forest). Deliberately NO url-fetch argument: fetching a
 // caller-supplied URL from the Worker is an authenticated SSRF surface
@@ -1027,12 +1046,12 @@ const ExportOpmlInput = Schema.Struct({
 
 const MAX_OUTLINE_NODES = 500;
 /** One `add_subtree` batch = one DO `transactionSync` = one sync frame; cap the
- *  forest at the same ceiling an agent hits reading back (ADR 0028). */
+ *  forest at the same ceiling an agent hits reading back. */
 const MAX_BATCH_NODES = 500;
 
 /** Finalize agent-facing write receipts at the shared MCP boundary. Keep the
  * planner inputs and committed node text verbatim; only text returned to the
- * agent is redacted (ADR 0043). */
+ * agent is redacted. */
 const mcpReceipt = (text: string): string => redactSpoilers(text);
 
 /** Render a freshly-planned forest as the agent-facing bullet list with ids —
@@ -1054,7 +1073,7 @@ const renderCreatedForest = (
   return formatOutlineLines(lines);
 };
 
-// --- OPML receipt (ADR 0037) ----------------------------------------------------
+// --- OPML receipt ----------------------------------------------------
 // import_opml never echoes the forest back (the caller already holds the
 // document); it answers with a COMPACT receipt — root ids + texts, counts, and
 // the degradation tally with zero-count lines omitted. This is the only place
@@ -1142,21 +1161,40 @@ const ShowSearch = Schema.Struct({
   nodeId: SearchInput.fields.nodeId,
 });
 
-function outlineText(input: typeof GetOutlineInput.Type, store: OutlineStore) {
+function outlinePage(input: typeof GetOutlineInput.Type, store: OutlineStore) {
   return Effect.gen(function* () {
     const index = yield* loadIndex(store);
+    const maxDepth = input.maxDepth ?? Infinity;
+    const continuation = readContinuation(
+      index,
+      input.cursor,
+      input.nodeId ?? null,
+      { mode: "outline", maxDepth },
+    ).pipe(Effect.mapError((error) => new ToolError({ reason: error.reason })));
+    const page = input.cursor === undefined ? undefined : yield* continuation;
     const result = yield* unwrap(
       flattenSubtree(index, input.nodeId ?? null, {
-        maxDepth: input.maxDepth ?? Number.POSITIVE_INFINITY,
+        maxDepth,
         maxNodes: MAX_OUTLINE_NODES,
+        offset: page?.offset ?? 0,
       }),
     );
-    if (!result.lines.length) return "The outline is empty.";
-    const body = formatOutlineLines(result.lines);
-    return result.truncated
-      ? `${body}\n\n(truncated at ${MAX_OUTLINE_NODES} nodes — read a subtree via nodeId for more)`
-      : body;
+    if (page && !result.lines.length)
+      return yield* new ToolError({
+        reason: "Invalid outline cursor. Restart without the cursor.",
+      });
+    const text = formatOutlineLines(result.lines) || "The outline is empty.";
+    const nextCursor = result.truncated
+      ? (page ?? (yield* continuation)).next(result.lines.length)
+      : null;
+    return { text, nextCursor };
   });
+}
+
+function outlineText(page: typeof OutlinePage.Type) {
+  return page.nextCursor
+    ? `(truncated at ${MAX_OUTLINE_NODES} nodes; continue get_outline with the same scope and depth and cursor: ${page.nextCursor})\n\n${page.text}`
+    : page.text;
 }
 
 function view(
@@ -1209,12 +1247,12 @@ export const tools: ReadonlyArray<ToolDef> = [
     widget: true,
     description:
       "Open the live outline or a branch in chat. maxDepth limits the text only. For background reads use get_outline.",
-    input: GetOutlineInput,
+    input: ShowOutlineInput,
     requires: ["agent.use"],
     destructive: false,
-    handle: (input: typeof GetOutlineInput.Type, store) =>
-      outlineText(input, store).pipe(
-        Effect.map((text) => view(text, input.nodeId)),
+    handle: (input: typeof ShowOutlineInput.Type, store) =>
+      outlinePage(input, store).pipe(
+        Effect.map((page) => view(outlineText(page), input.nodeId)),
       ),
   },
   {
@@ -1228,12 +1266,7 @@ export const tools: ReadonlyArray<ToolDef> = [
     destructive: false,
     handle: (input: typeof ShowSearch.Type, store) =>
       Effect.gen(function* () {
-        const page = yield* searchPage(
-          yield* loadIndex(store, input.query),
-          input,
-        ).pipe(
-          Effect.mapError((error) => new ToolError({ reason: error.reason })),
-        );
+        const page = yield* loadSearch(store, input);
         return view(
           page.nodes.map((n) => n.text).join("\n") || "No matches.",
           input.nodeId,
@@ -1260,7 +1293,10 @@ export const tools: ReadonlyArray<ToolDef> = [
         const days = yield* loadDailyReverseMap(store);
         const nodeId = Array.from(days).find(([, key]) => key === day)?.[0];
         if (!nodeId) return `No daily note for ${day}.`;
-        return view(`${day}\n${yield* outlineText({ nodeId }, store)}`, nodeId);
+        return view(
+          `${day}\n${outlineText(yield* outlinePage({ nodeId }, store))}`,
+          nodeId,
+        );
       }),
   },
   {
@@ -1407,12 +1443,18 @@ export const tools: ReadonlyArray<ToolDef> = [
   {
     name: "get_outline",
     title: "Get outline",
-    description:
-      "Read the outline (or one node and its subtree) as an indented bullet list. Every line carries its node id — use those ids with the other tools.",
+    description: `Read indented bullets with ids. Use nodeId for a branch and maxDepth for depth. Pages hold up to ${MAX_OUTLINE_NODES} nodes. Repeat with cursor set to nextCursor until null. For calendar dates or filters use search_nodes.`,
     input: GetOutlineInput,
+    output: OutlinePage,
     requires: ["agent.use"],
     destructive: false,
-    handle: outlineText,
+    handle: (input: typeof GetOutlineInput.Type, store) =>
+      outlinePage(input, store).pipe(
+        Effect.map((page) => ({
+          content: [{ type: "text" as const, text: outlineText(page) }],
+          structuredContent: page,
+        })),
+      ),
   },
   {
     name: "list_sources",
@@ -1450,28 +1492,31 @@ export const tools: ReadonlyArray<ToolDef> = [
     name: "search_nodes",
     title: "Search nodes",
     description:
-      "Find nodes with DQL, the same grammar as the app filter. Mirrors match source content. Spoiler interiors cannot match. Returns readable text and structured nodes with ids and breadcrumbs. Pages default to 25 matches; use nextCursor until null for a complete list. Restart if searchable data changes.",
+      'Search with DQL, e.g. query: "is:todo -is:complete" for open tasks. Scope by nodeId or inclusive Daily startDate and endDate (YYYY-MM-DD). For recaps use query: "" with dates and format: "compact". Use format: "count" for totals or omit format for IDs and breadcrumbs. Mirrors match source content; spoilers cannot match. Repeat with cursor set to nextCursor until null. Restart if data changes.',
     input: SearchInput,
     output: SearchPage,
     requires: ["agent.use"],
     destructive: false,
     handle: (input: typeof SearchInput.Type, store) =>
       Effect.gen(function* () {
-        const index = yield* loadIndex(store, input.query);
-        const page = yield* searchPage(index, input).pipe(
-          Effect.mapError((error) => new ToolError({ reason: error.reason })),
-        );
-        const body = page.nodes
-          .map((h) => {
-            const path = h.path.length ? ` — in: ${h.path.join(" > ")}` : "";
-            const meta = [`id: ${h.id}`];
-            if (h.kind) meta.push(h.kind);
-            if (h.mirrorOf) meta.push(`mirror of ${h.mirrorOf}`);
-            if (h.completed) meta.push("completed");
-            if (h.locked) meta.push("locked");
-            return `- ${h.isTask ? (h.completed ? "[x] " : "[ ] ") : ""}"${h.text}" (${meta.join(", ")})${path}`;
-          })
-          .join("\n");
+        const page = yield* loadSearch(store, input);
+        const body =
+          page.count !== undefined
+            ? `Matches: ${page.count}`
+            : (page.text ??
+              page.nodes
+                .map((h) => {
+                  const path = h.path.length
+                    ? ` — in: ${h.path.join(" > ")}`
+                    : "";
+                  const meta = [`id: ${h.id}`];
+                  if (h.kind) meta.push(h.kind);
+                  if (h.mirrorOf) meta.push(`mirror of ${h.mirrorOf}`);
+                  if (h.completed) meta.push("completed");
+                  if (h.locked) meta.push("locked");
+                  return `- ${h.isTask ? (h.completed ? "[x] " : "[ ] ") : ""}"${h.text}" (${meta.join(", ")})${path}`;
+                })
+                .join("\n"));
         const content: ToolResult["content"] = [
           {
             type: "text",
@@ -1481,7 +1526,7 @@ export const tools: ReadonlyArray<ToolDef> = [
         if (page.nextCursor)
           content.push({
             type: "text",
-            text: `More matches remain. Repeat the same query, scope, and limit with cursor: ${page.nextCursor}`,
+            text: `More matches remain. Repeat the same arguments with cursor: ${page.nextCursor}`,
           });
         return { content, structuredContent: page };
       }),
@@ -1575,7 +1620,7 @@ export const tools: ReadonlyArray<ToolDef> = [
           );
           // Validate the forest BEFORE claiming any daily-index ids, so an empty
           // or over-cap forest can't leave orphan container/day mappings pointing
-          // at nodes we never insert (ADR 0028 all-or-nothing).
+          // at nodes we never insert.
           const sizeError = guardForestSize(nodes, MAX_BATCH_NODES);
           if (sizeError != null) {
             return yield* Effect.fail(
@@ -1889,12 +1934,12 @@ export const tools: ReadonlyArray<ToolDef> = [
         const dryRun = input.dryRun ?? false;
         // The shared core (src/data/opml-import.ts) owns parse + mapping +
         // degradation counting — this handler is a thin shell over it, so the
-        // MCP surface can't drift from the app importer (ADR 0037).
+        // MCP surface can't drift from the app importer.
         const { forest, report } = yield* parseOpml(input.opml).pipe(
           Effect.mapError((e) => new ToolError({ reason: e.message })),
         );
         // Ceiling + emptiness BEFORE any kv claim or plan (the add_subtree
-        // guard-before-claim rule, ADR 0028) — counted post-split by the shared
+        // guard-before-claim rule) — counted post-split by the shared
         // core, so the two surfaces can't disagree on what "too big" means.
         if (report.nodesPost === 0) {
           return yield* Effect.fail(
@@ -2028,7 +2073,7 @@ export const tools: ReadonlyArray<ToolDef> = [
         }
         // The same walk the serializer performs (mirror windows included, cycle
         // caps identical) sizes the scope; over the ceiling the WHOLE call is
-        // refused — truncated OPML that still parses is silent loss (ADR 0037).
+        // refused — truncated OPML that still parses is silent loss.
         const flat = yield* unwrap(
           flattenSubtree(index, rootId, {
             maxDepth: Number.POSITIVE_INFINITY,
@@ -2044,7 +2089,7 @@ export const tools: ReadonlyArray<ToolDef> = [
         }
         const rootNode =
           rootId !== null ? index.byId.get(trueSourceOf(index, rootId)) : null;
-        // MCP egress: redact spoilers before serializing (ADR 0043). Redact the
+        // MCP egress: redact spoilers before serializing. Redact the
         // title too -- a spoiler-bearing root node's text becomes the <title>.
         // The shared exportOpml walk stays verbatim; it's fed a redacted index.
         const title = rootNode?.text.trim()

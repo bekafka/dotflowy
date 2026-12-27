@@ -1,5 +1,17 @@
 # dotflowy
 
+## 0.10.0
+
+### Minor Changes
+
+- abcdb64: Use `search --format compact --all` for indented notes without IDs or `search --format count` for the total number of matches.
+
+## 0.9.1
+
+### Patch Changes
+
+- cee84c6: Document how to use `--source-url` with HTTPS links from any site and native Obsidian and Slack links.
+
 ## 0.9.0
 
 ### Minor Changes

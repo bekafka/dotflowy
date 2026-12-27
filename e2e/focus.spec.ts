@@ -53,7 +53,15 @@ async function picker(page: Page, id = "draft") {
   await page
     .getByPlaceholder(/Search nodes and commands/)
     .fill("Focus session");
-  await page.getByRole("option", { name: /Focus session…/ }).click();
+  const find = page.getByRole("dialog", { name: "Find" });
+  const command = find.getByRole("option", { name: /Focus session…/ });
+  await expect(command).toBeVisible();
+  // Filtering shrinks and recenters Find. The row can move after Playwright
+  // measures its click point but before the browser receives the click.
+  await expect
+    .poll(() => find.evaluate((el) => el.getAnimations().length))
+    .toBe(0);
+  await command.click();
   await expect(
     page.getByRole("dialog", { name: "Focus session" }),
   ).toBeVisible();
@@ -426,6 +434,34 @@ test("slash start, remembered custom length, cross-tab pause, reload, extension 
   ).not.toBeChecked();
 });
 
+test("session expiry closes the floating note even without a cleanup event", async ({
+  page,
+}) => {
+  await seedOutline(page, TREE);
+  await openSeededOutline(page, { anchorId: "draft" });
+  await picker(page);
+  await page
+    .getByRole("button", { name: "Start focus session", exact: true })
+    .click();
+  const opened = page.context().waitForEvent("page");
+  await band(page)
+    .getByRole("button", { name: "Pop out focus session" })
+    .click();
+  const popup = await opened;
+  await expect(popup.getByRole("region", { name: "Focus card" })).toContainText(
+    "Finish the draft",
+  );
+  await page.route("**/api/auth/get-session", (route) =>
+    route.fulfill({ json: null }),
+  );
+  await page.bringToFront();
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(page.getByRole("button", { name: /^sign in$/i })).toBeVisible();
+  await expect.poll(() => popup.isClosed()).toBe(true);
+});
+
 test("turning Focus sessions off lets a running session go and hides its commands", async ({
   page,
 }) => {
@@ -607,6 +643,7 @@ test("a focus sound starts with the session, follows pause, switches, stops, and
   // Two tabs, a PiP window, and a timed session share this one journey, like
   // the PiP reflection journey above; assertions keep their 5s budget.
   test.setTimeout(60_000);
+  await page.clock.install();
   // Record each focus sound loop so the test can tell what is sounding: the
   // looped buffer's length names the sound, its context's state says whether
   // audio is coming out. Focus sounds ask for a "playback" context; the
@@ -714,7 +751,6 @@ test("a focus sound starts with the session, follows pause, switches, stops, and
   await expect(
     band(page).getByRole("button", { name: "Play Clock tick", exact: true }),
   ).toBeVisible();
-  await other.close();
 
   // At time is up the sound goes quiet, and the floating window can still
   // play and pause it in overtime.
@@ -736,6 +772,8 @@ test("a focus sound starts with the session, follows pause, switches, stops, and
   const popup = await popupPromise;
   await popup.setViewportSize({ width: 300, height: 180 });
   const card = popup.getByRole("region", { name: "Focus card" });
+  // Run the 0.1-minute timer in both tabs and PiP; Web Audio stays real.
+  await page.clock.runFor(6_000);
   await expect(card).toContainText("Time is up", { timeout: 10_000 });
   await expect.poll(audio).toBe("suspended 1s");
   await card
@@ -746,4 +784,16 @@ test("a focus sound starts with the session, follows pause, switches, stops, and
     .getByRole("button", { name: "Pause Clock tick", exact: true })
     .click();
   await expect.poll(audio).toBe("suspended 1s");
+
+  // Peer cleanup retires this document. The floating card has a separate
+  // React root and must not keep showing the note after the editor locks.
+  await expect(card).toContainText("Finish the draft");
+  await other.evaluate(() =>
+    localStorage.setItem(
+      "dotflowy:draft-generation:test-user",
+      crypto.randomUUID(),
+    ),
+  );
+  await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+  await expect.poll(() => popup.isClosed()).toBe(true);
 });

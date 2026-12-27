@@ -3,17 +3,29 @@
  * The PITR bookmark calls themselves aren't locally testable (wrangler dev has no
  * change log), but WHERE-in-time to restore is a pure decision — exactly one of
  * time/bookmark, and a time inside the 30-day window — so it lives in the
- * `bun test` pure tier. See docs/adr/0014 for the same "validate at the boundary"
- * rationale and docs/runbooks/restore-user-pitr.md.
+ * `bun test` pure tier. See docs/runbooks/restore-user-pitr.md.
  */
 
 import { expect, test } from "bun:test";
 
-import { resolveRestorePoint } from "./restore";
+import { assertSafeRestore, resolveRestorePoint } from "./restore";
 
 const NOW = Date.UTC(2026, 6, 17, 12, 0, 0); // 2026-07-17T12:00:00Z
 const MINUTE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
+
+test("a rewind cannot cross the most recent permanent removal", () => {
+  const floor = "0000007b-0000b26e-00001538";
+  expect(() => assertSafeRestore(floor, "0000007a-ffffffff-ffffffff")).toThrow(
+    /permanent removal/,
+  );
+  expect(() => assertSafeRestore("pending", "ffffffff")).toThrow(
+    /permanent removal/,
+  );
+  assertSafeRestore(null, "00000001");
+  assertSafeRestore(floor, floor);
+  assertSafeRestore(floor, "0000007b-0000b26e-00001539");
+});
 
 test("resolveRestorePoint accepts a bookmark or an in-window time in any accepted spelling", () => {
   // A raw bookmark (the undo path) passes through verbatim.

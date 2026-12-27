@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { seedOutline, type SeedNode } from "./fixtures";
 
-// The Allo font experiment (ADR 0104). The switch and knobs are the account's,
+// The Allo font experiment. The switch and knobs are the account's,
 // so they survive losing this device's storage, and a slider drag saves once.
 
 const TREE: SeedNode[] = [
@@ -14,11 +14,6 @@ const isPrefs = (url: URL) =>
   url.searchParams.get("collection") === "account-prefs";
 
 async function openSettings(page: Page, path = "/settings") {
-  await page.route("**/api/membership", (route) =>
-    route.fulfill({
-      json: { plan: "free", legacyLeaf: false, subs: [], welcome: null },
-    }),
-  );
   await page.goto(path);
   await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
 }

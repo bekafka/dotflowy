@@ -14,20 +14,13 @@ on:
 permissions:
   contents: read
 
-# Never cancel the parent deployment. Production lanes stop their own work
-# when main moves, leaving the required gate and release lock intact.
+# Only the release workflow decides when it is safe to cancel production work.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  QUALITY_REF: ${{ inputs.ref }}
-
 jobs:
   checks:
-    defaults: &qualitySteps
-      run:
-        shell: bash scripts/ci-current-main.sh {0}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -76,10 +69,7 @@ jobs:
           bun test scripts/shortcut.test.ts
           bun test scripts/heavy-lane.test.ts
           bun test scripts/e2e-shards.test.ts
-      # AGENTS.md states gotchas inline and points at docs/ + docs/adr/ for the
-      # rest. That trade is only safe while every pointer resolves: an agent
-      # reads a miss, shrugs, and proceeds without the constraint it was meant
-      # to load. Enforced here rather than remembered.
+      # Keep Markdown links, skill aliases and source pointers to AGENTS.md valid.
       - name: Doc pointers
         run: bun run check:docs
       # The app suite runs as lanes on separate runners. A Playwright project
@@ -88,7 +78,7 @@ jobs:
         run: bun run check:e2e-lanes
       # Every PR discloses what it changed, or says out loud that it changed
       # nothing worth telling anyone (`bunx changeset --empty`). A version bump
-      # nobody trusts is worse than no version at all -- ADR 0046.
+      # nobody trusts is worse than no version at all.
       - name: Changeset present
         if: github.event_name == 'pull_request'
         run: |
@@ -117,7 +107,6 @@ jobs:
         run: time bun run lint:promises "$BASE_REF"
 
   worker:
-    defaults: *qualitySteps
     # The real-Worker browser suite needs nothing from checks. Its own runner
     # keeps a browser install and a Miniflare run off the nonbrowser lane.
     runs-on: ubuntu-latest
@@ -136,7 +125,7 @@ jobs:
       - name: Install Worker browser
         run: |
           bash scripts/ci-apt-sources.sh
-          bunx playwright install --with-deps chromium
+          bunx playwright install --with-deps --only-shell chromium
       - name: Real Worker browser persistence
         run: bun run test:e2e:worker-browser
       - name: Upload Worker failure diagnostics
@@ -149,7 +138,6 @@ jobs:
           retention-days: 7
 
   app:
-    defaults: *qualitySteps
     # Independent runners need no output from checks. The quality gate below
     # still requires every lane, including failed or skipped prerequisites.
     runs-on: ubuntu-latest
@@ -170,12 +158,13 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - name: Install Chromium
+      - name: Install Chromium and build the app bundle
         run: |
           bash scripts/ci-apt-sources.sh
-          # These shards run headless Chromium only. WebKit's 185 system
-          # packages install once, in the app-webkit job.
+          bun scripts/e2e-bundle.ts --build-only &
+          build=$!
           bunx playwright install --with-deps --only-shell chromium
+          wait "$build"
       # Two workers: the runner has four cores, and the bundle's static server
       # is no longer a shared bottleneck the way the development server was.
       - name: App browser regression
@@ -186,6 +175,7 @@ jobs:
           files=$(bun scripts/e2e-shards.ts files ${{ matrix.shard }} ${{ strategy.job-total }})
           bun run test:e2e:app:chromium $files --workers=2 --retries=0 --max-failures=1 --trace=retain-on-failure --reporter=github,json
         env:
+          E2E_PREBUILT: "true"
           PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/results.json
       - name: Upload browser timings
         if: always()
@@ -205,7 +195,6 @@ jobs:
           retention-days: 7
 
   app-webkit:
-    defaults: *qualitySteps
     # Every WebKit project, on the two runners that install WebKit.
     # `check:e2e-lanes` proves this lane and the Chromium shards together run
     # each app test exactly once. Playwright's `--shard` splits the lane in two.
@@ -227,16 +216,20 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      - name: Install WebKit
+      - name: Install WebKit and build the app bundle
         run: |
           bash scripts/ci-apt-sources.sh
+          bun scripts/e2e-bundle.ts --build-only &
+          build=$!
           bunx playwright install --with-deps webkit
+          wait "$build"
       # One worker. Two workers have five green runs here; raising it is its
       # own measured change. The one failure seen at two was the editor race
-      # that ADR 0010 now records, which also failed at one worker.
+      # which also failed at one worker.
       - name: App browser regression
         run: bun run test:e2e:app:webkit --shard=${{ matrix.webkit_shard }}/${{ strategy.job-total }} --workers=1 --retries=0 --max-failures=1 --trace=retain-on-failure --reporter=github,json
         env:
+          E2E_PREBUILT: "true"
           PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/results.json
       - name: Upload browser timings
         if: always()
@@ -258,7 +251,7 @@ jobs:
   # Preserve the existing required check name. A skipped or failed prerequisite
   # must fail this gate, including when deployment calls the workflow.
   quality:
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [checks, worker, app, app-webkit]
     runs-on: ubuntu-latest
     steps:

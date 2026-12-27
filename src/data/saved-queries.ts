@@ -4,11 +4,9 @@ import { Schema } from "effect";
 import { useCallback, useSyncExternalStore } from "react";
 
 import { hasCryptoRandomUuid, hasWindow } from "../env";
-import { kvDelete, kvFetch, kvPut, toKvKeys, toKvRows } from "./kv-api";
+import { kvFetch, kvMutations } from "./kv-api";
 import { queryClient } from "./query-client";
 import {
-  defaultQueryName,
-  findSavedQuery,
   isQuerySaved,
   normalizeQuery,
   type SavedQueryRow,
@@ -16,19 +14,19 @@ import {
 } from "./saved-queries-core";
 
 /**
- * Saved filter queries (ADR 0048). A filter worth typing twice is worth saving:
+ * Saved filter queries. A filter worth typing twice is worth saving:
  * the Pin on the applied filter's pill stores the `?q=` string here, and Find
  * lists it -- the desktop rail's Saved section and the phone list, where rows
- * rename and delete (ADR 0089; the bookmark symmetry).
+ * rename and delete (the bookmark symmetry).
  *
  * Storage is a kv side-collection (`saved-queries` via /api/kv, the tag-colors
  * pattern) -- it rides the per-user DO, syncs across devices, needs no `Node`
  * field. A saved query is user data, not a view preference, so localStorage
- * would strand it per-browser (ADR 0048 decision 1).
+ * would strand it per-browser.
  *
  * Mirrors `tag-colors.ts`: a kv query collection plus a
  * `subscribeChanges`/`useSyncExternalStore` reactive read (NOT `useLiveQuery`,
- * which hard-fails the `/` prerender -- ADR 0004).
+ * which hard-fails the `/` prerender).
  */
 
 const savedQuerySchema = Schema.Struct({
@@ -54,19 +52,7 @@ const savedQueriesCollection = createCollection(
     queryFn: () => kvFetch(KV, savedQuerySchema),
     getKey: (row: SavedQueryRow) => row.id,
     schema: Schema.toStandardSchemaV1(savedQuerySchema),
-    // Insert and update both upsert the whole row (tiny key->value items).
-    onInsert: async ({ transaction }) => {
-      await kvPut(KV, toKvRows(transaction));
-      return { refetch: false };
-    },
-    onUpdate: async ({ transaction }) => {
-      await kvPut(KV, toKvRows(transaction));
-      return { refetch: false };
-    },
-    onDelete: async ({ transaction }) => {
-      await kvDelete(KV, toKvKeys(transaction));
-      return { refetch: false };
-    },
+    ...kvMutations(KV),
   }),
 );
 
@@ -76,45 +62,23 @@ function liveRows(): SavedQueryRow[] {
   return savedQueriesCollection.toArray;
 }
 
-/** Save the current query, name defaulting to the query text (ADR 0048
- *  decision 3). No-op on an empty query or one already saved (idempotent, so a
- *  double-save can't create a duplicate). Returns the row id, or null. */
-function saveQuery(query: string, name?: string): string | null {
+export function toggleSavedQuery(query: string): void {
   const q = normalizeQuery(query);
-  if (!q) return null;
-  const existing = findSavedQuery(liveRows(), q);
-  if (existing) return existing.id;
+  if (!q) return;
+  const matches = liveRows().filter((row) => normalizeQuery(row.query) === q);
+  if (matches.length) {
+    for (const row of matches) savedQueriesCollection.delete(row.id);
+    return;
+  }
   const id = hasCryptoRandomUuid()
     ? crypto.randomUUID()
     : `sq_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const trimmedName = name?.trim();
-  const nameVal =
-    trimmedName && trimmedName.length > 0 ? trimmedName : defaultQueryName(q);
-  const createdAt = Date.now();
-  const row: SavedQueryRow = {
+  savedQueriesCollection.insert({
     id,
-    name: nameVal,
+    name: q,
     query: q,
-    createdAt,
-  };
-  savedQueriesCollection.insert(row);
-  return id;
-}
-
-/** Remove every saved row matching this (trimmed) query -- the pin's unsave. */
-function unsaveQuery(query: string): void {
-  const q = normalizeQuery(query);
-  if (!q) return;
-  for (const row of liveRows()) {
-    if (normalizeQuery(row.query) !== q) continue;
-    savedQueriesCollection.delete(row.id);
-  }
-}
-
-/** Pin toggle: save if this query isn't saved, else unsave it. */
-export function toggleSavedQuery(query: string): void {
-  if (isQuerySaved(liveRows(), query)) unsaveQuery(query);
-  else saveQuery(query);
+    createdAt: Date.now(),
+  });
 }
 
 /** Rename a saved query. Ignores a blank name (a saved query is never nameless;

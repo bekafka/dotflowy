@@ -1,7 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { createNode } from "../src/data/tree";
 import {
   mockKeyboardViewport,
+  openSeededOutline,
+  outlineRevealed,
   placeCaret,
   seedOutline,
   STANDARD_TREE,
@@ -9,7 +12,7 @@ import {
   type SeedNode,
 } from "./fixtures";
 
-// The mobile actions bar (ADR 0030) is a coarse-pointer, focus-gated toolbar. As
+// The mobile actions bar is a coarse-pointer, focus-gated toolbar. As
 // in mobile-touch-rows.spec.ts, drive it in a Chromium mobile-emulation context
 // so `(pointer: coarse)` actually matches -- the real signal the bar gates on,
 // not a synthetic class. Geometry is tested with synthetic visualViewport
@@ -63,6 +66,94 @@ test.describe("mobile actions bar (coarse pointer)", () => {
   });
 
   test.beforeEach(async ({ page }) => mockKeyboardViewport(page));
+
+  test("Safari panning the keyboard keeps the offline save above the first bullet", async ({
+    page,
+    context,
+  }) => {
+    await page.addInitScript(() =>
+      localStorage.setItem("dotflowy:local-text", "on"),
+    );
+    const nodes = ONE.map((node) => createNode(node));
+    const timeline = "00000000-0000-4000-8000-000000000024";
+    await seedOutline(page, nodes, { timeline });
+    await page.route("**/api/nodes", (route) =>
+      route.fulfill({
+        json: {
+          nodes,
+          seq: 0,
+          timeline,
+        },
+      }),
+    );
+    const enrollment = page.waitForResponse("**/api/nodes");
+    await openSeededOutline(page, { anchorId: "n" });
+    await enrollment;
+    const row = text(page, "n");
+    await placeCaret(row, "end");
+    await expect(bar(page)).toBeVisible();
+    await context.setOffline(true);
+    const message = page.getByRole("status").filter({ hasText: "Offline" });
+    await expect(message).toContainText("save edits on this device");
+    await page.keyboard.insertText(" offline");
+    await expect(message).toContainText("Saved on this device");
+    // iOS can move the visible top past the navigation row without a resize.
+    await page.evaluate(() => {
+      Object.defineProperty(visualViewport!, "offsetTop", { value: 94 });
+      visualViewport!.dispatchEvent(new Event("scroll"));
+    });
+    await expect
+      .poll(() => message.evaluate((el) => el.getBoundingClientRect().top))
+      .toBeGreaterThanOrEqual(94);
+    await expect
+      .poll(() =>
+        row.evaluate(
+          (el) =>
+            el.getBoundingClientRect().top -
+            document
+              .querySelector("[data-offline-status]")!
+              .getBoundingClientRect().bottom,
+        ),
+      )
+      .toBeGreaterThanOrEqual(0);
+    await expect(row).toBeFocused();
+  });
+
+  test("Review text stays tappable above the keyboard through blur", async ({
+    page,
+  }) => {
+    await page.addInitScript(() =>
+      localStorage.setItem(
+        "dotflowy:draft:test-user:lost",
+        "Reserve the campsite",
+      ),
+    );
+    await load(page);
+    await placeCaret(text(page, "alpha"), "end");
+    await expect(bar(page)).toBeVisible();
+    const review = page.getByRole("button", { name: "Review text" });
+    await expect
+      .poll(() =>
+        review.evaluate(
+          (el) =>
+            el.getBoundingClientRect().bottom <=
+            document.querySelector("[data-mobile-bar]")!.getBoundingClientRect()
+              .top,
+        ),
+      )
+      .toBe(true);
+    // Blurring the bullet removes the toolbar before the tap finishes.
+    await review.tap();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("Reserve the campsite");
+    await expect
+      .poll(() =>
+        dialog.evaluate(
+          (el) => el.getBoundingClientRect().bottom <= visualViewport!.height,
+        ),
+      )
+      .toBe(true);
+  });
 
   test("wrapped typing keeps the caret above the keyboard and toolbar", async ({
     page,
@@ -256,6 +347,7 @@ test.describe("mobile actions bar (coarse pointer)", () => {
     const input = text(page, "row-20");
     await placeCaret(input, 5);
     await expect(bar(page)).toHaveCount(0);
+    await outlineRevealed(page);
     // Safari pans fixed elements before publishing the new offsetTop.
     await page.addStyleTag({
       content: "div:has(> [data-mobile-bar]) {transform: translateY(-300px)}",
@@ -686,6 +778,67 @@ test.describe("mobile actions bar (coarse pointer)", () => {
     await expect(page.getByPlaceholder("Move under...")).toHaveCount(0);
   });
 
+  test("the attachment sheet keeps the original bullet and a failed rename draft", async ({
+    page,
+  }) => {
+    await load(page);
+    await caretAt(page, "alpha", 0);
+    await page.route("**/api/images", (route) =>
+      route.fulfill({
+        json: {
+          name: "00000000-1234-1234-1234-000000000001.csv",
+          warning: false,
+        },
+      }),
+    );
+    await btn(page, "Attach file").tap();
+    const picker = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Choose files" }).tap();
+    await (
+      await picker
+    ).setFiles({
+      name: "Budget.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("Category,Total"),
+    });
+    const actions = page.getByRole("button", {
+      name: "File actions for Budget.csv",
+    });
+    await expect(actions).toBeVisible();
+    await expect(text(page, "alpha").locator("[data-src]")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Choose files" }),
+    ).toHaveCount(0);
+    await outlineRevealed(page);
+    // WebKit can expose the file button a frame before the virtual list has
+    // moved the first child below it. Measure the sheet from the settled row.
+    await expect
+      .poll(async () => {
+        const file = await actions.boundingBox();
+        const child = await text(page, "alpha-1").boundingBox();
+        return !!file && !!child && child.y >= file.y + file.height;
+      })
+      .toBe(true);
+    const before = await text(page, "bravo").boundingBox();
+    await actions.tap();
+    const rename = page.getByRole("menuitem", { name: "Rename" });
+    await expect(rename).toBeVisible();
+    expect((await text(page, "bravo").boundingBox())?.y).toBe(before?.y);
+    await rename.tap();
+    const input = page.getByRole("textbox", { name: "File name" });
+    await input.fill("Summer budget");
+    await page.route("**/api/nodes", (route) =>
+      route.request().method() === "PATCH"
+        ? route.fulfill({ status: 400, json: { error: "Rejected" } })
+        : route.fallback(),
+    );
+    await page.getByRole("button", { name: "Save name" }).tap();
+    await page.getByRole("button", { name: "Resume rename" }).tap();
+    await expect(input).toHaveValue("Summer budget");
+    await input.press("Escape");
+    await expect(actions).toBeVisible();
+  });
+
   test("the slash menu carries the row verbs the phone has no other way to reach", async ({
     page,
   }) => {
@@ -712,7 +865,7 @@ test.describe("mobile actions bar (coarse pointer)", () => {
   test("a text selection swaps in the format buttons; collapsing swaps back", async ({
     page,
   }) => {
-    // ADR 0069: one bar, two modes, never both.
+    // one bar, two modes, never both.
     await loadOne(page);
     await text(page, "n").click();
     await expect(btn(page, "Indent")).toBeVisible();
@@ -913,7 +1066,7 @@ test("a fine pointer never shows mobile actions, even in a narrow keyboard-sized
   await expect(bar(page)).toHaveCount(0);
 });
 
-// Native formatting input (ADR 0069): the iOS selection menu's Format items
+// Native formatting input: the iOS selection menu's Format items
 // arrive as `beforeinput`. They become marker toggles; every other `format*`
 // input is cancelled so the browser never injects HTML into the source.
 test("native format input toggles markers and never injects HTML", async ({

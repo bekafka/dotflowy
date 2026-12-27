@@ -1,3 +1,9 @@
+import { offlineShell } from "../data/offline-shell";
+import {
+  notifySaveFailed,
+  OfflineActionUnavailable,
+} from "../data/save-failure";
+
 let opener: (() => void) | null = null;
 
 export function setQuickAddOpener(fn: typeof opener) {
@@ -5,7 +11,8 @@ export function setQuickAddOpener(fn: typeof opener) {
 }
 
 /** Open the quick-add capture overlay from anywhere (Opt+Cmd+N, the Cmd+K
- *  action, the phone More menu). No-op until the overlay mounts. See ADR 0049. */
+ *  action, the phone More menu). No-op until the overlay mounts. */
 export function openQuickAdd() {
+  if (offlineShell) return notifySaveFailed(new OfflineActionUnavailable());
   opener?.();
 }

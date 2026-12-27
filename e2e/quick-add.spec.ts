@@ -1,10 +1,12 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { imageSize } from "image-size";
 
 import {
   holdDailyClaims,
   openSeededOutline,
   seedOutline,
   STANDARD_TREE,
+  waitForHistoryIdle,
 } from "./fixtures";
 
 const dialog = (page: Page) =>
@@ -25,7 +27,7 @@ async function load(page: Page) {
   ).toBeVisible();
 }
 
-/** Press the global bare-"q" hotkey (Todoist parity, ADR 0049 refinement). It's
+/** Press the global bare-"q" hotkey (Todoist parity). It's
  *  guarded on "not typing", so blur any focused bullet first -- otherwise the "q"
  *  just types into the outline. */
 async function pressQuickAddKey(page: Page) {
@@ -51,7 +53,7 @@ async function type(page: Page, text: string) {
   await page.keyboard.type(text);
 }
 
-// Cmd+Enter = commit & next (the rapid-fire burst key, ADR 0049 amendment):
+// Cmd+Enter = commit & next (the rapid-fire burst key):
 // commits the current node, clears the editor, keeps the overlay open, appends
 // to the session list. Plain Enter now commits & CLOSES.
 async function commitNext(page: Page) {
@@ -113,6 +115,406 @@ test("native formatting edits the capture, not the outline, and undoes separatel
   );
   await page.keyboard.press("Enter");
   await expect(dialog(page)).toHaveCount(0);
+});
+
+test("Quick add does not resubmit a rejected file name with the next keystroke", async ({
+  page,
+}) => {
+  await load(page);
+  await openQuickAdd(page);
+  await type(page, "Plan");
+  await page.route("**/api/images", (route) =>
+    route.fulfill({
+      json: {
+        name: "00000000-1234-1234-1234-000000000001.csv",
+        warning: false,
+      },
+    }),
+  );
+  const picker = page.waitForEvent("filechooser");
+  await dialog(page).getByRole("button", { name: "Attach file" }).click();
+  await (
+    await picker
+  ).setFiles({
+    name: "Budget.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("a,b"),
+  });
+  await dialog(page)
+    .getByRole("button", { name: "File actions for Budget.csv" })
+    .click();
+  await page.getByRole("menuitem", { name: "Rename" }).click();
+  const input = page.getByRole("textbox", { name: "File name" });
+  await input.fill("Rejected");
+  await page.route("**/api/nodes", (route) =>
+    route.request().postData()?.includes("Rejected.csv")
+      ? route.fulfill({ status: 400, json: { error: "Rejected" } })
+      : route.fallback(),
+  );
+  await input.press("Enter");
+  await expect(dialog(page).getByText("Resume rename")).toBeVisible();
+  const patch = page.waitForRequest(
+    (r) => r.method() === "PATCH" && !!r.postData()?.includes("X"),
+  );
+  await type(page, "X");
+  expect((await patch).postDataJSON().updates[0].changes.text).toContain(
+    "[Budget.csv]",
+  );
+});
+
+test("a replacement file keeps its place after the next upload is removed", async ({
+  page,
+}) => {
+  await load(page);
+  await openQuickAdd(page);
+  await type(page, "Routes");
+  const names = ["A.csv", "B.csv", "C.csv", "D.csv", "New.csv"];
+  await page.route("**/api/images", async (route) => {
+    const name = await route.request().headerValue("x-dotflowy-filename");
+    if (name === "B.csv")
+      return route.fulfill({ status: 415, json: { error: "Invalid file" } });
+    return route.fulfill({
+      json: {
+        name: `00000000-1234-1234-1234-00000000000${names.indexOf(name!)}.csv`,
+        warning: false,
+      },
+    });
+  });
+  async function choose(label: string, files: string[]) {
+    const picker = page.waitForEvent("filechooser");
+    await dialog(page).getByRole("button", { name: label }).click();
+    await (
+      await picker
+    ).setFiles(
+      files.map((name) => ({
+        name,
+        mimeType: "text/csv",
+        buffer: Buffer.from(name),
+      })),
+    );
+  }
+  await choose("Attach file", names.slice(0, 4));
+  const rows = dialog(page).locator("[data-file-row]");
+  await expect(rows).toHaveCount(3);
+  await dialog(page)
+    .getByRole("button", { name: "File actions for C.csv" })
+    .click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  await expect(rows).toHaveCount(2);
+  await choose("Choose another", ["New.csv"]);
+  await expect(rows).toContainText(["A.csv", "New.csv", "D.csv"]);
+  await editor(page).focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Backspace");
+  await expect(editor(page)).toHaveText("Route");
+  await expect(rows).toContainText(["A.csv", "New.csv", "D.csv"]);
+  await page.keyboard.type("s");
+  await dialog(page)
+    .getByRole("button", { name: "File actions for New.csv" })
+    .click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows).toContainText(["A.csv", "D.csv"]);
+
+  await choose("Attach file", ["B.csv"]);
+  await expect(
+    dialog(page).getByRole("button", { name: "Choose another" }),
+  ).toBeVisible();
+  await editor(page).focus();
+  await commitNext(page);
+  await expect(dialog(page).getByRole("listitem")).toContainText(
+    "Routes · A.csv · D.csv",
+  );
+  await expect(editor(page)).toBeEmpty();
+});
+
+test("Quick add keeps a failed download local while previewing another file", async ({
+  page,
+}) => {
+  await load(page);
+  await openQuickAdd(page);
+  await type(page, "Trail files");
+  await page.route("**/api/images", async (route) => {
+    const filename = await route.request().headerValue("x-dotflowy-filename");
+    return route.fulfill({
+      json: {
+        name: `00000000-1234-1234-1234-000000000001.${filename?.split(".").pop()}`,
+        warning: false,
+      },
+    });
+  });
+  await page.route("**/api/images/*.*", (route) =>
+    route.fulfill({ status: 503 }),
+  );
+  const picker = page.waitForEvent("filechooser");
+  await dialog(page).getByRole("button", { name: "Attach file" }).click();
+  await (
+    await picker
+  ).setFiles(
+    ["Budget.csv", "Route.pdf"].map((name) => ({
+      name,
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from(name),
+    })),
+  );
+  await expect(dialog(page).locator("[data-file-row]")).toHaveCount(2);
+  await dialog(page)
+    .getByRole("button", { name: "Download Budget.csv" })
+    .click();
+  await expect(dialog(page).getByText("Couldn’t download file.")).toBeVisible();
+  await dialog(page).getByRole("button", { name: "Preview Route.pdf" }).click();
+  const viewer = page.getByRole("dialog", { name: "Route.pdf" });
+  await viewer.getByRole("button", { name: "Download", exact: true }).click();
+  await expect(viewer.getByText("Couldn’t download file.")).toBeVisible();
+  await viewer.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(
+    dialog(page).getByRole("button", { name: "Preview Route.pdf" }),
+  ).toBeFocused();
+  await expect(dialog(page).getByText("Couldn’t download file.")).toHaveCount(
+    2,
+  );
+  const budget = dialog(page)
+    .locator("[data-file-row]")
+    .filter({ hasText: "Budget.csv" });
+  await budget.getByRole("button", { name: "Dismiss" }).press("Enter");
+  await expect(
+    budget.getByRole("button", { name: "Download Budget.csv" }),
+  ).toBeFocused();
+  await expect(dialog(page).getByText("Couldn’t download file.")).toHaveCount(
+    1,
+  );
+});
+
+test("unsupported files never upload or swallow clipboard text", async ({
+  page,
+}) => {
+  await load(page);
+  await openQuickAdd(page);
+  let sent = false;
+  await page.route("**/api/images", (route) => {
+    sent = true;
+    return route.abort();
+  });
+  await editor(page).evaluate((el) => {
+    const data = new DataTransfer();
+    data.items.add(
+      new File(["private"], "notes.exe", { type: "application/octet-stream" }),
+    );
+    data.setData("text/plain", "Keep this");
+    el.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    el.dispatchEvent(
+      new DragEvent("drop", {
+        dataTransfer: data,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect(editor(page)).toHaveText("Keep this");
+  await expect(
+    dialog(page).getByText("Dotflowy can’t attach .exe files."),
+  ).toHaveCount(1);
+  await editor(page).focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(rowWithText(page, "Keep this")).toBeVisible();
+  await openQuickAdd(page);
+  await editor(page).evaluate((el) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(["private"], "notes.exe"));
+    el.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true }));
+  });
+  await expect(
+    dialog(page).getByText("Dotflowy can’t attach .exe files."),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog(page)).toHaveCount(0);
+  expect(sent).toBe(false);
+});
+
+test("a failed image keeps the remaining files in the same draft until retry", async ({
+  page,
+}) => {
+  await load(page);
+  await openQuickAdd(page);
+  const uploads: Buffer[] = [];
+  const ids: (string | null)[] = [];
+  await page.route("**/api/images", async (route) => {
+    ids.push(await route.request().headerValue("x-dotflowy-upload-id"));
+    uploads.push(route.request().postDataBuffer()!);
+    if (uploads.length === 1)
+      return route.fulfill({
+        status: 429,
+        json: { error: "Attachment storage is full.", storageFull: true },
+      });
+    return route.fulfill({
+      json: {
+        name: `00000000-1234-1234-1234-00000000000${uploads.length}.png`,
+        width: 16,
+        height: 16,
+        warning: false,
+      },
+    });
+  });
+  await page.route("**/api/images/*.png", (route) =>
+    route.fulfill({ path: "public/favicon-16.png" }),
+  );
+  const firstPreview = "**/api/images/00000000-1234-1234-1234-000000000002.png";
+  await page.route(firstPreview, (route) => route.fulfill({ status: 404 }));
+  const transparent = await editor(page).evaluate(async (el) => {
+    const data = new DataTransfer();
+    const canvas = document.createElement("canvas");
+    canvas.width = 3200;
+    canvas.height = 800;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillRect(0, 0, 3200, 800);
+    const png = () =>
+      new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!)));
+    data.items.add(new File([await png()], "first.png", { type: "image/png" }));
+    ctx.clearRect(3199, 799, 1, 1);
+    const second = await png();
+    data.items.add(new File([second], "second.png", { type: "image/png" }));
+    el.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    return Array.from(new Uint8Array(await second.arrayBuffer()));
+  });
+  await expect(
+    dialog(page).getByRole("button", { name: "Manage storage" }),
+  ).toBeVisible();
+  await commitNext(page);
+  await type(page, "Trail");
+  const prompts: string[] = [];
+  page.on("dialog", async (prompt) => {
+    prompts.push(prompt.message());
+    await prompt.dismiss();
+  });
+  await page.keyboard.press("Escape");
+  await page.mouse.click(5, 5);
+  await expect(editor(page)).toHaveText("Trail");
+  expect(prompts).toEqual([
+    expect.stringMatching(/discard/i),
+    expect.stringMatching(/discard/i),
+  ]);
+  // Simulate an encoder falling back to PNG for WebP. Re-encoding the first
+  // image would now produce JPEG, and would lose the second image's alpha.
+  await page.evaluate(() => {
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function (callback, type, quality) {
+      encode.call(
+        this,
+        callback,
+        type === "image/webp" ? "image/png" : type,
+        quality,
+      );
+    };
+  });
+  await dialog(page).getByRole("button", { name: "Retry" }).click();
+  await expect(dialog(page).getByText(/^Image 1\b/)).toBeVisible();
+  await expect(
+    dialog(page).getByRole("img", { name: "Image 2" }),
+  ).toBeVisible();
+  await expect(editor(page)).toHaveText("Trail");
+  expect(imageSize(uploads[0]!)).toMatchObject({
+    type: "webp",
+    width: 2560,
+    height: 640,
+  });
+  expect(uploads[1]?.equals(uploads[0]!)).toBe(true);
+  expect(uploads[2]?.equals(Buffer.from(transparent))).toBe(true);
+  for (const id of ids)
+    expect(id).toMatch(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[2]).not.toBe(ids[0]);
+  const options = (number: number) =>
+    dialog(page).getByRole("button", {
+      name: `Options for Image ${number}`,
+      exact: true,
+    });
+  await expect(options(2)).toBeVisible();
+  await options(1).click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  await expect(options(2)).toHaveCount(0);
+  await expect(
+    dialog(page).getByRole("img", { name: "Image 1" }),
+  ).toBeVisible();
+  await expect(editor(page)).toBeFocused();
+  await page.unroute(firstPreview);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect(options(2)).toBeVisible();
+  // The optimistic image and focus return before Undo accepts keystrokes.
+  await waitForHistoryIdle(page);
+  await expect(editor(page)).toBeFocused();
+  await commitNext(page);
+  await expect(editor(page)).toHaveText("");
+  await expect(
+    rowWithText(page, "Trail").locator("[data-node-body] img"),
+  ).toHaveCount(2);
+});
+
+test("a replacement in Quick Add supersedes a refresh queued before creation", async ({
+  page,
+}) => {
+  const url = "https://one.test";
+  const link = `[Mine](${url})`;
+  const requests: string[] = [];
+  await page.route("**/api/unfurl?*", async (route) => {
+    const target = new URL(route.request().url()).searchParams.get("url")!;
+    requests.push(target);
+    await route.fulfill({
+      json: { title: target === url ? "Stale" : "Control" },
+    });
+  });
+  await load(page);
+  await openQuickAdd(page);
+  const gate = await holdDailyClaims(page);
+  const paste = (plain: string, replace = false) =>
+    editor(page).evaluate(
+      (el, data) => {
+        if (data.replace) window.getSelection()?.selectAllChildren(el);
+        const dt = new DataTransfer();
+        dt.setData("text/plain", data.plain);
+        el.dispatchEvent(
+          new ClipboardEvent("paste", {
+            clipboardData: dt,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      },
+      { plain, replace },
+    );
+  await paste(`${link} old`);
+  await gate.seen;
+  await paste(url);
+  // Two refresh-only pastes do not replace each other's links.
+  await paste(
+    `${link} ${link} [B](https://two.test) [C](https://three.test) new`,
+    true,
+  );
+  await paste("https://two.test");
+  await paste("https://three.test");
+  await commitNext(page);
+  gate.release();
+  await expect(
+    dialog(page).getByText(
+      `${link} ${link} [Control](https://two.test) [Control](https://three.test) new`,
+      {
+        exact: true,
+      },
+    ),
+  ).toBeVisible();
+  expect(requests.sort()).toEqual(["https://three.test", "https://two.test"]);
 });
 
 test("first-paste unfurl stays with its saved draft across a rapid next capture", async ({
@@ -611,12 +1013,35 @@ test("rapid-fire Cmd+Enter preserves order under a slow resolve (bug 6)", async 
     .toEqual(["alpha-cap", "beta-cap"]);
 });
 
-// Touch capture is a coarse-pointer surface (ADR 0030's presence seam), so drive it in
-// Chromium mobile emulation where `(pointer: coarse)` actually matches. The
+// Chromium and WebKit emulate touch with a coarse pointer. The
 // overlay's geometry is checked with synthetic visualViewport events; real
 // keyboard animation remains on the manual iPhone checklist.
 test.describe("quick-add on touch (coarse pointer)", () => {
   test.use({ hasTouch: true, isMobile: true });
+
+  async function tapIntoDraft(page: Page, trigger: Locator) {
+    // Eventual DOM focus alone cannot catch iOS's keyboard activation boundary.
+    await page.evaluate(() => {
+      delete document.body.dataset.quickAddFocusedInTap;
+      document.addEventListener(
+        "click",
+        () => {
+          document.body.dataset.quickAddFocusedInTap = String(
+            document.activeElement?.matches(
+              '[role="textbox"][aria-label="Quick add"]',
+            ) ?? false,
+          );
+        },
+        { once: true },
+      );
+    });
+    await trigger.tap();
+    await expect(page.locator("body")).toHaveAttribute(
+      "data-quick-add-focused-in-tap",
+      "true",
+    );
+    await expect(editor(page)).toBeFocused();
+  }
 
   test("More → Quick add focuses the draft synchronously without a floating button", async ({
     page,
@@ -640,29 +1065,14 @@ test.describe("quick-add on touch (coarse pointer)", () => {
         exact: true,
       });
       await expect(trigger).toBeVisible();
-      // Observe at the end of the same click dispatch, before promises or rAF.
-      // Eventual DOM focus alone cannot catch iOS's keyboard activation boundary.
-      await page.evaluate(() => {
-        document.addEventListener(
-          "click",
-          () => {
-            document.body.dataset.quickAddFocusedInTap = String(
-              document.activeElement?.matches(
-                '[role="textbox"][aria-label="Quick add"]',
-              ) ?? false,
-            );
-          },
-          { once: true },
-        );
-      });
-      await trigger.tap();
-      await expect(page.locator("body")).toHaveAttribute(
-        "data-quick-add-focused-in-tap",
-        "true",
-      );
-      await expect(editor(page)).toBeFocused();
+      await tapIntoDraft(page, trigger);
       await page.keyboard.type(`Thought at ${width}`);
       await expect(editor(page)).toHaveText(`Thought at ${width}`);
+      await destChip(page).tap();
+      await page.getByPlaceholder("Capture into…").fill("Bravo");
+      await tapIntoDraft(page, page.getByRole("option", { name: "Bravo" }));
+      await page.keyboard.type(" continued");
+      await expect(editor(page)).toHaveText(`Thought at ${width} continued`);
       await page.keyboard.press("Enter");
       await expect(dialog(page)).toBeHidden();
     }
@@ -690,7 +1100,7 @@ test.describe("quick-add on touch (coarse pointer)", () => {
       .poll(() =>
         dialog(page).evaluate((el) => el.getBoundingClientRect().bottom),
       )
-      .toBe(624); // 103 + 537 visible bottom, minus the existing 16px inset.
+      .toBe(632); // 103 + 537 visible bottom, minus the sheet's 8px inset.
 
     await page.evaluate(() => {
       const vv = window.visualViewport!;
@@ -704,6 +1114,76 @@ test.describe("quick-add on touch (coarse pointer)", () => {
       .poll(() =>
         dialog(page).evaluate((el) => el.getBoundingClientRect().bottom),
       )
-      .toBe(884);
+      .toBe(892);
+  });
+
+  test("save another keeps focus on a small screen and dismissal keeps the last note", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await load(page);
+    await page.getByRole("button", { name: /^More/ }).tap();
+    await page.getByRole("menuitem", { name: "Quick add", exact: true }).tap();
+    await expect(editor(page)).toBeFocused();
+    await page.evaluate(() => {
+      const vv = window.visualViewport!;
+      Object.defineProperty(vv, "height", { configurable: true, value: 260 });
+      vv.dispatchEvent(new Event("resize"));
+    });
+    const another = dialog(page).getByRole("button", {
+      name: "Save & add another",
+    });
+    const gate = await holdDailyClaims(page);
+    for (const note of ["Buy lemons", "Call Lou"]) {
+      await page.keyboard.type(note);
+      await expect(editor(page)).toHaveText(note);
+      await expect
+        .poll(() => another.evaluate((el) => el.getBoundingClientRect().bottom))
+        .toBeLessThanOrEqual(252);
+      await tapIntoDraft(page, another);
+      await expect(editor(page)).toHaveText("");
+    }
+    await page.keyboard.type("Pack lunch");
+    await expect(editor(page)).toHaveText("Pack lunch");
+    gate.release();
+    // With only the 8px gutter exposed, touch hit testing snaps to the
+    // handle. Retract the keyboard before tapping the backdrop.
+    await page.evaluate(() => {
+      const vv = window.visualViewport!;
+      Reflect.deleteProperty(vv, "height");
+      vv.dispatchEvent(new Event("resize"));
+    });
+    await expect
+      .poll(() => dialog(page).evaluate((el) => el.getBoundingClientRect().top))
+      .toBeGreaterThan(100);
+    await page.touchscreen.tap(160, 60);
+    await expect(dialog(page)).toBeHidden();
+    await todayButton(page).tap();
+    for (const note of ["Buy lemons", "Call Lou", "Pack lunch"])
+      await expect(rowWithText(page, note)).toHaveCount(1);
+  });
+
+  test("a rejected capture stays in Review text after Done", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await seedOutline(page, STANDARD_TREE, { failStructuralWrites: true });
+    await openSeededOutline(page, { anchorId: "alpha" });
+    const gate = await holdDailyClaims(page);
+    await page.getByRole("button", { name: /^More/ }).tap();
+    await page.getByRole("menuitem", { name: "Quick add", exact: true }).tap();
+    await page.keyboard.type("Reserve the campsite");
+    await gate.seen;
+    await dialog(page).getByRole("button", { name: "Done" }).tap();
+    await expect(dialog(page)).toBeHidden();
+    gate.release();
+    await expect(
+      page.getByRole("button", { name: "Review text" }),
+    ).toBeVisible();
+    await page.reload();
+    await page.getByRole("button", { name: "Review text" }).tap();
+    await expect(page.getByRole("dialog")).toContainText(
+      "Reserve the campsite",
+    );
   });
 });

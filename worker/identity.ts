@@ -7,7 +7,7 @@
  * `bun test` (worker/identity.test.ts). e2e can't reach them (the mock
  * intercepts `/api/auth`), so unit tests are the only coverage this
  * security-critical logic gets. Keep them pure; the request wiring stays in
- * worker/index.ts / worker/auth.ts. See docs/adr/0011-the-auth-gate.md.
+ * worker/index.ts / worker/auth.ts.
  */
 
 /** The env slice these gates read — all plain config strings, no bindings. */
@@ -54,6 +54,36 @@ export function resolveUserId(sessionUserId: string, env: IdentityEnv): string {
   if (env.OWNER_USER_ID && sessionUserId === env.OWNER_USER_ID)
     return OWNER_DO_ID;
   return sessionUserId;
+}
+
+export interface RecoveryEnv {
+  RECOVERY_MODE?: string;
+  NODE_HISTORY_USER_ID?: string;
+  LOCAL_TEXT_USER_ID?: string;
+}
+
+// This selects features, never the outline. During a pause, keep history and
+// account-bound cleanup available even on devices with outstanding edits.
+export function recoveryMode(env: RecoveryEnv, account: string | undefined) {
+  if (env.RECOVERY_MODE === "all") return "active";
+  if (env.RECOVERY_MODE === "paused") return "paused";
+  // Existing single-account deployments can upgrade before switching modes.
+  if (
+    env.RECOVERY_MODE !== undefined ||
+    !account ||
+    account !== env.NODE_HISTORY_USER_ID
+  )
+    return "off";
+  return account === env.LOCAL_TEXT_USER_ID ? "active" : "paused";
+}
+
+// Vite proxies between two loopback ports. Elsewhere only the exact pinned
+// HTTPS deployment may serve recovery, never a preview or forwarded host.
+export function isRecoveryOrigin(origin: string, pinned?: string): boolean {
+  if (!pinned) return false;
+  if (origin.startsWith("https://")) return origin === pinned;
+  const local = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
+  return local.test(origin) && local.test(pinned);
 }
 
 /** Split a comma-separated env list into trimmed, non-empty entries. */

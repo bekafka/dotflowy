@@ -4,7 +4,7 @@
  * Better Auth: the app's identity layer. Email + password self-serve signup,
  * sessions in D1. Better Auth's `user` table IS the global identity store and
  * `user.id` is the stable, permanent key the Worker routes each user's outline
- * Durable Object by (see resolveUserId in index.ts). See docs/adr/0011-the-auth-gate.md.
+ * Durable Object by (see resolveUserId in index.ts).
  *
  * Why a per-request factory and not a module singleton: the D1 binding only
  * exists inside `fetch(request, env)`, so auth MUST be constructed from `env`
@@ -29,7 +29,13 @@ import {
 } from "./account-deletion";
 import { revokeCaptureKeys } from "./capture-keys";
 import { sendEmail } from "./email";
-import { isSignupOpen, resolveUserId } from "./identity";
+import {
+  isRecoveryOrigin,
+  isSignupOpen,
+  recoveryMode,
+  resolveUserId,
+  type RecoveryEnv,
+} from "./identity";
 import { mcpProvider } from "./mcp-provider";
 import { recordWelcome } from "./membership";
 import { FOUNDING_SEAT_LIMIT, countFoundingSeats } from "./plan";
@@ -42,7 +48,7 @@ import { trialCheckoutParams } from "./pro-trial";
 import { sendWelcomeEmail, type WelcomeUser } from "./welcome-email";
 
 /** The slice of the Worker env Better Auth needs. */
-export interface AuthEnv {
+export interface AuthEnv extends RecoveryEnv {
   DB: D1Database;
   /** The `send_email` binding (worker/email.ts). Optional: absent in plain
    *  local dev, where sends fall back to console logging. */
@@ -56,7 +62,7 @@ export interface AuthEnv {
   /** Open-signup switch (#293) — semantics documented on IdentityEnv
    *  (worker/identity.ts), decided by the pure `isSignupOpen` gate. */
   SIGNUP_OPEN?: string;
-  /** Welcome email launch time (ADR 0096, worker/welcome-email.ts). */
+  /** Welcome email launch time (worker/welcome-email.ts). */
   WELCOME_EMAIL_SINCE?: string;
   /** Cloudflare Turnstile SECRET key (#293). When set, the captcha plugin is
    *  registered and enforces a Turnstile token on /sign-up/email +
@@ -81,14 +87,14 @@ export interface AuthEnv {
    *  (ticket #224) reaches the caller's DO through this to wipe their outline as
    *  part of the delete lifecycle — the same binding worker/index.ts routes
    *  /api/nodes through, resolved here from the authenticated session's user.id
-   *  (never a client-supplied id; the DO trust boundary, ADR 0014). */
+   *  (never a client-supplied id; the DO trust boundary). */
   USER_OUTLINE: DurableObjectNamespace<UserOutlineDO>;
   /** Retained storage namespace. Self-serve deletion wipes this
    *  alongside USER_OUTLINE — keyed by `user.id`, not resolveUserId. */
   SHARD: DurableObjectNamespace<ShardDO>;
   /** The owner's Better Auth `user.id`. When set, that one account routes to the
    *  constant 'default' DO (worker/index.ts resolveUserId); self-serve deletion
-   *  refuses it (docs/adr/0051). */
+   *  refuses it. */
   OWNER_USER_ID?: string;
 }
 
@@ -138,6 +144,13 @@ function verifyEmail(url: string) {
   };
 }
 
+const isSessionResponse = Schema.is(
+  Schema.Struct({
+    user: Schema.Struct({ id: Schema.String }),
+    session: Schema.Struct({ id: Schema.String }),
+  }),
+);
+
 export function createAuth(
   env: AuthEnv,
   requestOrigin?: string,
@@ -155,7 +168,7 @@ export function createAuth(
     );
   }
   const baseURL = env.BETTER_AUTH_URL ?? requestOrigin;
-  // One welcome per new verified account (ADR 0096), on ctx.waitUntil like
+  // One welcome per new verified account, on ctx.waitUntil like
   // the verification email. The welcome module gates and deduplicates.
   const welcome = async (user: WelcomeUser) => {
     if (!baseURL) return;
@@ -179,7 +192,7 @@ export function createAuth(
       // can't create a session until its email is confirmed. Existing alpha
       // accounts are grandfathered verified by migration 0008 so none is locked
       // out. Flipping this on ALSO makes implicit Google linking start working
-      // for verified accounts (see the accountLinking note below and ADR 0011).
+      // for verified accounts (see the accountLinking note below).
       requireEmailVerification: true,
       // The delivery function password reset was missing until #169. Better
       // Auth AWAITS this callback (no backgroundTasks handler configured), so
@@ -243,12 +256,30 @@ export function createAuth(
       user: {
         create: {
           after: async (user) => {
+            // Only account creation sets the default. A missing preference on
+            // an existing account means Home, even on its first Google login.
+            try {
+              const id = env.USER_OUTLINE.idFromName(
+                resolveUserId(user.id, env),
+              );
+              await env.USER_OUTLINE.get(id).upsertKv(
+                "account-prefs",
+                ["daily:start-on-today", "tips:enabled"].map((key) => ({
+                  key,
+                  value: { key, enabled: true },
+                })),
+              );
+            } catch (error) {
+              // The account already exists. Fall back to Home rather than
+              // failing signup or retrying over a later choice.
+              console.error("Could not initialize editor preferences", error);
+            }
             if (user.emailVerified) await welcome(user);
           },
         },
       },
     },
-    // Self-serve account deletion (ADR 0051) keeps password confirmation.
+    // Self-serve account deletion keeps password confirmation.
     // Google-only users can first set a password through the existing emailed
     // password-reset flow. No weaker confirmation for social accounts.
     user: {
@@ -279,13 +310,13 @@ export function createAuth(
           );
           await stub.wipe(doName);
           // Retained storage uses the original user.id namespace, not 'default'.
-          // A failure aborts deletion before identity rows vanish (ADR 0051).
+          // A failure aborts deletion before identity rows vanish.
           await env.SHARD.get(env.SHARD.idFromName(user.id)).wipe();
         },
         // afterDelete runs once the identity rows are gone. Better Auth's core
         // deletes user/session/account; the mcp OAuth rows and the email-keyed
-        // rows of the retired waitlist + invites tables are cleaned here. Best-effort AND non-fatal
-        // (ADR 0051): the account is already deleted, so a failure here must
+        // rows of the retired waitlist + invites tables are cleaned here. Best-effort AND non-fatal:
+        // the account is already deleted, so a failure here must
         // be logged (Workers Logs + Sentry pick up console.error), never
         // surfaced as an error on a deletion that already happened.
         afterDelete: async (user) => {
@@ -361,7 +392,7 @@ export function createAuth(
     //    human-verified.
     //  - CLOSED (anything else): every email signup is refused. Sign-in is
     //    untouched. This is the kill switch; there is no invite backdoor
-    //    (invite-only signup was retired, ADR 0011).
+    //    (invite-only signup was retired).
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
         if (ctx.path !== "/sign-up/email") return;
@@ -371,6 +402,18 @@ export function createAuth(
         });
       }),
       after: createAuthMiddleware(async (ctx) => {
+        // Attach the hint to the session that opens the editor, before any
+        // writes. Keep cleanup available while replay is paused. Never send
+        // the configured account ID or the internal, unfiltered session.
+        if (
+          ctx.path === "/get-session" &&
+          requestOrigin &&
+          isRecoveryOrigin(requestOrigin, env.BETTER_AUTH_URL) &&
+          isSessionResponse(ctx.context.returned) &&
+          recoveryMode(env, ctx.context.returned.user.id) !== "off"
+        ) {
+          return ctx.json({ ...ctx.context.returned, recovery: true });
+        }
         if (
           ctx.path === "/change-password" &&
           !(ctx.context.returned instanceof APIError)
@@ -396,8 +439,6 @@ export function createAuth(
     //
     // stripe-node v22 ships workerd export conditions, so `new Stripe(key)`
     // auto-selects the fetch HTTP client + SubtleCrypto webhook verification.
-    //
-    // OAuth provider and the compatibility boundary: ADR 0026.
     plugins: [
       // Cloudflare Turnstile (#293), registered ONLY when the secret is set —
       // the optional-secrets pattern (Google/Stripe): no key locally or on a

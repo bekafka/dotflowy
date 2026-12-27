@@ -5,6 +5,7 @@ import type { TreeIndex } from "./tree";
 
 import { isSyncReady, nodesCollection, nodesLoadError } from "./collection";
 import { appRuntime } from "./runtime";
+import { isNodeLocked } from "./tree";
 import { instanceIdForKey } from "./visible-order";
 import { AUTHORING_FIELDS, sameAuthoring } from "./wire-schema";
 
@@ -67,6 +68,7 @@ export function setHistoryLocationReader(reader: typeof readLocation): void {
  */
 
 interface Entry {
+  token: symbol;
   nodes: Node[];
   label: HistoryLabel;
   scope: string | null;
@@ -80,6 +82,37 @@ interface Entry {
 const undoStack: Entry[] = [];
 const redoStack: Entry[] = [];
 const MAX_ENTRIES = 100;
+
+/** Bind a transient Undo action to this capture without retaining its snapshot.
+ * A full restore must not revert anything besides the advertised text edit. */
+export function textUndoGuard(
+  id: string,
+  before: string,
+  after: string,
+  scope?: string,
+) {
+  const token = undoStack.at(-1)?.token;
+  return (index: TreeIndex) => {
+    const entry = undoStack.at(-1);
+    if (
+      !entry ||
+      entry.token !== token ||
+      entry.scope !== (scope ?? null) ||
+      index.byId.get(id)?.text !== after ||
+      isNodeLocked(index, id) ||
+      entry.nodes.length !== index.byId.size
+    )
+      return false;
+    return entry.nodes.every((node) => {
+      const live = index.byId.get(node.id);
+      if (!live || live.createdAt !== node.createdAt) return false;
+      return node.id === id
+        ? node.text === before && sameAuthoring({ ...node, text: after }, live)
+        : sameAuthoring(node, live);
+    });
+  };
+}
+
 const listeners = new Set<() => void>();
 let pendingCaptures = 0;
 const capturesDrained = Latch.makeUnsafe(true);
@@ -240,6 +273,7 @@ export function capture(
     return () => {};
   const location = options.location ?? readLocation?.(focusId) ?? null;
   const entry: Entry = {
+    token: Symbol(),
     nodes: snapshot(index),
     focusId: location?.rowKey ?? focusId,
     tag,
@@ -275,7 +309,7 @@ export function capture(
  * At or above this many collection writes a restore should stream through
  * `runStructuralSliced` (yielding slices + progress UI) instead of one
  * synchronous burst; it doubles as the per-slice write count. Matches the OPML
- * import / big-delete slice size (ADR 0037).
+ * import / big-delete slice size.
  */
 export const RESTORE_SLICE_OPS = 500;
 
@@ -369,7 +403,7 @@ function planRestore(
     slices,
     applied: () => applied,
     // Only focus if the focused node still exists in the restored state. The focus
-    // identity may be a row KEY (a path address inside a mirror, ADR 0022); gate on
+    // identity may be a row KEY (a path address inside a mirror); gate on
     // the node it points at (the key's last segment) but return the full key, so
     // focus lands back in the same instance the user was editing. For a mirror-free
     // row key === id, so this is identical to a bare-id check.
@@ -381,74 +415,53 @@ function planRestore(
   };
 }
 
-/**
- * Plan a restore of the most recent undo point. Before handing out the plan we
- * push the live state onto the redo stack (tagged with the currently-focused
- * node) so redo can return to it. Returns null if there was nothing to undo.
- */
+/** Save the live state on the opposite stack before planning the restore. */
+function moveHistory(
+  source: Entry[],
+  destination: Entry[],
+  index: TreeIndex,
+  focusId: string | null,
+  scope?: string,
+): RestorePlan | null {
+  if (scope !== undefined && source.at(-1)?.scope !== scope) return null;
+  const entry = source.pop();
+  if (!entry) return null;
+
+  const atEpoch = epoch;
+  destination.push({
+    token: Symbol(),
+    nodes: snapshot(index),
+    focusId,
+    tag: null,
+    label: entry.label,
+    scope: entry.scope,
+    location: readLocation?.(focusId) ?? null,
+  });
+  const overflow =
+    destination.length > MAX_ENTRIES ? destination.shift() : undefined;
+  notify();
+
+  return planRestore(index, entry, () => {
+    if (epoch !== atEpoch) return;
+    destination.pop();
+    if (overflow) destination.unshift(overflow);
+    source.push(entry);
+    notify();
+  });
+}
+
 export function undo(
   index: TreeIndex,
   focusId: string | null = null,
   scope?: string,
 ): RestorePlan | null {
-  if (scope !== undefined && undoStack.at(-1)?.scope !== scope) return null;
-  const entry = undoStack.pop();
-  if (!entry) return null;
-
-  const atEpoch = epoch;
-  redoStack.push({
-    nodes: snapshot(index),
-    focusId,
-    tag: null,
-    label: entry.label,
-    scope: entry.scope,
-    location: readLocation?.(focusId) ?? null,
-  });
-  const overflow =
-    redoStack.length > MAX_ENTRIES ? redoStack.shift() : undefined;
-  notify();
-
-  return planRestore(index, entry, () => {
-    if (epoch !== atEpoch) return;
-    redoStack.pop();
-    if (overflow) redoStack.unshift(overflow);
-    undoStack.push(entry);
-    notify();
-  });
+  return moveHistory(undoStack, redoStack, index, focusId, scope);
 }
 
-/**
- * Plan a re-apply of the most recently undone action. The mirror of `undo`:
- * push the current (pre-redo) state back onto the undo stack, then plan the
- * restore of the redo snapshot. Returns null if there was nothing to redo.
- */
 export function redo(
   index: TreeIndex,
   focusId: string | null = null,
   scope?: string,
 ): RestorePlan | null {
-  if (scope !== undefined && redoStack.at(-1)?.scope !== scope) return null;
-  const entry = redoStack.pop();
-  if (!entry) return null;
-
-  const atEpoch = epoch;
-  undoStack.push({
-    nodes: snapshot(index),
-    focusId,
-    tag: null,
-    label: entry.label,
-    scope: entry.scope,
-    location: readLocation?.(focusId) ?? null,
-  });
-  const overflow =
-    undoStack.length > MAX_ENTRIES ? undoStack.shift() : undefined;
-  notify();
-
-  return planRestore(index, entry, () => {
-    if (epoch !== atEpoch) return;
-    undoStack.pop();
-    if (overflow) undoStack.unshift(overflow);
-    redoStack.push(entry);
-    notify();
-  });
+  return moveHistory(redoStack, undoStack, index, focusId, scope);
 }

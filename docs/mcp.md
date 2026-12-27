@@ -11,8 +11,7 @@ Agents get read tools (`get_outline`, `list_sources`, `search_nodes`, `export_op
 tools (`add_node`, `add_subtree`, `update_node`, `delete_node`, `move_nodes`,
 `add_to_today`, `mirror_node`, `mirror_to_today`, `import_opml`); every outline write
 lands through the same atomic per-user Durable Object path as the editor, so
-open tabs see agent edits live. Design + rejected alternatives:
-[the agent-native MCP server](./adr/0026-agent-native-mcp-server.md).
+open tabs see agent edits live.
 
 `update_node` accepts `bookmarked: true` to pin a node and `false` to unpin it;
 omitting the field or passing `null` leaves the bookmark unchanged. Bookmarks
@@ -25,10 +24,18 @@ Tools that create nodes require `sourceApp`: the app the agent runs in, such as
 `Claude`, `ChatGPT`, or `Cursor`. Pick a listed app or give any name. The editor
 shows that app's logo. Mirrors show the original note's attribution and do not take a separate link.
 
-On `add_node`, `add_to_today`, `add_subtree` or `import_opml`, pass the exact `sourceUrl` of the original item. Supported links are direct Gmail threads (`https://mail.google.com/mail/u/0/#inbox/<thread>`, preserving the supplied account and folder) and, for Amp, the supplied `https://ampcode.com/threads/T-<uuid>` conversation. Never construct URLs from IDs, generate share links, change permissions or paste private links into the text. If Muse only has a Gmail message ID, use `sourceApp: "Muse", sourceService: "Gmail"` and omit the URL. A valid link implies its service.
+On `add_node`, `add_to_today`, `add_subtree` or `import_opml`, pass the original item's exact `sourceUrl`. Omit `sourceService` when linking. HTTPS links can come from any site, such as a GitHub issue or a document on your own domain. Dotflowy shows the destination host for general web links and preserves queries and fragments. Use a web link without embedded credentials.
+
+Native links require the app on the device. Dotflowy accepts only these navigation actions:
+
+- [Obsidian](https://help.obsidian.md/uri): `obsidian://open` with `vault` and an optional vault-relative `file`. Use **Copy Obsidian URL** to preserve encoded folders, headings and blocks.
+- [Slack](https://docs.slack.dev/interactivity/deep-linking/): `slack://channel`, `slack://user` or `slack://file` with `team` and `id`. For a specific message use its HTTPS permalink.
+
+Other actions, callbacks, absolute file paths and extra parameters are rejected.
+
+Gmail and Amp retain stricter checks: use a direct Gmail thread (`https://mail.google.com/mail/u/0/#inbox/<thread>`, preserving the supplied account and folder) or the current `https://ampcode.com/threads/T-<uuid>` conversation with `sourceApp: "Amp"`. Never construct URLs from IDs, generate share links, change permissions or paste private links into the text. If Muse only has a Gmail message ID, use `sourceApp: "Muse", sourceService: "Gmail"` and omit the URL.
 
 In `add_subtree`, omit both fields to inherit the nearest item in the request. Setting either replaces the entire item for that branch. Use `sourceUrl: null` alone to clear it. Existing parents contribute nothing. Invalid links or conflicting services reject the whole request. Receipts count linked and service-only notes without returning URLs.
-See [ADR 0081](./adr/0081-source-app-attribution.md).
 
 For terminal access, use the [Dotflowy CLI](../cli/README.md). Settings →
 Connections has setup actions for MCP apps and the CLI, plus unified API key
@@ -91,8 +98,7 @@ of a spoiler-bearing bullet can discard the hidden text, just as in remote MCP.
 Browser tools do not directly
 delete subtrees, import OPML, send feedback, disclose spoilers, unlock bullets,
 or manage billing, credentials, or accounts. Server tool writes sync to the tab;
-they are not grouped in the tab's editor undo history. See
-[the WebMCP decision](./adr/0098-webmcp-signed-in-site-tools.md).
+they are not grouped in the tab's editor undo history.
 
 ## Feedback
 
@@ -218,9 +224,24 @@ The [plugin](../chatgpt/plugin.json) uses OAuth. Ask to see a branch (`show_outl
 
 If the connected account lacks AI access, the ChatGPT views display [account help](https://dotflowy.com/ai-access/) without loading an editor or issuing a ticket. Other outline operations return a tool error. Reconnect through ChatGPT to change accounts.
 
-The frame opens the actual editor. **Your edits save immediately.** The editor syncs your whole outline, including spoilers, even when you start at one node. The model gets the text result, not the editor's sync stream. The app-only `refresh_embed` tool replaces an expired sign-in ticket. See [ADR 0101](./adr/0101-embedded-outline.md).
+The frame opens the actual editor. **Your edits save immediately.** The editor syncs your whole outline, including spoilers, even when you start at one node. The model gets the text result, not the editor's sync stream. The app-only `refresh_embed` tool replaces an expired sign-in ticket.
 
 To test the frame, run `bun run test:e2e:app e2e/mcp-widget.spec.ts --project=chromium`; it simulates the ChatGPT host on another site. For a live test, deploy a preview Worker and connect it through the [ChatGPT plugin testing flow](https://developers.openai.com/plugins/deploy/connect-chatgpt) with a copy of `chatgpt/mcp.json` that points at it. ChatGPT must load `/embed` from that preview, so a tunnel to `localhost` is not enough. Use a test account: show a branch, complete a task in the card, and check the same node in a separate Dotflowy tab. Check the ChatGPT iOS and Android apps as well as the web, since the frame depends on partitioned cookies.
+
+## Read a complete branch
+
+`get_outline` returns indented text with node IDs and `structuredContent: { text, nextCursor }`. Each page holds up to 500 nodes. Pass `nodeId` to select a branch and `maxDepth` to limit nesting (0 means just the selected root or top-level bullets). On partial pages the readable text also starts with a continuation notice. Repeat the same arguments with `cursor` set to `nextCursor` until it is null. Join the structured text pages with newlines to preserve indentation. If a cursor expires because the outline changed, discard partial results and restart.
+
+Beyond 32 levels, outline and compact search results use a `[depth N]` prefix instead of repeating spaces. Treat cursors as opaque and pass them back unchanged.
+
+`get_outline` and `search_nodes` reject unknown arguments with JSON-RPC `-32602`. Refresh cached tool schemas. Replace `depth` with `maxDepth`, remove `maxNodes`, and use `nodeId` for a subtree. Put task filters in the DQL query instead of passing `isTask` or `completed` as arguments.
+
+In the CLI, copy `structuredContent.nextCursor` from the first page into `--args` for the next page. Keep the same branch and depth.
+
+```sh
+dotflowy outline NODE_ID --json
+dotflowy outline NODE_ID --args '{"cursor":"NEXT_CURSOR"}' --json
+```
 
 ## Search with DQL
 
@@ -239,7 +260,7 @@ case-insensitive and uses flattened reading text. Tags are exact and
 case-sensitive, and do not inherit from parents. Unknown operators match literal
 text.
 
-Three text options narrow a term ([ADR 0102](./adr/0102-exact-text-search.md)):
+Three text options narrow a term:
 `word:cat` matches whole words only, so it skips "concatenate" (characters in
 scripts without spaces, such as Chinese, never extend a word); `case:API` matches
 exact case; and `/\d{4}-\d{2}/` is a case-insensitive JavaScript regular
@@ -252,12 +273,13 @@ text instead of failing.
 Plain words also match a link's domain: `github` finds `[Deploy notes](https://github.com/…)`
 even though the visible text never says github. `site:github.com` matches that
 domain and its subdomains, `site:github` matches any host with that label, and
-`-site:` excludes. URL paths are not searched ([ADR 0103](./adr/0103-search-link-domains.md)).
+`-site:` excludes. URL paths are not searched.
 
 Supported operators include `is:todo`, `is:bullet`, `is:paragraph`, `is:complete`,
 `is:mirror`, `is:agent`, `has:link`, `highlight:`, and `highlight:COLOR`.
 Colors are `red`, `orange`, `yellow`, `green`, `blue`, and `purple`.
-Date ranges, sorting expressions, and parentheses are not supported.
+DQL has no date-range, sorting or grouping syntax. Pass calendar dates as
+`startDate` and `endDate` arguments to `search_nodes`, outside the query string.
 
 Call `list_sources` with `{}` to discover the creators and capture sources in the
 outline. Each entry in `structuredContent.sources` has a `name` and a `query`
@@ -273,7 +295,18 @@ legacy client. `from:amp release` requires both on the same note. `is:agent`
 checks AI authorship separately. It includes Voicenotes summaries and excludes
 Sandbar, Apple Shortcut and Dotflowy CLI.
 
-`source:gmail` and `source:amp` match the original service. `from:muse source:gmail has:source-link` finds email notes saved by Muse with a direct link. Searches never return the private URL.
+`source:gmail` and `source:amp` match the original service. `source:web` finds other sites, including Slack HTTPS permalinks. `source:slack` and `source:obsidian` find native links. `has:source-link` finds linked notes across all services. Searches never return the private URL.
+
+For dates, pass both `startDate` and `endDate` instead of `nodeId`. The range includes both endpoints and selects existing Daily notes by calendar date, regardless of which folder owns the week. A day moved under another day keeps its own date and contents. A mirror of another Daily note appears where you placed the mirror, but its children stay with the source date. Search does not create missing days or filter by creation or completion time. Results start with the earliest date and each breadcrumb path starts with the date. Use `query: ""` in a date range for every day node and its contents, or add a filter:
+
+```json
+{
+  "query": "is:todo -is:complete",
+  "startDate": "2026-06-01",
+  "endDate": "2026-06-30",
+  "limit": 100
+}
+```
 
 Search covers the whole outline by default. Supply `nodeId` to include that node
 and its reachable descendants, including mirrored subtrees. Collapse and
@@ -281,35 +314,42 @@ hide-completed settings do not restrict agent search. Mirrors match source
 content, while `is:mirror` tests the instance. Each node ID appears once, with
 breadcrumbs from the first path encountered in outline order.
 
-Results contain readable `content` and
+For a recap, request `{"query":"","startDate":"2026-06-01","endDate":"2026-06-30","format":"compact"}`. Read `structuredContent.text` or the readable text, not both. Compact pages group matches by date, repeat the date when a page starts mid-day, and use indentation for depth. A filtered search omits unmatched parents. Use full results for breadcrumbs, node IDs or edits. Compact pages default to 500 matches (limit 1–500) and target 32 KiB of JSON-escaped text per page. An oversized note travels alone. Always check `nextCursor`, even on short pages.
+
+For totals alone, use `format: "count"` without a cursor or limit. `structuredContent.count` counts all matches in one call, including Daily roots for an empty date-range query. For example, `query: "is:todo -is:complete"` counts open tasks. Both compact and count leave `nodes` empty.
+
+Default (`full`) results contain readable `content` and
 `structuredContent: { nodes, nextCursor }`. Each node includes `id`, `text`,
 `kind`, `isTask`, `completed`, `mirrorOf`, and a `path` of ancestor text.
 Spoilers are redacted before all matching and in both result formats and
 breadcrumbs. Unlike the app's contextual filter rows, only matches are returned.
 
-Pages default to 25 matches; `limit` accepts 1 through 100. When `nextCursor` is
-not null, repeat the same query, scope, and limit with that value as `cursor`.
-A null cursor means the result is complete. If searchable data or the day used
+Full pages default to 25 matches; `limit` accepts 1 through 100. When `nextCursor` is
+not null, repeat the same arguments with that value as `cursor`.
+A null cursor means the result is complete. If searchable data in scope or the day used
 to evaluate date labels changes, the server rejects continuation and asks you
-to restart without the cursor. Edits confined to spoiler interiors do not
-invalidate continuation.
+to restart without the cursor. Both outline and search cursors ignore edits to
+unrelated branches and spoiler interiors. Changes to visible mirror sources or
+inherited locks can affect the selected branch even when made elsewhere.
 
 The [CLI](../cli/README.md) uses this same tool:
 
 ```sh
 dotflowy search 'is:todo -is:complete #dotflowy'
 dotflowy search 'is:todo -is:complete #dotflowy' --node NODE_ID --limit 100 --all --json
+dotflowy search 'is:todo -is:complete' --args '{"startDate":"2026-06-01","endDate":"2026-06-30"}' --limit 100 --all --json
+dotflowy search '' --args '{"startDate":"2026-06-01","endDate":"2026-06-30"}' --format compact --all
+dotflowy search 'is:todo -is:complete' --format count
 ```
 
-The first command returns one page. `--cursor` continues a page; `--all` starts
+The first command returns one page. `--cursor` continues a search; `--all` starts
 from the beginning and validates every page before printing a combined result.
 It fails without partial output if continuation fails.
-Design: [ADR 0063](./adr/0063-dql-search-parity.md).
 
 ## OPML over MCP
 
 The OPML pair speaks the Workflowy dialect through the same shared core as the
-app's own import/export ([ADR 0037](./adr/0037-opml-import-export.md)):
+app's own import/export:
 `import_opml` takes an OPML string (targeted like `add_subtree` — `parentId`,
 `date`, or the top level), lands it as one atomic batch with the caller's
 `sourceApp` stamp, and answers with a compact receipt (root ids, counts, the

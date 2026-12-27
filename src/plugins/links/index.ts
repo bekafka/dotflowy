@@ -1,6 +1,6 @@
-// Links plugin (ADR 0001). Rich links -- `[label](url)` -- as a token plugin.
+// Links plugin. Rich links -- `[label](url)` -- as a token plugin.
 // The one token that FOLDS: it shows raw markdown only when the caret is on it
-// (per-link reveal, ADR 0005), otherwise a clean <a>. Slice 1 ports the token
+// (per-link reveal), otherwise a clean <a>. Slice 1 ports the token
 // render (Seam A); the delegated open (Seam B) and paste (Seam I) follow.
 //
 // The pure link layer (parse/strip/encode) stays in src/data/links.ts; this is
@@ -19,8 +19,11 @@ import { getEditorFeatures } from "../../data/editor-features";
 import { refreshLinks, unfurlLinks } from "../../data/link-unfurl";
 import {
   bareHttpUrl,
+  decodeLinkLabel,
+  encodeLinkLabel,
   encodeUrlForMarkdown,
   isHttpUrl,
+  LINK_PARTS,
   LINK_PATTERN,
   safeLinkHref,
 } from "../../data/links";
@@ -31,52 +34,31 @@ import { isRevealed, resolveNodeId } from "../token-kit";
 import { definePlugin, type PluginContext } from "../types";
 import { LINK_FILTER_OPERATORS } from "./filter-operators";
 import {
+  openLinkActions,
   openLinkCreatePopover,
   openLinkEditPopover,
 } from "./link-edit-popover";
 import { offerNodePasteChoice } from "./node-paste-choice";
-import {
-  editButtonEl,
-  foldedLinkEl,
-  LINK_PARTS,
-  revealedLinkEl,
-} from "./render";
+import { foldedLinkEl, revealedLinkEl } from "./render";
 import { refreshNodeLinks, unfurlNodeLinks } from "./unfurl";
 
-// Resolve a click on an edit affordance to (nodeId, token, pencil rect) and
-// open the popover. A folded link's sibling pencil reads the full token off
-// the anchor's data-src; the revealed url chip reads its own data-src (the
-// bare url) plus the label from the sibling span (fresh -- every keystroke
-// re-decorates). The node id comes from the enclosing row's `data-node-id`;
-// the zoomed title has no row, so it falls back to the zoom root (which IS
-// the title's node).
+const anchorSelector = "a[data-link], a[data-plain-url]";
+const editTargets = `${anchorSelector}, .link-url-chip`;
+
+// The folded anchor carries the whole token; the revealed chip only the URL.
 function openEditFor(el: HTMLElement, ctx: PluginContext): void {
-  const wrapper = el.closest<HTMLElement>(".link-with-editor");
-  const anchor =
-    wrapper?.querySelector<HTMLElement>("a[data-link], a[data-plain-url]") ??
-    el.closest<HTMLElement>("a[data-link]");
-  let token: string;
-  const plainToken = el.getAttribute("data-link-token");
-  if (plainToken) {
-    token = plainToken;
-  } else if (anchor) {
-    token = anchor.getAttribute("data-src") ?? "";
-  } else {
-    const chip = el.closest<HTMLElement>(".link-url-chip");
-    if (!chip) return;
-    const reveal = chip.closest<HTMLElement>(".link-reveal");
-    const labelEl = reveal?.querySelector<HTMLElement>(".link-label");
-    const label = labelEl ? readSource(labelEl) : "";
-    token = `[${label}](${chip.getAttribute("data-src") ?? ""})`;
-  }
+  const reveal = el.closest<HTMLElement>(".link-reveal");
+  const label = reveal?.querySelector<HTMLElement>(".link-label");
+  const src = el.dataset.src ?? "";
+  const token = label ? `[${readSource(label)}](${src})` : src;
   const parts = LINK_PARTS.exec(token);
   if (!parts && !bareHttpUrl(token)) return;
   const nodeId = resolveNodeId(el);
   if (!nodeId) return;
   const textEl = el.closest<HTMLElement>(".node-text");
-  const tokenEl = wrapper ?? el.closest<HTMLElement>(".link-reveal") ?? anchor;
-  const parent = tokenEl?.parentNode;
-  if (!textEl || !tokenEl || !parent) return;
+  const tokenEl = reveal ?? el;
+  const parent = tokenEl.parentNode;
+  if (!textEl || !parent) return;
   const start = sourceOffsetUpTo(
     textEl,
     parent,
@@ -85,10 +67,9 @@ function openEditFor(el: HTMLElement, ctx: PluginContext): void {
   const source = readSource(textEl);
   const end = start + token.length;
   if (source.slice(start, end) !== token) return;
-  const buttons = textEl?.querySelectorAll<HTMLElement>(
-    ".link-edit-button, .link-url-chip",
+  const targetIndex = Array.from(textEl.querySelectorAll(editTargets)).indexOf(
+    el,
   );
-  const buttonIndex = buttons ? Array.from(buttons).indexOf(el) : -1;
   const rect = el.getBoundingClientRect();
   openLinkEditPopover(
     {
@@ -102,10 +83,9 @@ function openEditFor(el: HTMLElement, ctx: PluginContext): void {
       x: rect.left + rect.width / 2,
       y: rect.bottom + 6,
       restoreFocus: () => {
-        const button = textEl?.querySelectorAll<HTMLElement>(
-          ".link-edit-button, .link-url-chip",
-        )[buttonIndex];
-        (button ?? textEl)?.focus({ preventScroll: true });
+        const target =
+          textEl.querySelectorAll<HTMLElement>(editTargets)[targetIndex];
+        (target ?? textEl).focus({ preventScroll: true });
       },
     },
     ctx,
@@ -115,7 +95,7 @@ function openEditFor(el: HTMLElement, ctx: PluginContext): void {
 // If the clipboard HTML is "essentially a single anchor" -- exactly one
 // `<a href>` whose text is the whole payload -- return its text + http(s) href.
 // Anything richer (a paragraph, multiple links, a table) returns null and falls
-// back to plain text. Narrow on purpose (ADR 0005).
+// back to plain text. Narrow on purpose.
 function singleAnchor(html: string): { text: string; href: string } | null {
   if (!html) return null;
   const doc = new DOMParser().parseFromString(html, "text/html");
@@ -129,7 +109,7 @@ function singleAnchor(html: string): { text: string; href: string } | null {
   return { text, href };
 }
 
-// Seam C `/link` + the desktop toolbar's link button (ADR 0036): wrap the
+// Seam C `/link` + the desktop toolbar's link button: wrap the
 // current selection in a link and open the edit popover to fill the url. Reads
 // the focused contentEditable directly (the same seam wrap.ts uses); resolves a
 // mirror row to its source node so the write lands where the text lives. With no
@@ -186,17 +166,17 @@ export default definePlugin({
       folds: true,
       render: (tok, view) => {
         const parts = LINK_PARTS.exec(tok);
-        const label = parts?.[1] ?? "";
+        const source = parts?.[1] ?? "";
         const url = parts?.[2] ?? "";
-        return isRevealed(view)
-          ? revealedLinkEl(label, url, view)
-          : foldedLinkEl(
-              label,
-              url,
-              tok,
-              false,
-              view.renderInline(label, view.start + 1, true),
-            );
+        if (isRevealed(view)) return revealedLinkEl(source, url, view);
+        const label = decodeLinkLabel(source);
+        return foldedLinkEl(
+          label,
+          url,
+          tok,
+          false,
+          view.renderInline(label, view.start + 1, true),
+        );
       },
     },
     {
@@ -206,31 +186,23 @@ export default definePlugin({
       folds: true,
       render: (tok, view) => {
         const link = unfurlLinks(tok)[0];
-        if (!link || !bareHttpUrl(link.token))
+        if (!link || !bareHttpUrl(link.token) || isRevealed(view))
           return { tag: "span", children: [tok] };
-        if (!isRevealed(view)) {
-          // Plain URLs keep their literal label, without a title or favicon.
-          return {
-            tag: "span",
-            children: [
-              foldedLinkEl(link.token, link.url, link.token, true),
-              tok.slice(link.token.length),
-            ],
-          };
-        }
         return {
           tag: "span",
-          attrs: { class: "link-with-editor" },
-          children: [tok, editButtonEl(link.token)],
+          children: [
+            foldedLinkEl(link.token, link.url, link.token, true),
+            tok.slice(link.token.length),
+          ],
         };
       },
     },
   ],
 
   // Seam C: `/link` wraps the selection in a link and opens the edit popover.
-  // caretScoped -- it needs the live selection the overlay-based Cmd+K can't hold
-  // (ADR 0034), so it's a slash-palette + toolbar action, not a command-center
-  // row. The desktop selection toolbar (ADR 0036) runs this same command.
+  // caretScoped -- it needs the live selection the overlay-based Cmd+K can't hold,
+  // so it's a slash-palette + toolbar action, not a command-center
+  // row. The desktop selection toolbar runs this same command.
   commands: [
     {
       id: "link",
@@ -246,7 +218,7 @@ export default definePlugin({
   ],
 
   // Cmd+K keeps its command-center meaning at a collapsed caret. The global
-  // handler yields only for a single editable text selection (ADR 0034).
+  // handler yields only for a single editable text selection.
   keymap: [
     {
       id: "link",
@@ -257,14 +229,10 @@ export default definePlugin({
     },
   ],
 
-  // Seam B: the pencil beside a folded anchor or inside the revealed URL chip
-  // opens the editor. The destination anchor opens in a new tab. A
-  // folded link itself opens in a new tab; its mousedown blocks the editing
-  // caret (editing the label is done from its edges -- click beside it reveals
-  // the brackets; editing the url is the popover's job).
+  // Block caret placement so the folded link stays mounted under its menu.
   interactions: [
     {
-      selector: ".link-edit-button, .link-url-chip",
+      selector: ".link-url-chip",
       blockCaretOnMouseDown: true,
       onClick: (el, ctx, e) => {
         e.preventDefault();
@@ -273,25 +241,30 @@ export default definePlugin({
       },
     },
     {
-      selector: "a[data-link], a[data-plain-url]",
+      selector: anchorSelector,
       blockCaretOnMouseDown: true,
-      onClick: (el, _ctx, e) => {
+      onClick: (el, ctx, e) => {
         e.preventDefault();
         e.stopPropagation();
-        // SAFETY: the selector "a[data-link]" matched, so el is an anchor
-        const href = safeLinkHref((el as HTMLAnchorElement).href);
-        if (!href) return;
+        if (!(el instanceof HTMLAnchorElement)) return;
+        const href = safeLinkHref(el.href);
+        if (!href) return openEditFor(el, ctx);
         const textEl = el.closest<HTMLElement>(".node-text");
-        openUrlInFocusedTab(href, {
-          restoreFocus: () => textEl?.focus({ preventScroll: true }),
-        });
+        const visit = () =>
+          openUrlInFocusedTab(href, {
+            restoreFocus: () => textEl?.focus({ preventScroll: true }),
+          });
+        if (e.metaKey || e.ctrlKey) {
+          visit();
+          return;
+        }
+        openLinkActions(el, ctx, visit, () => openEditFor(el, ctx));
       },
     },
   ],
 
   // Seam I: the three link-aware paste cases layered over the core's plain-text
-  // baseline. URLs are percent-encoded so the simple parser never chokes (ADR
-  // 0017). Returns null to defer to core plain-text when none apply.
+  // baseline. URLs are percent-encoded so the simple parser never chokes. Returns null to defer to core plain-text when none apply.
   //
   // Pasting a link (no selection) appends a trailing space so the caret lands
   // PAST the link: it's no longer under the caret, so it folds to a clean <a>
@@ -304,7 +277,7 @@ export default definePlugin({
         ? nodeLinkTargetFromUrl(selUrl, window.location.origin, getTreeIndex())
         : null;
       if (targetId) return `[[${targetId}]] `;
-      // Already linked here: afterPaste refreshes that link instead (ADR 0016).
+      // Already linked here: afterPaste refreshes that link instead.
       if (!hasSelection && refreshLinks(source, plain, caret).length) return "";
       const preferences = getEditorFeatures();
       const choiceUrl =
@@ -315,11 +288,11 @@ export default definePlugin({
       if (choiceUrl) return choiceUrl;
       const anchor = hasSelection ? null : singleAnchor(html);
       if (hasSelection && selUrl)
-        return `[${selectedText}](${encodeUrlForMarkdown(selUrl)})`;
+        return `[${encodeLinkLabel(selectedText)}](${encodeUrlForMarkdown(selUrl)})`;
       if (anchor)
-        return `[${anchor.text}](${encodeUrlForMarkdown(anchor.href)}) `;
+        return `[${encodeLinkLabel(anchor.text)}](${encodeUrlForMarkdown(anchor.href)}) `;
       if (!hasSelection && selUrl)
-        return `[${selUrl}](${encodeUrlForMarkdown(selUrl)}) `;
+        return `[${encodeLinkLabel(selUrl)}](${encodeUrlForMarkdown(selUrl)}) `;
       return null;
     },
 
@@ -345,7 +318,7 @@ export default definePlugin({
     },
   },
 
-  // Query filter (ADR 0047 §4): `has:link` -- a markdown `[label](url)` run in
+  // Query filter: `has:link` -- a markdown `[label](url)` run in
   // the text. Reuses the pure `hasLink` (bails before any regex on `[`-free
   // text), so the predicate is O(1) on the overwhelming majority of nodes.
   filterOperators: LINK_FILTER_OPERATORS,

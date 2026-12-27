@@ -1,3 +1,4 @@
+import { formatForDisplay } from "@tanstack/react-hotkeys";
 import { toast } from "sonner";
 
 import {
@@ -22,12 +23,13 @@ import type { NodeActionBridge } from "./command-bridge";
 import type { CommandCenterAction } from "./command-center-types";
 import type { Node, TreeIndex } from "./tree";
 
-import { commandSpecs } from "../plugins/registry";
+import { commandSpecs, keymapSpecs } from "../plugins/registry";
 import {
   lockCommand,
   MOVE_TO_EDGE_COMMANDS,
   paragraphCommand,
   unlockCommand,
+  versionHistoryCommand,
 } from "./core-commands";
 import { isMirrorsEnabled } from "./flags";
 import { outlineToMarkdown } from "./markdown";
@@ -35,10 +37,28 @@ import { childrenOf } from "./tree";
 import { getViewRootId } from "./view-state";
 import { instanceIdForKey } from "./visible-order";
 
+const rowKeys = new Map([
+  ["move-up", "Mod+Shift+ArrowUp"],
+  ["move-down", "Mod+Shift+ArrowDown"],
+  ["collapse", "Mod+ArrowUp"],
+  ["expand", "Mod+ArrowDown"],
+  ["zoom", "Mod+."],
+]);
+
+export function commandKeys(id: string) {
+  // Link's Mod+K applies only to a text selection, never a slash caret.
+  if (id === "link") return undefined;
+  const binding =
+    rowKeys.get(id) ?? keymapSpecs.find((k) => k.id === id)?.hotkey;
+  return binding
+    ? formatForDisplay(binding, { separatorToken: " " }).split(" ")
+    : undefined;
+}
+
 export type { CommandCenterAction } from "./command-center-types";
 
 /**
- * Command center (ADR 0034): the ONE unified row descriptor the Cmd+K palette
+ * Command center: the ONE unified row descriptor the Cmd+K palette
  * renders, aggregated from the existing action models by thin adapters (bridge,
  * NOT a spine -- `CommandSpec` / `NodeCommands` / the More menu are untouched).
  *
@@ -53,7 +73,7 @@ export type { CommandCenterAction } from "./command-center-types";
  *   so the switcher just calls it.
  */
 /**
- * The ambient node target captured when Cmd+K opens (ADR 0034, #83). The
+ * The ambient node target captured when Cmd+K opens (#83). The
  * focused bullet wins; else the zoom root when zoomed; else none (home view).
  * `focusedNodeId` must be read in the capture-phase keydown BEFORE the dialog
  * steals focus. Multi-select ambient (`runMany`) is deferred in v1 -- the
@@ -84,7 +104,7 @@ export async function copyNodeLinks(ids: readonly string[]): Promise<void> {
   }
 }
 
-/** Copy the subtrees of `ids` as a Markdown bullet list (ADR 0017 serializer):
+/** Copy the subtrees of `ids` as a Markdown bullet list (serializer):
  *  the palette, the row's ⋯ menu, and the selection actions. */
 export async function copyAsMarkdown(
   index: TreeIndex,
@@ -107,9 +127,9 @@ export async function copyAsMarkdown(
  *
  * `onSetTask` is intentionally omitted -- the todos plugin's `CommandSpec` owns
  * "To-do"/"Bullet" (it has `available` gating), and surfacing the raw verb too
- * would double the row (ADR 0034 de-dup: plugin CommandSpec wins over the core
+ * would double the row (plugin CommandSpec wins over the core
  * verb). Actions that keep the node alive bake a `focusNode` into their `run`
- * so the caret returns to the bullet after the overlay closes (ADR 0033/0034);
+ * so the caret returns to the bullet after the overlay closes;
  * Delete / Zoom / the Move+Mirror dialogs deliberately don't.
  */
 function buildNodeVerbActions(
@@ -174,7 +194,7 @@ function buildNodeVerbActions(
       icon: ArrowUpIcon,
       scope: "node",
       keywords: ["move", "up", "reorder"],
-      hotkey: ["⌘", "⇧", "↑"],
+      hotkey: commandKeys("move-up"),
       run: () => {
         commands.onMoveUp(id);
         focusNode(id);
@@ -187,7 +207,7 @@ function buildNodeVerbActions(
       icon: ArrowDownIcon,
       scope: "node",
       keywords: ["move", "down", "reorder"],
-      hotkey: ["⌘", "⇧", "↓"],
+      hotkey: commandKeys("move-down"),
       run: () => {
         commands.onMoveDown(id);
         focusNode(id);
@@ -207,6 +227,7 @@ function buildNodeVerbActions(
     })),
     {
       id: "node:complete",
+      hotkey: commandKeys("toggle-completed-enter"),
       label: node.completed ? "Mark incomplete" : "Complete",
       description: node.completed
         ? "Clear this bullet's done state"
@@ -224,6 +245,7 @@ function buildNodeVerbActions(
   if (hasChildren) {
     actions.push({
       id: "node:collapse",
+      hotkey: commandKeys(node.collapsed ? "expand" : "collapse"),
       label: node.collapsed ? "Expand" : "Collapse",
       description: node.collapsed
         ? "Show this bullet's children"
@@ -262,6 +284,7 @@ function buildNodeVerbActions(
 
   actions.push({
     id: "node:zoom",
+    hotkey: commandKeys("zoom"),
     label: "Zoom in",
     description: "Make this bullet the temporary root",
     icon: MaximizeIcon,
@@ -285,11 +308,11 @@ function buildNodeVerbActions(
 
 /**
  * The `CommandSpec` adapter: whole-node commands that opt IN to the palette by
- * NOT being `caretScoped` (ADR 0034 -- emphasis wrap is excluded, it needs the
+ * NOT being `caretScoped` (emphasis wrap is excluded, it needs the
  * live caret the overlay steals). Gated by each spec's own `available(node)`.
  * `run` is bound to the target id + the live PluginContext.
  *
- * Plugin specs, then core's `/paragraph` (ADR 0045). Move/Mirror/Zoom are core
+ * Plugin specs, then core's `/paragraph`. Move/Mirror/Zoom are core
  * specs too, but they already appear above as node VERBS, so only the paragraph
  * spec crosses over -- no row is doubled.
  */
@@ -301,6 +324,7 @@ function buildCommandSpecActions(
   const { getCtx } = bridge;
   const out: CommandCenterAction[] = [];
   const specs: readonly CommandSpec[] = [
+    ...(versionHistoryCommand ? [versionHistoryCommand] : []),
     ...commandSpecs,
     paragraphCommand,
     lockCommand,

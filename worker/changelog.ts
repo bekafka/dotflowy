@@ -6,7 +6,7 @@
  * SQLite's 2 MB row cap (a ~17k-node import is ~4–7 MB of ops). So the DO
  * splits a committed batch into ≤ MAX_FRAME_OPS-op frames, EACH with its own
  * consecutive seq, all written inside the caller's single `transactionSync` —
- * atomicity is unchanged (ADR 0009/0014); only the changelog's row
+ * atomicity is unchanged; only the changelog's row
  * granularity changes.
  *
  * Op order is preserved across chunk boundaries: the planner slices the
@@ -25,7 +25,7 @@ import type { ChangeFrame, ChangeOp } from "../src/data/wire-schema";
  *  from `MAX_BATCH_NODES` (worker/mcp-tools.ts), which caps one MCP
  *  add_subtree *request* — this caps a committed batch's storage/broadcast
  *  granularity, whatever its source. */
-const MAX_FRAME_OPS = 500;
+export const MAX_FRAME_OPS = 500;
 
 /**
  * Whether a client cursor can replay retained changes without crossing a full

@@ -13,12 +13,40 @@ import {
   parseFilterQuery,
   updateQueryFilter,
   tokenizeQuery,
+  walkQueryNodes,
 } from "./filter-query";
 import { buildTreeIndex, createNode, type Node } from "./tree";
 import { rowKeyFor } from "./visible-order";
 
 const index = (nodes: Node[]) => buildTreeIndex(nodes);
 const never = () => false;
+
+test("ordered roots expand a shared mirror source once and keep the first path", () => {
+  const roots = ["earlier", "later"];
+  const tree = index([
+    createNode({ id: "project" }),
+    createNode({ id: "task", parentId: "project" }),
+    ...roots.flatMap((id) => [
+      createNode({ id }),
+      createNode({ id: `mirror-${id}`, parentId: id, mirrorOf: "project" }),
+    ]),
+  ]);
+  let visits = 0;
+  const rows = walkQueryNodes(tree, roots, {
+    deduplicate: true,
+    isHidden(node) {
+      if (node.id === "task") visits++;
+      return false;
+    },
+  });
+  const paths = Array.from(rows, ({ node, path }) => [
+    ...path.map((n) => n.id),
+    node.id,
+  ]);
+  expect(visits).toBe(1);
+  expect(paths).toContainEqual(["earlier", "mirror-earlier", "task"]);
+  expect(paths).toContainEqual(["later", "mirror-later"]);
+});
 
 test.each<[string, boolean]>([
   ["release checklist", false],
@@ -664,7 +692,7 @@ test.each<[string, string[]]>([
   );
 });
 
-// Link domains (ADR 0103). Near misses: a lookalike host, a domain only in a
+// Link domains. Near misses: a lookalike host, a domain only in a
 // visible label, and a host that merely contains the label as a substring.
 test.each<[string, string[]]>([
   // Plain words match a folded link's host as well as its visible label.
@@ -923,7 +951,7 @@ describe("buildQueryFilter", () => {
     );
   });
 
-  test("node-kind operators follow the ADR 0045 tie-break", () => {
+  test("node-kind operators follow the tie-break", () => {
     const tree = index([
       r,
       createNode({ id: "t", parentId: "r", text: "t", isTask: true }),
@@ -1104,7 +1132,7 @@ describe("buildQueryFilter", () => {
     );
   });
 
-  describe("ADR 0047 §8: a match reveals its subtree", () => {
+  describe("a match reveals its subtree", () => {
     // r -> c -> g(match) -> d -> e
     const g2 = createNode({ id: "g", parentId: "c", text: "#x" });
     const d = createNode({ id: "d", parentId: "g", text: "child" });

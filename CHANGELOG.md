@@ -1,5 +1,174 @@
 # dotflowy
 
+## 4.6.5
+
+### Patch Changes
+
+- 32fc7f7: Notes sent from Apple Shortcuts now show a stacked diamond icon instead of a phone.
+
+## 4.6.4
+
+### Patch Changes
+
+- 23f99bc: On phones, Quick add shows where your note will go and lets you save another without closing the keyboard.
+
+## 4.6.3
+
+### Patch Changes
+
+- f244ddf: Dragging bullets, moving them with the keyboard, and pasting or undoing groups of bullets are faster in large outlines.
+
+## 4.6.2
+
+### Patch Changes
+
+- 9ab9426: Moving several bullets at once is faster in large outlines.
+
+## 4.6.1
+
+### Patch Changes
+
+- 5b562dc: Editing or cutting a bullet’s text leaves its files and images in place. Use Remove in the attachment menu to take one off the bullet, or Undo to put it back.
+
+## 4.6.0
+
+### Minor Changes
+
+- a859d21: Attach files to a bullet or Quick add. Preview PDFs, rename downloads and recover removed files for 30 days in Settings → Data. Free includes 250 MB of storage with 10 MB per file. Pro and Founding include 5 GB with 25 MB per file.
+
+## 4.5.2
+
+### Patch Changes
+
+- a986fc4: Link titles keep square brackets whether you enter them or Dotflowy fetches them. Jira issue links use a public ticket title when available and keep their existing label when the page only says “Jira”.
+
+## 4.5.1
+
+### Patch Changes
+
+- 22e1af9: Fixed a sync delay that could make a new bullet look empty or move the cursor to the start after an indent.
+
+## 4.5.0
+
+### Minor Changes
+
+- 8e54fad: Open a mirror’s places list and choose Unsync beside one copy or Unsync all… for every copy. Each keeps its content in place. Nested mirrors stay linked.
+
+## 4.4.3
+
+### Patch Changes
+
+- d59f4b0: Click or tap a link in the outline to choose Open link or Edit link. Cmd-click or Ctrl-click still opens it directly.
+
+## 4.4.2
+
+### Patch Changes
+
+- f0705f4: Dotflowy keeps your place when you reconnect and saves the first letters you type into a new offline bullet in order. The installed app lets you know when your outline is available offline, with a shortcut to Settings. If an edit exists only in a locked tab, Dotflowy explains how to recover it without reloading.
+
+## 4.4.1
+
+### Patch Changes
+
+- 26f9e66: Installed apps now prepare your outline for offline use by default when you open them online. You can turn this off in Settings → Account. Brief connection checks no longer flash an Offline message when you reopen Dotflowy.
+
+## 4.4.0
+
+### Minor Changes
+
+- 3dc73dc: New JPEG and PNG uploads use less storage when your browser can shrink them by at least 20%. Downloads and ZIP exports include the saved version, so keep the original separately if you need it. Existing images stay unchanged.
+
+## 4.3.0
+
+### Minor Changes
+
+- d4fb7b0: Keep editing when your connection drops. Dotflowy saves pending edits in your browser and syncs them when you reconnect, without reloading the editor. To reopen your outline without internet, turn on **Open offline in this browser** in Settings → Account on a device you trust.
+
+  Open **Version history** from a plain bullet’s menu to compare and restore earlier text from the last 30 days. It’s free on every plan. On a phone, zoom in on the bullet and open **More**.
+
+## 4.2.1
+
+### Patch Changes
+
+- 11d7028: Images stay visible while you type. Expand or collapse an image smoothly in place, with less scrolling to keep it in view.
+
+## 4.2.0
+
+### Minor Changes
+
+- cce9981: Paste or drop images onto bullets, or choose Image from the bullet menu. Keep an image as a thumbnail or resize it inline. Quick add and search show previews. Retry failed uploads in place, undo removal, or recover removed images for 30 days in Settings → Data. Markdown ZIP exports include the originals.
+
+### Patch Changes
+
+- ae6f3d3: On phones, hold a bullet or the space just to its left until the label lifts, then drag. Small movements during the hold no longer indent the bullet, and letting go without dragging keeps your selection. Scribble mode also covers the lifted label.
+
+## 4.1.2
+
+### Patch Changes
+
+- 32b0d38: Find keeps letters in order when you start typing immediately after choosing a filter.
+- aa6f229: Pasted links wait until you leave the bullet to show their titles, so your text and cursor stay put while you type.
+- 91d831a: Pressing Escape after pasting a URL keeps the caret after the link, so Enter creates a bullet below it.
+
+## 4.1.1
+
+### Patch Changes
+
+- b92de51: The last slide stays on screen when you press Right, press Page Down, or swipe forward. Use Finish, Exit, or Escape to end the presentation.
+- 8a898a0: The floating Focus card now closes when your session expires so your note doesn’t stay visible on the sign-in screen.
+
+## 4.1.0
+
+### Minor Changes
+
+- de92680: Links to tasks now show a checkbox in the outline. Check it to complete or reopen the task, or click the label to open it.
+
+## 4.0.2
+
+### Patch Changes
+
+- 46b8fd9: Creating or editing a link now keeps both brackets in titles like `[DEMO-123] Fix login`.
+- 49a084b: Scribble mode now covers Chinese, Japanese, Korean, Cyrillic and other scripts, including in notes that mix languages.
+
+## 4.0.1
+
+### Patch Changes
+
+- 5351d1f: A short underline beneath the creator icon shows which notes link back to their source before you hover or tap.
+
+## 4.0.0
+
+### Major Changes
+
+- abcdb64: Agents can search Daily notes by calendar date and continue reading outlines past 500 bullets. `get_outline` and `search_nodes` now reject unsupported arguments instead of silently ignoring them. Refresh your tool list and use `maxDepth` for depth, `nodeId` for a branch, and DQL for task filters.
+
+  For recaps, `search_nodes` supports `format: "compact"` with up to 500 matches per page. Use `format: "count"` to get an exact total without downloading the notes.
+
+## 3.38.0
+
+### Minor Changes
+
+- cee84c6: Agents can now link notes back to HTTPS sources on any site, Obsidian vaults and notes, and Slack channels, direct messages and files. Open the source from the creator icon or find linked notes with `has:source-link`.
+
+## 3.37.1
+
+### Patch Changes
+
+- 9d5e69d: Changing your selection during a touch gesture now cancels the old gesture. Lifting your finger after Escape or Select All no longer moves a bullet or changes the selection again.
+
+## 3.37.0
+
+### Minor Changes
+
+- d53991a: Find shows up to three matching commands above your notes and recognizes typos in command names. Enter still opens the first matching note. Press ↑ to reach the commands.
+- 6b40fdd: Empty pages now invite you to write, and command menus show shortcuts. New accounts get occasional tips as they explore the outline. Turn tips on, off or reset them in Settings → Editor.
+
+## 3.36.0
+
+### Minor Changes
+
+- 880e32c: You can now open today’s note automatically when you launch Dotflowy. Turn on **Start on Today** in Settings → Plugins → Daily notes. It’s on by default for new accounts only.
+
 ## 3.35.0
 
 ### Minor Changes

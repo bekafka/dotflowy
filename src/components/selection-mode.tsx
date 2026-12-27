@@ -94,7 +94,7 @@ import { typingSuggestionsHeight } from "./typing-suggestions";
 import { Menu } from "./ui/menu";
 
 /**
- * Node multi-selection's runtime half (ADR 0018): the while-selected keyboard
+ * Node multi-selection's runtime half: the while-selected keyboard
  * (no caret is focused, so it's a window-level handler) and the actions menu.
  * The selection MODEL lives in `data/selection-state.ts`; this is the editor
  * side that needs DOM access -- the refs registry to land the caret on exit, and
@@ -148,11 +148,11 @@ function makeSelectionOps({
   };
 
   // Copy the selected roots' subtrees as a markdown bullet list (reuses the
-  // ADR 0017 serializer verbatim). Read-only, so the selection persists.
+  // serializer verbatim). Read-only, so the selection persists.
   const copy = () => void copyAsMarkdown(getTreeIndex(), getSelectionRootIds());
 
   // Delete every selected root (and its subtree) in ONE atomic batch
-  // (removeManyNodes inside runStructural -- ADR 0009), then focus the surviving
+  // (removeManyNodes inside runStructural), then focus the surviving
   // row above the block (else the row below, else the view root). Protected
   // nodes (the daily container) are skipped + shaken, mirroring the single-node
   // delete guard; if every selected node is protected, nothing is removed and
@@ -264,7 +264,7 @@ function makeSelectionOps({
   };
 
   // Mirror the whole run: the same picker in mirror mode creates a live mirror
-  // of each selected root under the destination (ADR 0022), as one batch. The
+  // of each selected root under the destination, as one batch. The
   // dialog owns the ids now, so leave selection mode (mirrors the Move action).
   const mirror = () => {
     const ids = getSelectionRootIds();
@@ -279,7 +279,7 @@ function makeSelectionOps({
   };
 
   // Tab: indent the whole run under the first root's previous sibling, as ONE
-  // atomic batch (ADR 0009). The selection PERSISTS (the moved run stays
+  // atomic batch. The selection PERSISTS (the moved run stays
   // selected) -- refreshSelection re-derives its new parent so the next Tab /
   // Shift+arrow reads accurate state. A no-op (run is already a first child)
   // discards the redundant undo point.
@@ -424,10 +424,12 @@ function makeSelectionOps({
 /**
  * Install the while-selected keyboard (only while a selection is active) and
  * expose the ops + the active flag. The window listeners read live selection
- * state, so the only effect dep is `active` (toggles the listeners) plus the
- * stable `ops`.
+ * state. Only `active` changes the listeners; ops and consumeClick are stable.
  */
-export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
+export function useSelectionMode(
+  { refs, pendingFocus }: SelectionModeArgs,
+  consumeClick: () => boolean,
+) {
   // refs is a stable useState Map and pendingFocus a stable ref -- so ops keeps
   // its identity and the listener effect below only re-subscribes when `active`
   // flips, never per render. (getCtx is only for the menu's plugin commands.)
@@ -519,7 +521,7 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
         ops.caretAbove();
         return;
       }
-      // Tab indents the whole run, Shift+Tab outdents it (ADR 0018) -- one atomic
+      // Tab indents the whole run, Shift+Tab outdents it -- one atomic
       // batch each; the selection persists so you can keep nudging. preventDefault
       // either way so focus can't tab out of the selection.
       if (e.key === "Tab") {
@@ -559,6 +561,9 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
     // the compatibility mousedown, focus, and click (no zoom, no caret). A
     // scroll or a multi-finger touch is left alone. The selection bar exits.
     let tap: { x: number; y: number } | null = null;
+    // A slide can change the selection itself. Only keep ownership while the
+    // live selection matches the last one this touch observed or produced.
+    let touchSelection: SelectionData | null = null;
     // Selection circles: a touch that starts on a row's circle owns the
     // gesture. A tap toggles that row. A slide from an empty circle selects the
     // run from it to the row under the finger. A slide from a filled circle
@@ -579,6 +584,7 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
       tap = e.touches.length === 1 && t ? { x: t.clientX, y: t.clientY } : null;
       const key = tap && t ? circleKeyAt(e.target, t.clientX) : null;
       const state = getSelectionState();
+      touchSelection = state;
       const filled =
         !!state && e.target instanceof Element
           ? !!e.target.closest("li[data-selected]")
@@ -600,6 +606,7 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
       if (circle && t) {
         if (e.cancelable) e.preventDefault();
         tap = null;
+        if (touchSelection !== getSelectionState()) return;
         const key = rowKeyAt(document.elementFromPoint(t.clientX, t.clientY));
         if (key && key !== circle.over) {
           circle.over = key;
@@ -622,6 +629,7 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
               : circle.key;
             selectSpan(base, key);
           }
+          touchSelection = getSelectionState();
         }
         return;
       }
@@ -630,17 +638,20 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
     };
     const onTouchEnd = (e: TouchEvent) => {
       const target = e.target instanceof Element ? e.target : null;
+      const selection = getSelectionState();
       if (circle) {
         const { key, emptied } = circle;
         circle = null;
         if (e.cancelable) e.preventDefault();
+        const tapped = tap;
+        tap = null;
+        if (touchSelection !== selection) return;
         // A slide that unselected every row ends selection on release, so the
         // listeners outlive the gesture.
         if (emptied) clearSelection();
-        if (!tap) return;
-        tap = null;
+        if (!tapped) return;
         if (target?.closest("li[data-selected]")) unselectRow(key);
-        else selectSpan(getSelectionState()?.anchorId ?? key, key);
+        else selectSpan(selection?.anchorId ?? key, key);
         return;
       }
       if (!tap || !e.cancelable || target?.closest("[data-selection-menu]"))
@@ -649,10 +660,11 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
       const key = target
         ?.closest("li.outline-node")
         ?.querySelector<HTMLElement>(".node-text")?.dataset.historyKey;
-      const anchor = getSelectionState()?.anchorId;
-      if (!key || !anchor) return;
+      if (!key || !selection) return;
       e.preventDefault();
-      selectSpan(anchor, key);
+      // Even a stationary pickup has claimed this bullet's tap.
+      if (target?.closest(".bullet") && consumeClick()) return;
+      if (touchSelection === selection) selectSpan(selection.anchorId, key);
     };
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("mousedown", onDown, true);
@@ -675,7 +687,7 @@ export function useSelectionMode({ refs, pendingFocus }: SelectionModeArgs) {
       window.removeEventListener("touchmove", onTouchMove, true);
       window.removeEventListener("touchend", onTouchEnd, true);
     };
-  }, [active, ops]);
+  }, [active, ops, consumeClick]);
 
   return { active, ops };
 }
@@ -688,7 +700,7 @@ function rootIndexOf(roots: readonly string[], key: string): number {
   return id ? roots.indexOf(id) : -1;
 }
 
-/** A slide from a filled circle (ADR 0099): unselect the stretch of `from`'s
+/** A slide from a filled circle: unselect the stretch of `from`'s
  *  run between the pressed row and the row under the finger, against the
  *  selection at press time. A finger past the run's end clears to that end.
  *  The selection stays one sibling run, so when the stretch is in the middle,
@@ -728,8 +740,8 @@ function unselectStretch(
   return true;
 }
 
-/** A swipe or circle tap on a selected row (ADR 0099): take the row out of
- *  the selection. The selection stays one sibling run (ADR 0018), so the run is cut
+/** A swipe or circle tap on a selected row: take the row out of
+ *  the selection. The selection stays one sibling run, so the run is cut
  *  at the row, keeping the part on the anchor's side; the last row clears it.
  *  A swipe on a row inside a selected subtree unselects its selected root.
  */
@@ -771,7 +783,7 @@ type SelItem = MenuListItem & { run: () => void; keep?: boolean };
  * The selection actions menu: auto-appears anchored to the **active (focus) edge**
  * of the selection -- the newest node a `Shift+arrow` just added -- and re-anchors
  * to it on every extension, so it tracks the node you're selecting instead of
- * sitting over the run's text (ADR 0018). Base UI positions it using floating-ui:
+ * sitting over the run's text. Base UI positions it using floating-ui:
  * its preferred side is the OUTER edge of the run
  * (below when the run grows down, above when it grows up, below for a lone single
  * node), with collision handling at viewport edges and updates on scroll/resize.
@@ -793,6 +805,7 @@ export function SelectionActionsMenu({
   const active = useIsSelectionActive();
   const rootIds = useSelectionRootIds();
   const firstItemRef = useRef<HTMLElement | null>(null);
+  const focusText = useRef<HTMLElement | null>(null);
   const [anchor, setAnchor] = useState<{
     element: HTMLElement;
     side: "bottom" | "top";
@@ -805,28 +818,30 @@ export function SelectionActionsMenu({
   // render where the compiler can memoize the imperative getter across changes.
   useLayoutEffect(() => {
     const focusId = getSelectionState()?.focusId;
-    if (!active || !focusId) {
-      setAnchor(null);
-      return;
+    if (
+      !focusText.current?.isConnected ||
+      focusText.current.dataset.historyKey !== focusId
+    ) {
+      focusText.current =
+        active && focusId
+          ? document.querySelector<HTMLElement>(
+              `[data-history-key="${CSS.escape(focusId)}"]`,
+            )
+          : null;
     }
-    const row = document
-      .querySelector(`[data-history-key="${CSS.escape(focusId)}"]`)
-      ?.closest(".outline-row");
-    if (row instanceof HTMLElement) {
-      // Keep the node you're selecting on screen -- selection extension never
-      // focuses a row, so nothing else scrolls it. floating-ui then keeps the
-      // MENU on screen relative to the row.
-      row.scrollIntoView({ block: "nearest" });
-      setAnchor({
-        element: row,
-        side:
-          instanceIdForKey(focusId) === rootIds[rootIds.length - 1]
-            ? "bottom"
-            : "top",
-      });
-    } else {
-      setAnchor(null);
-    }
+    const row = focusText.current?.closest<HTMLElement>(".outline-row");
+    row?.scrollIntoView({ block: "nearest" });
+    setAnchor(
+      row && focusId
+        ? {
+            element: row,
+            side:
+              instanceIdForKey(focusId) === rootIds[rootIds.length - 1]
+                ? "bottom"
+                : "top",
+          }
+        : null,
+    );
   }, [active, rootIds]);
 
   const items =
@@ -1031,7 +1046,7 @@ function buildItems(
       run: ops.move,
     },
   ];
-  // Mirror sits next to Move, but only when the feature flag is on (ADR 0022) --
+  // Mirror sits next to Move, but only when the feature flag is on --
   // a mirror-free build never offers it (matches the core `/mirror` slash gate).
   if (isMirrorsEnabled()) {
     core.push({
@@ -1085,7 +1100,7 @@ function buildItems(
     }),
   );
   // Commands that opted in via `runMany` -- the plugins' (To-do, Send to Today)
-  // plus core's `/paragraph` (ADR 0045) -- kept only when they apply to at least
+  // plus core's `/paragraph` -- kept only when they apply to at least
   // one selected node (To-do hides when all are already tasks).
   const pluginItems: SelItem[] = [
     ...selectionCommandSpecs,

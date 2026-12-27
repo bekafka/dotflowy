@@ -1,30 +1,16 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import {
+  FILTER_TREE,
   findInput,
   openSeededOutline,
   seedOutline,
-  type SeedNode,
 } from "./fixtures";
 
-// Registry-driven query autocomplete in Find, the one search box (ADR 0047 §7,
-// ADR 0089): a `key:` token shows that key's registered values and `#` shows
+// Registry-driven query autocomplete in Find, the one search box: a `key:` token shows that key's registered values and `#` shows
 // the tag corpus. Selection only inserts text into Find's input; Shift+Enter
 // applies the query to the outline. A bare word suggests nothing, so nodes and
 // commands stay on top.
-
-const TREE: SeedNode[] = [
-  {
-    id: "milk",
-    parentId: null,
-    prevSiblingId: null,
-    text: "Buy milk #work",
-    isTask: true,
-  },
-  { id: "mom", parentId: null, prevSiblingId: "milk", text: "Call mom" },
-  { id: "ship", parentId: null, prevSiblingId: "mom", text: "Ship it #work" },
-  { id: "home", parentId: null, prevSiblingId: "ship", text: "Tidy #home" },
-];
 
 const row = (page: Page, id: string) =>
   page.locator(`li[data-node-id="${id}"]`);
@@ -36,7 +22,10 @@ const option = (page: Page, name: string | RegExp) =>
   suggestions(page).getByRole("option", { name, exact: true });
 
 async function load(page: Page) {
-  await seedOutline(page, TREE);
+  await seedOutline(page, [
+    ...FILTER_TREE,
+    { id: "home", parentId: null, prevSiblingId: "ship", text: "Tidy #home" },
+  ]);
   await openSeededOutline(page, { anchorId: "milk" });
 }
 
@@ -128,6 +117,7 @@ test("Find prioritizes used sources and quotes custom app names", async ({
 test("Command K filters lead to app, service, type, link and domain searches", async ({
   page,
 }) => {
+  await page.clock.install();
   await seedOutline(
     page,
     [
@@ -178,8 +168,13 @@ test("Command K filters lead to app, service, type, link and domain searches", a
     .getByRole("group", { name: "Source link", exact: true })
     .getByRole("button", { name: "Yes" })
     .click();
+  // Type the first letter before the filter's next paint can move the caret.
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
   await button("Link domain").click();
-  await find.pressSequentially("example.com");
+  await find.pressSequentially("e");
+  await page.clock.runFor(16);
+  await page.clock.resume();
+  await find.pressSequentially("xample.com");
   await expect(find).toHaveValue(
     "Invoice from:muse source:gmail is:agent has:source-link site:example.com",
   );

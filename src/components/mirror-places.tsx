@@ -1,4 +1,5 @@
 import { useNavigate } from "@tanstack/react-router";
+import { Effect } from "effect";
 import {
   Fragment,
   useEffect,
@@ -6,31 +7,45 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { toast } from "sonner";
 
-import { ActionButton } from "@/components/ui/action-button";
-import { ChevronRightIcon, CopyPlusIcon } from "@/lib/icons";
+import { ChevronRightIcon, CopyPlusIcon, UnlinkIcon } from "@/lib/icons";
 
+import { waitForPendingWritesE } from "../data/api";
+import { getAppliedSeq, resyncNodes, waitForSeqE } from "../data/collection";
+import { capture } from "../data/history";
+import { PASTE_MAX_NODES } from "../data/markdown-import";
+import { unlinkMirrors } from "../data/mutations";
 import { flattenNodeText } from "../data/node-links";
+import { appRuntime } from "../data/runtime";
+import { notifySaveFailed } from "../data/save-failure";
+import { runStructuralTracked } from "../data/structural";
 import {
   buildTrail,
+  countSubtreeNodes,
+  isNodeLocked,
   trueSourceOf,
   type Node,
   type TreeIndex,
 } from "../data/tree";
+import { getTreeIndex } from "../data/tree-store";
 import { useTree } from "../data/useTree";
 import { requestFlashAfterNav } from "./flash-node";
 import { setMirrorPlacesOpener } from "./mirror-places-opener";
-import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from "./ui/dialog";
 
 /**
- * The "appears in N places" jump list (ADR 0022, slice 1d). Opened from a
+ * The "appears in N places" jump list. Opened from a
  * mirror-count badge ({@link MirrorBadge}), it lists every occurrence of a
  * mirrored node -- the SOURCE plus each mirror INSTANCE -- and jumps to the one
  * you pick.
@@ -44,7 +59,7 @@ import {
  * Self-contained and mounted once in `__root.tsx`, like the quick-switcher and
  * the move dialog; the badge reaches it via {@link openMirrorPlaces}. The data
  * view ({@link MirrorPlacesInner}, which calls `useTree`) is client-only so its
- * `useLiveQuery` can't hard-fail the `/` prerender (SPA mode, ADR 0004).
+ * `useLiveQuery` can't hard-fail the `/` prerender (SPA mode).
  */
 
 interface Place {
@@ -54,7 +69,7 @@ interface Place {
 }
 
 export function MirrorPlaces() {
-  const [sourceId, setSourceId] = useState<string | null>(null);
+  const [instanceId, setInstanceId] = useState<string | null>(null);
   const mounted = useSyncExternalStore(
     () => () => {},
     () => true,
@@ -62,7 +77,7 @@ export function MirrorPlaces() {
   );
 
   useEffect(() => {
-    setMirrorPlacesOpener((id) => setSourceId(id));
+    setMirrorPlacesOpener(setInstanceId);
     return () => {
       setMirrorPlacesOpener(null);
     };
@@ -71,15 +86,18 @@ export function MirrorPlaces() {
   if (!mounted) return null;
 
   return (
-    <MirrorPlacesInner sourceId={sourceId} onClose={() => setSourceId(null)} />
+    <MirrorPlacesInner
+      instanceId={instanceId}
+      onClose={() => setInstanceId(null)}
+    />
   );
 }
 
 function MirrorPlacesInner({
-  sourceId,
+  instanceId,
   onClose,
 }: {
-  sourceId: string | null;
+  instanceId: string | null;
   onClose: () => void;
 }) {
   const { index } = useTree();
@@ -87,8 +105,8 @@ function MirrorPlacesInner({
 
   // Normalize whatever id we were handed (a content id is already the source,
   // but a raw mirror id flattens to it) and read the live source node.
-  const source = sourceId
-    ? index.byId.get(trueSourceOf(index, sourceId))
+  const source = instanceId
+    ? index.byId.get(trueSourceOf(index, instanceId))
     : null;
 
   const places = useMemo<Place[]>(() => {
@@ -101,10 +119,70 @@ function MirrorPlacesInner({
     return list;
   }, [index, source]);
 
-  const open = source !== null;
+  const mirrors = places.slice(1);
+  const open = mirrors.length > 0;
+  const editable = source && !isNodeLocked(index, source.id);
   const title = source
     ? flattenNodeText(index, source.text).trim() || "Untitled"
     : "";
+
+  function unsync(ids: string[]) {
+    if (!source) return;
+    const sourceId = source.id;
+    const all = ids.length > 1;
+    onClose();
+    appRuntime.runFork(
+      Effect.gen(function* () {
+        // Drain edits first, then refuse a concurrent unlink rather than
+        // inserting two independent sets of children under the same row.
+        yield* waitForSeqE(yield* waitForPendingWritesE);
+        const current = getTreeIndex();
+        if (
+          all &&
+          current.mirrorsBySource.get(sourceId)?.length !== ids.length
+        ) {
+          toast.error(
+            "The list of mirrors changed. Open it again to review the new list.",
+          );
+          return;
+        }
+        // A small subtree repeated across many places can multiply into a
+        // much larger write. Bound it before allocating any copies.
+        if (
+          all &&
+          countSubtreeNodes(current, [sourceId]) * ids.length > PASTE_MAX_NODES
+        ) {
+          toast.error(
+            "Too many bullets to unsync at once. Unsync one mirror at a time.",
+          );
+          return;
+        }
+        const drop = capture(current, all ? instanceId : ids[0], null, {
+          label: "mirror",
+        });
+        const { result, persisted } = runStructuralTracked(
+          () => unlinkMirrors(current, ids, sourceId),
+          getAppliedSeq(),
+        );
+        if (!result) {
+          drop();
+          toast.error("The mirror changed or is locked. Nothing was unsynced.");
+          return;
+        }
+        persisted.then(
+          () =>
+            toast.success(
+              all ? `${ids.length} mirrors unsynced` : "Mirror unsynced",
+            ),
+          (error) => {
+            drop();
+            notifySaveFailed(error);
+            resyncNodes();
+          },
+        );
+      }),
+    );
+  }
 
   function goToPlace(place: Place) {
     onClose();
@@ -128,26 +206,123 @@ function MirrorPlacesInner({
           (truncate) text sets the track's min width and blows the dialog open
           past its max-w. sm:max-w-md (not max-w-md) keeps the base
           max-w-[calc(100%-2rem)] mobile guard out of tailwind-merge's way. */}
-      <DialogContent appearance="flush" className="gap-0 sm:max-w-md">
-        <DialogHeader appearance="list">
-          <DialogTitle className="flex items-center gap-1.5">
-            <CopyPlusIcon className="size-4 shrink-0 text-muted-foreground" />
-            Appears in {places.length} places
-          </DialogTitle>
-          <DialogDescription className="line-clamp-4">
+      <DialogContent
+        appearance="flush"
+        className="max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 data-nested-dialog-open:invisible sm:max-w-md"
+      >
+        <DialogHeader appearance="list" className="me-8 min-w-0">
+          <DialogTitle className="line-clamp-2 break-words">
             {title}
+          </DialogTitle>
+          <DialogDescription className="flex items-center gap-1.5">
+            <CopyPlusIcon className="size-4 shrink-0" />
+            Appears in {places.length} places
           </DialogDescription>
         </DialogHeader>
         <ul className="max-h-[60vh] min-w-0 scroll-fade overflow-y-auto overscroll-contain px-2 pb-2">
-          {places.map((place) => (
-            <PlaceRow
-              key={place.node.id}
-              place={place}
-              crumbs={crumbsFor(index, place.node.id)}
-              onSelect={() => goToPlace(place)}
-            />
-          ))}
+          {places.map((place) => {
+            const { node, isSource } = place;
+            const crumbs = crumbsFor(index, node.id);
+            const path = crumbs.join(" / ") || "Home";
+            const current = node.id === instanceId;
+            return (
+              <li
+                key={node.id}
+                className="flex min-h-14 items-center gap-2 ps-2"
+              >
+                <div className="min-w-0 flex-1 text-sm">
+                  <div className="truncate font-medium" title={path}>
+                    {crumbs.at(-1) ?? "Home"}
+                  </div>
+                  <div className="truncate text-muted-foreground">
+                    {isSource ? "Source" : current ? "This mirror" : "Mirror"}
+                    {crumbs.length > 1 &&
+                      ` · ${crumbs.slice(0, -1).join(" › ")}`}
+                  </div>
+                </div>
+                {editable && !isSource && (
+                  <Button
+                    variant="outline"
+                    className="pointer-coarse:touch-hitbox"
+                    aria-label={
+                      current
+                        ? "Unsync this mirror"
+                        : `Unsync mirror in ${path}`
+                    }
+                    onClick={() => unsync([node.id])}
+                  >
+                    Unsync
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  className="pointer-coarse:min-h-11"
+                  aria-label={`Go to ${isSource ? "source" : "mirror"} in ${path}`}
+                  onClick={() => goToPlace(place)}
+                >
+                  Go to{" "}
+                  <ChevronRightIcon
+                    data-icon="inline-end"
+                    className="text-muted-foreground"
+                  />
+                </Button>
+              </li>
+            );
+          })}
         </ul>
+        {editable && (
+          <div className="flex items-center justify-between gap-2 border-t p-3 ps-4">
+            <p className="text-sm text-muted-foreground">
+              Unsynced copies keep their content.
+            </p>
+            {mirrors.length > 1 && (
+              <UnsyncAll
+                key={JSON.stringify(mirrors.map((p) => p.node.id))}
+                count={mirrors.length}
+                onConfirm={() => unsync(mirrors.map((p) => p.node.id))}
+              />
+            )}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function UnsyncAll({
+  count,
+  onConfirm,
+}: {
+  count: number;
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog>
+      <DialogTrigger
+        render={<Button variant="ghost" className="pointer-coarse:min-h-11" />}
+      >
+        <UnlinkIcon data-icon="inline-start" /> Unsync all…
+      </DialogTrigger>
+      <DialogContent showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>Unsync {count} mirrors?</DialogTitle>
+          <DialogDescription>
+            Every copy stays in place, but edits will no longer sync between
+            them. Mirrors inside these copies stay linked.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <DialogClose
+            render={
+              <Button variant="outline" className="pointer-coarse:min-h-11" />
+            }
+          >
+            Cancel
+          </DialogClose>
+          <Button className="pointer-coarse:min-h-11" onClick={onConfirm}>
+            Unsync all
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
@@ -155,39 +330,11 @@ function MirrorPlacesInner({
 
 /** Ancestor texts top-down, excluding the node itself -- the disambiguating
  *  breadcrumb. Empty = the occurrence sits at the top level. Shared with the
- *  backlinks list (ADR 0032) -- same jump-list grammar. */
+ *  backlinks list -- same jump-list grammar. */
 export function crumbsFor(index: TreeIndex, id: string): string[] {
   return buildTrail(index, id)
     .slice(0, -1)
     .map((n) => flattenNodeText(index, n.text).trim() || "Untitled");
-}
-
-function PlaceRow({
-  place,
-  crumbs,
-  onSelect,
-}: {
-  place: Place;
-  crumbs: string[];
-  onSelect: () => void;
-}) {
-  return (
-    <li>
-      <ActionButton
-        onClick={onSelect}
-        className="grid w-full grid-cols-[auto_1fr_auto] items-center gap-2.5 rounded-md px-2 py-2 text-start outline-none hover:bg-accent focus-visible:bg-accent"
-      >
-        <Badge
-          variant={place.isSource ? "outline" : "secondary"}
-          className="w-16 justify-center"
-        >
-          {place.isSource ? "Source" : "Mirror"}
-        </Badge>
-        <Crumbs crumbs={crumbs} />
-        <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
-      </ActionButton>
-    </li>
-  );
 }
 
 /**
@@ -197,7 +344,7 @@ function PlaceRow({
  * The parent crumb is rigid (shrink-0, capped at 60% so a giant name can't
  * evict the trail entirely); ancestors shrink first, down to a min-w-6 sliver.
  * End-truncating the joined string would hide exactly the crumb that tells
- * the places apart. Shared with the backlinks list (ADR 0032).
+ * the places apart. Shared with the backlinks list.
  */
 export function Crumbs({ crumbs }: { crumbs: string[] }) {
   if (crumbs.length === 0) {

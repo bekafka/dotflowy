@@ -4,7 +4,7 @@ import { CopyPlusIcon } from "@/lib/icons";
 import { openMirrorPlaces } from "./mirror-places-opener";
 
 /**
- * The "appears in N places" chip (ADR 0022, slice 1d). Shown on a mirror's
+ * The "appears in N places" chip. Shown on a mirror's
  * SOURCE and on every INSTANCE / capped row -- they share the source's content
  * id, so the count is the same everywhere -- in both the list-row and the
  * zoomed-title paths. Clicking it opens the places list ({@link MirrorPlaces})
@@ -17,9 +17,11 @@ import { openMirrorPlaces } from "./mirror-places-opener";
  */
 export function MirrorBadge({
   sourceId,
+  instanceId = sourceId,
   count,
 }: {
   sourceId: string;
+  instanceId?: string;
   count: number;
 }) {
   const places = count + 1;
@@ -33,10 +35,9 @@ export function MirrorBadge({
       // caret in the contentEditable text next to it.
       onClick={(e) => {
         e.stopPropagation();
-        openMirrorPlaces(sourceId);
+        openMirrorPlaces(instanceId);
       }}
       onPointerDown={(e) => e.stopPropagation()}
-      tabIndex={-1}
     >
       <CopyPlusIcon size={11} aria-hidden="true" />
       {places}

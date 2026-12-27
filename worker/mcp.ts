@@ -8,12 +8,11 @@
  * server is STATELESS by design (the spec's no-session mode): every POST is
  * self-contained, `initialize` returns no `Mcp-Session-Id`, GET streams are
  * declined with 405. Outline state stays in the per-user DO; feedback stays in D1.
- * See docs/adr/0026-agent-native-mcp-server.md.
  *
  * The protocol surface is small on purpose: initialize / ping / tools / resources. Tool
  * input schemas are DERIVED from the registry's Effect Schemas
  * (`Schema.toJsonSchemaDocument`), so the contract `tools/list` publishes and
- * the validator `tools/call` enforces are the same value (ADR 0014's rule).
+ * the validator `tools/call` enforces are the same value.
  * JSON-RPC-level failures (parse, bad request, unknown method/tool, bad args)
  * map to typed error responses; tool-level refusals and store faults surface
  * as `isError` tool results carrying their real reason (the caller is the
@@ -51,7 +50,7 @@ const LATEST_PROTOCOL_VERSION = "2025-06-18";
 
 /** `version` is informational: MCP clients negotiate `protocolVersion` (the spec
  *  date, above) and never pin a server version. It still has to be TRUE — read
- *  from package.json, not typed here (ADR 0046). */
+ *  from package.json, not typed here. */
 const SERVER_INFO = {
   name: "dotflowy",
   title: "Dotflowy",
@@ -69,10 +68,10 @@ const SERVER_INFO = {
 
 const SERVER_INSTRUCTIONS =
   'Dotflowy is the user\'s personal outline (nested bullets; some are to-dos; daily notes live under a "Daily" container). ' +
-  "Read with get_outline / search_nodes — every line carries the node id the write tools need. " +
+  "Use get_outline or the default search_nodes format for the node IDs that writes need. " +
   "add_to_today and mirror_to_today are the fastest ways to put something on the user's daily note; " +
   'pass `timeZone` (e.g. "America/New_York") so an omitted `date` resolves to the user\'s own today. ' +
-  "Set `sourceApp` to the app you run in, not the model. When saving an original item, supply its exact private `sourceUrl` if known, otherwise just `sourceService` if known. Mirrors use the original note's source.";
+  "Set `sourceApp` to the app you run in, not the model. Supply the original item's exact `sourceUrl` if known: HTTPS from any site or a supported Obsidian or Slack navigation link. Without a link, use `sourceService` only for a listed service. Mirrors use the original note's source.";
 
 // JSON-RPC 2.0 error codes.
 const PARSE_ERROR = -32700;
@@ -221,13 +220,21 @@ type RpcResult =
     }
   | Record<string, never>;
 
-function publishedSchema(schema: Schema.Top): EffectJsonSchema.JsonSchema {
+const readOptions = (name: string) =>
+  name === "get_outline" || name === "search_nodes"
+    ? ({ onExcessProperty: "error", errors: "all" } as const)
+    : undefined;
+
+function publishedSchema(
+  schema: Schema.Top,
+  options?: ReturnType<typeof readOptions>,
+): EffectJsonSchema.JsonSchema {
   // Effect exports an empty Struct as "any non-null value". MCP requires an
   // object schema, and SDK clients such as Kody reject the whole tools/list
   // when one tool lacks it.
   // Check the encoded side: that is the shape arguments arrive in.
   const ast = SchemaAST.toEncoded(schema.ast);
-  const doc = Schema.toJsonSchemaDocument(schema);
+  const doc = Schema.toJsonSchemaDocument(schema, options);
   if (
     ast._tag === "Objects" &&
     !ast.propertySignatures.length &&
@@ -251,7 +258,7 @@ const describe = (tool: (typeof tools)[number]): ToolDescriptor => {
   const descriptor: ToolDescriptor = {
     name: tool.name,
     description: tool.description,
-    inputSchema: publishedSchema(tool.input),
+    inputSchema: publishedSchema(tool.input, readOptions(tool.name)),
     annotations: {
       title: tool.title,
       readOnlyHint: !tool.requires.includes("outline.write"),
@@ -368,15 +375,22 @@ function handleToolCall(
       }),
     );
 
+  const options = readOptions(tool.name);
   const decodeInput = Schema.decodeUnknownEffect(
     tool.input,
     ["submit_feedback", "list_my_feedback"].includes(tool.name) ||
       tool.requires.includes("admin.readFeedback")
       ? { onExcessProperty: "error" }
-      : undefined,
+      : options,
   );
   return decodeInput(call.arguments ?? {}).pipe(
-    Effect.mapError((issue) => rpcError(id, INVALID_PARAMS, issue.message)),
+    Effect.mapError((issue) =>
+      rpcError(
+        id,
+        INVALID_PARAMS,
+        options ? `${issue.message}\n${tool.description}` : issue.message,
+      ),
+    ),
     Effect.flatMap((input) =>
       tool.handle(input, store, afterTextWrite, context).pipe(
         Effect.flatMap((result) => {
@@ -551,10 +565,10 @@ function dispatch(
  * Total: every failure mode becomes a well-formed HTTP/JSON-RPC response, so
  * the caller (worker/index.ts) can treat this as infallible routing.
  *
- * Outline provenance comes from each node-creating tool's required `sourceApp` argument
- * (ADR 0081), not from the bearer token.
+ * Outline provenance comes from each node-creating tool's required `sourceApp` argument,
+ * not from the bearer token.
  *
- * `can` is the caller's permission checker (ADR 0100). Without `agent.use`
+ * `can` is the caller's permission checker. Without `agent.use`
  * (a free plan) outline tool calls get an upgrade error while the handshake,
  * discovery, trial information and separately authorized feedback stay open.
  * worker/index.ts builds it from the caller's plan, admin role, and scope.

@@ -218,13 +218,14 @@ regular expression; quote the query in your shell, as in
 Mirrors match source content; `is:mirror` tests the instance. Spoiler interiors
 cannot influence matching or appear in results.
 
-Search returns one page by default. Use `--node NODE_ID` to scope it, `--limit`
+For calendar recaps, use `dotflowy search '' --format compact --args '{"startDate":"2026-06-01","endDate":"2026-06-30"}' --all`. Compact pages return indented text without IDs, with up to 500 matches per page (fewer for long notes). For totals only, use `dotflowy search 'is:todo -is:complete' --format count` without a limit or cursor. In JSON, read `structuredContent.text` or `structuredContent.count` respectively instead of `nodes`.
+
+Default full search returns one page with IDs. Use `--node NODE_ID` to scope it, `--limit`
 (default 25, maximum 100) to choose the page size, and `--cursor` to request the
 next page. `--all` starts at the first page, so it cannot be combined with a
 cursor. It validates and buffers every page before writing output; failures never
 print partial results. Raw `call search_nodes` remains a single unchanged call.
-In `--json` mode, `--all` returns one MCP-shaped result containing all node
-records and a null `nextCursor`.
+In `--json` mode, `--all` returns one combined MCP-shaped result with a null `nextCursor`.
 
 For multiline text, use `add`, `today`, or `update` with `--text-file FILE|-`.
 OPML import accepts `--file FILE|-`. Only one input can consume stdin per command.
@@ -239,6 +240,10 @@ Commands that create nodes (`add`, `subtree`, `today`, `mirror`, `mirror-today`,
 `import-opml`) send `sourceApp: "Dotflowy CLI"`, which the app shows as a
 terminal icon. An agent driving the CLI should name its own app with
 `--source-app "Claude Code"`. Raw `call` requires `sourceApp` in its arguments.
+
+Use `--source-url "$ITEM_URL"` with the exact HTTPS link from any site, such as a GitHub issue or a Slack message. Omit `--source-service` when linking. Use a web URL without credentials. Search with `dotflowy search 'has:source-link'` across all sources or `source:web` for sites other than Gmail and Amp.
+
+Native links can open Obsidian vaults and notes (`obsidian://open` with `vault` and optional `file`) or Slack channels, direct messages and files (`slack://channel`, `slack://user`, `slack://file` with `team` and `id`). Quote the whole link so the shell preserves `&`. Search native links with `source:obsidian` or `source:slack`. Use the HTTPS permalink for an individual Slack message.
 
 For an Amp note, pass `--source-app Amp --source-url "$THREAD_URL"` only when
 Amp provides the exact `https://ampcode.com/threads/T-<uuid>` conversation URL.
@@ -280,9 +285,9 @@ In `subtree --input forest.json`, a child's `sourceUrl` or `sourceService` repla
 | 5         | Paid plan required                                     |
 | 130       | Interrupted                                            |
 
-The server currently caps outline reads at 500 nodes, search pages at 100 matches,
+The server currently caps outline pages at 500 nodes, full search pages at 100 matches, compact pages at 500 matches,
 subtree creation at 500 nodes, and OPML operations at 5,000 nodes. The CLI does
-not bypass these caps. Read smaller subtrees when an outline result is truncated.
+not bypass these caps. Continue outline reads with `outline --args '{"cursor":"NEXT_CURSOR"}'`, repeating the original scope and depth.
 
 ## Configuration
 

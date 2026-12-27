@@ -20,7 +20,12 @@ export async function startBackend() {
   );
   // Override local Vite env files so test browsers never report errors.
   execFileSync("bun", ["run", "build:cf"], {
-    env: { ...buildEnv, VITE_SENTRY_DSN: "", VITE_DOTFLOWY_SENTRY_DSN: "" },
+    env: {
+      ...buildEnv,
+      DOTFLOWY_OFFLINE_SHELL: "true",
+      VITE_SENTRY_DSN: "",
+      VITE_DOTFLOWY_SENTRY_DSN: "",
+    },
     stdio: "inherit",
   });
   const directory = await mkdtemp(join(tmpdir(), "dotflowy-worker-browser-"));
@@ -88,6 +93,7 @@ export async function startBackend() {
               },
               DB: { type: "d1", id: "worker-browser-db" },
               BACKUPS: { type: "r2", name: "worker-browser-backups" },
+              IMAGES: { type: "r2", name: "worker-browser-attachments" },
               CAPTURE_LIMIT: {
                 type: "rate-limit",
                 namespace: "1003",
@@ -112,6 +118,7 @@ export async function startBackend() {
                 type: "text",
                 value: "no-owner-in-this-fixture",
               },
+              RECOVERY_MODE: { type: "text", value: "all" },
               FIXTURE_KEY: { type: "text", value: key },
             },
             exports: {
@@ -170,7 +177,7 @@ export async function startBackend() {
       ),
       lockfileSha256: hash(await readFile("bun.lock")),
       recipe:
-        "bun run build:cf (allowlisted environment, no Sentry token); esbuild test entry delegates to worker/index.ts",
+        "DOTFLOWY_OFFLINE_SHELL=true bun run build:cf (allowlisted environment, no Sentry token); esbuild test entry delegates to worker/index.ts",
       workerBundleSha256: hash(await readFile(scriptPath)),
       assets,
       runtime: {

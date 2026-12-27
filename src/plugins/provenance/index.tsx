@@ -11,7 +11,7 @@
 // for the source mark and Find. `origin` never changes after
 // birth. Private conversation links sync separately from editable fields.
 //
-// Visual (ADR 0081): the source app's own logo just before the text, so a reader
+// Visual: the source app's own logo just before the text, so a reader
 // sees WHICH app wrote a node, not only that an agent did. Muted and the same
 // 20px slot for every app, so marked text aligns; OpenAI's and xAI's marks take
 // the text color their brand rules require. An unlisted app gets a bot, not the
@@ -62,6 +62,7 @@ function ProvenanceMark({
   const { origin } = node;
   if (!origin) return null;
   const service = source?.service;
+  const native = service === "Obsidian" || service === "Slack";
   const dual = service && service.toLowerCase() !== origin.toLowerCase();
   const creatorQuery = `from:${sourceValue(origin)}`;
   const findLabel = `Find all notes from ${origin}`;
@@ -90,21 +91,23 @@ function ProvenanceMark({
         openOnHover
         delay={350}
         closeDelay={150}
-        className="touch-hitbox flex cursor-pointer rounded-md focus-visible:ring-2 focus-visible:ring-ring"
+        className="touch-hitbox flex cursor-pointer rounded-md focus-visible:ring-2 focus-visible:ring-ring pointer-fine:before:min-h-6"
         ref={trigger}
         aria-label={
           source?.url || dual ? `${origin} source actions` : findLabel
         }
-        aria-description={label}
+        aria-description={
+          source?.url ? `${label} · Source link available` : label
+        }
         onClick={(event) => event.stopPropagation()}
       >
         <span
           role="img"
           className={cn([
-            "inline-flex shrink-0 items-center justify-center",
+            "relative inline-flex shrink-0 items-center justify-center",
             mark.fullTone ? "text-foreground" : "text-muted-foreground",
             // Row vertical alignment is the shared `.outline-row [data-origin]`
-            // rule (scales with reading size, ADR 0029); only fix the box size.
+            // rule (scales with reading size); only fix the box size.
             // A fixed-width slot keeps marked rows' text on one vertical line.
             // The title mark is sized in styles.css (`.zoomed-title [data-origin]`).
             placement === "row" && "h-4.5 w-5",
@@ -113,6 +116,12 @@ function ProvenanceMark({
           data-origin={node.origin}
         >
           <SourceAppGlyph mark={mark} placement={placement} />
+          {source?.url && (
+            <span
+              aria-hidden="true"
+              className="absolute -bottom-0.75 h-0.5 w-3 origin-bottom scale-y-75 rounded-full bg-muted-foreground"
+            />
+          )}
         </span>
       </PopoverTrigger>
       <PopoverContent
@@ -127,17 +136,21 @@ function ProvenanceMark({
           <a
             className={cn(
               buttonVariants({ variant: "ghost" }),
-              "min-h-9 justify-start rounded-xl pointer-coarse:min-h-11",
+              "h-auto min-h-9 max-w-full justify-start rounded-xl wrap-anywhere whitespace-normal pointer-coarse:min-h-11",
             )}
             href={source.url}
-            target="_blank"
+            target={native ? undefined : "_blank"}
             rel="noopener noreferrer"
             onClick={() => setOpen(false)}
           >
             <ExternalLinkIcon aria-hidden="true" />
-            {service === "Gmail"
-              ? "Open email in Gmail"
-              : "Open original conversation"}
+            {native
+              ? `Open in ${service}`
+              : service === "Gmail"
+                ? "Open email in Gmail"
+                : service === "Web"
+                  ? `Open ${new URL(source.url).host}`
+                  : "Open original conversation"}
           </a>
         )}
         {dual ? (

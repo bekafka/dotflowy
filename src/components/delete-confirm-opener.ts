@@ -1,3 +1,9 @@
+import { offlineShell } from "../data/offline-shell";
+import {
+  notifySaveFailed,
+  OfflineActionUnavailable,
+} from "../data/save-failure";
+
 /**
  * Big-subtree deletes ask first (the willy-nilly guard): any delete funnel
  * whose subtree count reaches this threshold routes through the confirm
@@ -7,6 +13,7 @@
 export const DELETE_CONFIRM_THRESHOLD = 30;
 
 export interface BigDeleteRequest {
+  onApplied?: () => void;
   /** The subtree roots to delete (a single bullet, or a selection run). */
   rootIds: string[];
   /** Pre-computed `countSubtreeNodes` total — what the dialog shows. */
@@ -29,5 +36,6 @@ export function setDeleteConfirmOpener(fn: typeof opener) {
  * `openOpmlImport` pattern.
  */
 export function openDeleteConfirm(req: BigDeleteRequest) {
+  if (offlineShell) return notifySaveFailed(new OfflineActionUnavailable());
   opener?.(req);
 }

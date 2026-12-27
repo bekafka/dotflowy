@@ -51,7 +51,7 @@ test("node URLs resolve only live, same-origin node routes", () => {
 test.each([
   [`[[${A}]]`, true],
   [`[[${FALLBACK}]]`, true],
-  // Hand-typed junk stays literal text (ADR 0032).
+  // Hand-typed junk stays literal text.
   ["[[not an id]]", false],
   ["[[]]", false],
   [`[${A}]`, false],
@@ -67,6 +67,9 @@ test("parseNodeLinks returns unique targets in first-occurrence order, ignoring 
     B,
   ]);
   expect(parseNodeLinks("[[not an id]]")).toEqual([]);
+  expect(parseNodeLinks(`[[${A}]](https://example.test) [[${B}]](`)).toEqual([
+    B,
+  ]);
   // Link-free text bails to one shared empty array.
   expect(parseNodeLinks("plain bullet")).toEqual([]);
   expect(parseNodeLinks("plain bullet")).toBe(parseNodeLinks("another"));
@@ -86,6 +89,12 @@ describe("flattenNodeText", () => {
       text: `kickoff for [[${A}]] tomorrow`,
     });
     const index = buildTreeIndex([target, referrer]);
+    expect(
+      flattenNodeText(
+        index,
+        `[[${A}]](https://example.test) [[2026-07-08]](url)`,
+      ),
+    ).toBe(`[${A}] [2026-07-08]`);
     expect(flattenNodeText(index, referrer.text)).toBe(
       "kickoff for Project Phoenix tomorrow",
     );

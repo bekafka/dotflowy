@@ -1,7 +1,7 @@
-// Node links (ADR 0032): the pure `[[nodeId]]` layer. A LINK is a pointer you
+// Node links: the pure `[[nodeId]]` layer. A LINK is a pointer you
 // travel through -- stored in the referring node's text as `[[<id>]]`, rendered
 // as the target's live text, click zooms. Never a window into content (that's a
-// MIRROR, ADR 0022). This module owns the token grammar + parsing + flattening;
+// MIRROR). This module owns the token grammar + parsing + flattening;
 // the experience lives in src/plugins/node-links/ (the src/data/tags.ts split:
 // core-known format, plugin-owned UX -- core chrome like the backlinks line may
 // depend on this file, never on the plugin).
@@ -9,6 +9,7 @@
 import type { TreeIndex } from "./tree";
 
 import { flattenInline } from "./inline-text";
+import { NOT_LINK_DESTINATION } from "./links";
 
 // The token matches ONLY id-shaped interiors (a UUID from crypto.randomUUID, or
 // tree.ts's `n_<t36>_<r36>` fallback). Deliberately strict: hand-typed junk like
@@ -48,10 +49,8 @@ export function nodeLinkTargetFromUrl(
 }
 
 /** Seam A regex fragment (no outer capture group -- the registry wraps it). */
-export const NODE_LINK_PATTERN = `\\[\\[${ID_SRC}\\]\\]`;
-
-// Internal, with the id captured. Fresh-flagged `g` for matchAll/replace.
-const NODE_LINK_REGEX = new RegExp(`\\[\\[(${ID_SRC})\\]\\]`, "g");
+export const NODE_LINK_PATTERN = String.raw`\[\[${ID_SRC}\]\]${NOT_LINK_DESTINATION}`;
+const NODE_LINK_REGEX = new RegExp(NODE_LINK_PATTERN, "g");
 
 /** The target id inside one matched token: `[[abc]]` -> `abc`. */
 export function linkTargetId(tok: string): string {
@@ -69,7 +68,7 @@ export function parseNodeLinks(text: string): string[] {
   if (!text.includes("[[")) return EMPTY;
   let out: string[] | null = null;
   for (const m of text.matchAll(NODE_LINK_REGEX)) {
-    const id = m[1]!;
+    const id = linkTargetId(m[0]);
     if (!out) out = [id];
     else if (!out.includes(id)) out.push(id);
   }
@@ -91,13 +90,13 @@ export function linkedNodeLabel(text: string): string {
  * Flatten `text` to its plain reading form INCLUDING node links -- each
  * `[[id]]` becomes the target's label (or "missing link" when the target is
  * gone), then the usual {@link flattenInline}. The index-aware step of the
- * flatten chain (ADR 0032): search corpora, picker titles, and breadcrumbs use
+ * flatten chain: search corpora, picker titles, and breadcrumbs use
  * this so a linked node reads as its text, never as a raw `[[uuid]]`.
  */
 export function flattenNodeText(index: TreeIndex, text: string): string {
   if (!text.includes("[[")) return flattenInline(text);
-  const resolved = text.replace(NODE_LINK_REGEX, (_tok, id: string) => {
-    const target = index.byId.get(id);
+  const resolved = text.replace(NODE_LINK_REGEX, (token) => {
+    const target = index.byId.get(linkTargetId(token));
     return target ? linkedNodeLabel(target.text) : "missing link";
   });
   return flattenInline(resolved);

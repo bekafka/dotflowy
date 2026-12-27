@@ -4,7 +4,7 @@ import { Schema } from "effect";
 import { useCallback, useSyncExternalStore } from "react";
 
 import { hasWindow } from "../env";
-import { kvDelete, kvFetch, kvPut, toKvKeys, toKvRows } from "./kv-api";
+import { kvFetch, kvMutations } from "./kv-api";
 import { queryClient } from "./query-client";
 import { normalizeTag } from "./tags";
 
@@ -12,9 +12,9 @@ import { normalizeTag } from "./tags";
  * Custom tag colors. A tag's color is **chosen**, not derived -- by default a
  * tag is a neutral outlined chip (`border-border`), and picking a color fills
  * it. The choice is keyed by the *normalized* tag name, so it applies to every
- * instance of that tag everywhere. See docs/adr/0007-custom-tag-colors.md.
+ * instance of that tag everywhere.
  *
- * Backed by D1 through the generic /api/kv side-collection store (ADR 0008),
+ * Backed by D1 through the generic /api/kv side-collection store,
  * sibling to nodesCollection -- a custom color is shared meaning, not
  * view-state, so it syncs across devices. Empty by default; absence of a row
  * means "no color" (the neutral default).
@@ -76,19 +76,7 @@ const tagColorsCollection = createCollection(
     queryFn: () => kvFetch(KV, tagColorSchema),
     getKey: (row: TagColorRow) => row.tag,
     schema: Schema.toStandardSchemaV1(tagColorSchema),
-    // Insert and update both upsert the whole row (tiny key->value items).
-    onInsert: async ({ transaction }) => {
-      await kvPut(KV, toKvRows(transaction));
-      return { refetch: false };
-    },
-    onUpdate: async ({ transaction }) => {
-      await kvPut(KV, toKvRows(transaction));
-      return { refetch: false };
-    },
-    onDelete: async ({ transaction }) => {
-      await kvDelete(KV, toKvKeys(transaction));
-      return { refetch: false };
-    },
+    ...kvMutations(KV),
   }),
 );
 
@@ -132,7 +120,7 @@ export function tagColorsCss(rows: TagColorRow[]): string {
 }
 
 // --- Reactive read (mirrors tree-store: subscribeChanges + useSyncExternalStore,
-// not useLiveQuery, which hard-fails the `/` prerender -- ADR 0004). ---
+// not useLiveQuery, which hard-fails the `/` prerender). ---
 
 const EMPTY: TagColorRow[] = [];
 let rows: TagColorRow[] = EMPTY;

@@ -1,4 +1,4 @@
-// The `?q=` query-filter grammar (ADR 0047). A pure, dependency-free parse
+// The `?q=` query-filter grammar. A pure, dependency-free parse
 // engine: the core owns STRUCTURE (spaces = AND, `-` = NOT, uppercase `OR`,
 // `"quotes"`, the `key:value` shape, `#tag`), plugins own MEANING (each operator
 // is a predicate a plugin registers via the `filterOperators` seam). This module
@@ -7,7 +7,7 @@
 // (`flattenInline` for free-text matching, `parseTags` for the `#tag` predicate).
 //
 // The grammar is public once users share `?q=` URLs, so every syntax decision
-// here is one-way (ADR 0047 §5) -- `OR` and quoting ship day one rather than
+// here is one-way -- `OR` and quoting ship day one rather than
 // being retrofitted.
 
 import type { Node, TreeIndex } from "./tree";
@@ -22,7 +22,7 @@ import { rowKeyFor } from "./visible-order";
 // --- Operators (the plugin seam's data shape) -------------------------------
 //
 // A FilterOperator owns a `key` plus the `values` it claims under that key --
-// each a `key:value` PAIR (ADR 0047 §4 decision (a): per-value registration, so
+// each a `key:value` PAIR (per-value registration, so
 // meaning stays with its owner). Registering per-pair is why `is` can be a
 // multi-owner key: core owns `is:todo|bullet|paragraph|mirror`, todos owns
 // `is:complete`, provenance owns `is:agent` -- three plugins, no collision,
@@ -53,13 +53,13 @@ export interface FilterOperator {
   bare?: boolean;
   /** Own unlisted values too, e.g. legacy client names under `from:`. */
   anyValue?: boolean;
-  /** Paint each value with its color swatch in autocomplete (ADR 0047 §7): a dot
+  /** Paint each value with its color swatch in autocomplete: a dot
    *  filled with `var(--tag-<value>)`. Set only by `highlight:` today, whose
    *  values (`red`, `blue`, ...) ARE the shared `--tag-*` palette names. A pure
    *  render HINT -- the component reads it, this module stays DOM-free. */
   swatch?: boolean;
   /** One-line description for the autocomplete cheat sheet. Registered so a new
-   *  operator shows up in suggestions for free (ADR 0047 §7). */
+   *  operator shows up in suggestions for free. */
   description: string;
   /**
    * True iff `node` matches this operator at `value` (null = the bare form). The
@@ -80,7 +80,7 @@ function pairKey(key: string, value: string | null): string {
 
 /**
  * Fold every registered operator into one (key, value) -> operator map, throwing
- * on a duplicate claim -- the load-time guard the keymap seam models (ADR 0001).
+ * on a duplicate claim -- the load-time guard the keymap seam models.
  * Two operators may share a KEY (that is the whole point of the seam), but never
  * the same (key, value) PAIR. A static `values` array expands to one entry per
  * value; `bare` adds the (key, null) entry; a function-form `values` claims no
@@ -121,12 +121,12 @@ function resolveOperator(operators: FilterOperatorMap, term: OperatorTerm) {
 
 // --- The parsed query AST ---------------------------------------------------
 //
-// AND-list of OR-groups (ADR 0047 §5): a node matches iff EVERY group has SOME
+// AND-list of OR-groups: a node matches iff EVERY group has SOME
 // matching term. `some` within a group absorbs `OR`; `every` across groups is
 // the space-separated AND. Negation rides on the term.
 
 /** A free-text or quoted-phrase term: case-insensitive substring over
- *  `flattenInline(node.text)` or over a link's domain (ADR 0103). */
+ *  `flattenInline(node.text)` or over a link's domain. */
 interface TextTerm {
   type: "text";
   value: string;
@@ -501,7 +501,7 @@ function termMatches(
 }
 
 /** True iff a content-resolved node satisfies every group. Callers redact the
- * index before resolving agent-facing content (ADR 0063). */
+ * index before resolving agent-facing content. */
 export function nodeMatches(
   query: FilterQuery,
   node: Node,
@@ -534,30 +534,40 @@ function queryNode(index: TreeIndex, node: Node, mirrorsEnabled = true): Node {
 /** Preorder over the reachable view, with mirror-cycle capping and no recursion.
  * `path` and `ancestorKeys` exclude the current row and are borrowed until the
  * next iteration. Keys follow the renderer's crossed-mirror convention.
+ * A list of roots starts one walk including each root in the supplied order.
  * Search deduplicates both node emissions and source expansion; the app walks
  * every instance path so all contextual ancestors remain visible. */
 export function* walkQueryNodes(
   index: TreeIndex,
-  rootId: string | null,
+  rootId: string | null | string[],
   options: {
     includeRoot?: boolean;
     mirrorsEnabled?: boolean;
-    isHidden?: (node: Node) => boolean;
+    isHidden?: (node: Node, depth: number) => boolean;
+    isLeaf?: (node: Node) => boolean;
     deduplicate?: boolean;
+    maxDepth?: number;
   } = {},
 ): Generator<{
   node: Node;
+  capped: boolean;
   path: readonly Node[];
   key: string;
   ancestorKeys: readonly string[];
 }> {
   const mirrorsEnabled = options.mirrorsEnabled ?? true;
-  const root = rootId === null ? undefined : index.byId.get(rootId);
-  if (rootId !== null && !root) return;
+  const singleRoot = rootId !== null && !Array.isArray(rootId);
+  const root = singleRoot ? index.byId.get(rootId) : undefined;
+  if (singleRoot && !root) return;
   const rootContentId =
-    root && mirrorsEnabled ? trueSourceOf(index, root.id) : rootId;
-  const roots =
-    root && options.includeRoot ? [root] : childrenOf(index, rootContentId);
+    root && mirrorsEnabled ? trueSourceOf(index, root.id) : (root?.id ?? null);
+  const roots = Array.isArray(rootId)
+    ? rootId
+        .map((id) => index.byId.get(id))
+        .filter((node) => node !== undefined)
+    : root && options.includeRoot
+      ? [root]
+      : childrenOf(index, rootContentId);
   const rootPrefix =
     root && !options.includeRoot && rootContentId !== root.id ? root.id : null;
   const stack: Array<{ node: Node; prefix: string | null } | { exit: string }> =
@@ -581,16 +591,22 @@ export function* walkQueryNodes(
       continue;
     }
     const node = queryNode(index, step.node, mirrorsEnabled);
-    if (options.isHidden?.(node)) continue;
+    if (options.isHidden?.(node, path.length)) continue;
     const contentId = mirrorsEnabled ? trueSourceOf(index, node.id) : node.id;
+    const capped = expanded.has(contentId);
     const key = rowKeyFor(step.prefix, node.id);
     if (!options.deduplicate || !emitted.has(node.id)) {
-      emitted.add(node.id);
-      yield { node, path, key, ancestorKeys };
+      if (options.deduplicate) emitted.add(node.id);
+      yield { node, path, key, ancestorKeys, capped };
     }
-    if (expanded.has(contentId)) continue;
+    if (
+      capped ||
+      options.isLeaf?.(node) ||
+      (options.maxDepth !== undefined && path.length >= options.maxDepth)
+    )
+      continue;
     if (options.deduplicate && searchedSources.has(contentId)) continue;
-    searchedSources.add(contentId);
+    if (options.deduplicate) searchedSources.add(contentId);
     path.push(node);
     ancestorKeys.push(key);
     expanded.add(contentId);
@@ -609,7 +625,7 @@ export function* walkQueryNodes(
  * The visible set for a `?q=` filter, computed at render time from the tree --
  * never mutating a node (in particular `collapsed` is untouched, so clearing the
  * filter restores the exact prior view). Generalizes the old `buildTagFilter`
- * walk (ADR 0015) to the full grammar, with ADR 0047 §8's ONE semantic change:
+ * walk to the full grammar, with one semantic change:
  *
  * - **Matches + their ancestors** land in `visibleIds`; the match itself in
  *   `matchIds`. Ancestors render as dimmed context. Matches are revealed even
@@ -811,13 +827,13 @@ export interface QueryFilter {
   emptyMessage?: string;
 }
 
-// --- Autocomplete (ADR 0047 §7) ---------------------------------------------
+// --- Autocomplete ---------------------------------------------
 //
-// The registry-driven query suggestions in Find (ADR 0089). Pure: it consumes the
+// The registry-driven query suggestions in Find. Pure: it consumes the
 // operator metadata (folded into {@link OperatorKeyInfo}) plus the tag corpus
 // and returns typed rows; the component only maps rows to JSX. "Nothing
 // hand-maintained -- a new plugin operator appears in autocomplete for free."
-// Scope guard (ADR 0047 §7): suggestions ONLY produce text to insert into
+// Scope guard: suggestions ONLY produce text to insert into
 // Find's input -- no inline pill editing, no caret-menu engine.
 
 /** One cheat-sheet KEY, folding every operator that shares that key into one

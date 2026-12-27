@@ -4,7 +4,7 @@
  * Cloudflare Worker: serves the static SPA (via the ASSETS binding) and the
  * sync API — /api/nodes (the outline) and /api/kv (plugin side-collections).
  * Each request is routed to the current user's Durable Object (UserOutlineDO),
- * whose colocated SQLite holds that user's entire outline. See docs/adr/0008-sync-via-a-per-user-durable-object.md.
+ * whose colocated SQLite holds that user's entire outline.
  *
  * Identity = Better Auth (worker/auth.ts), open email + password and Google
  * signup behind the SIGNUP_OPEN switch, sessions in D1. The static shell is
@@ -32,12 +32,19 @@ import {
 import * as Sentry from "@sentry/cloudflare";
 import { Data, Effect, Schema } from "effect";
 
+import type { VersionHistoryPage } from "../src/data/version-history-schema";
 import type { AfterTextWrite } from "./mcp-tools";
 import type { KvClaim, WeekStartMigrationResult } from "./outline-do";
 import type { Node } from "./wire";
 
 import { AmpFeedbackConfig } from "../src/data/amp-feedback";
 import { CustomThemeId } from "../src/data/custom-theme";
+import {
+  FREE_FILE_BYTES,
+  FREE_STORAGE_BYTES,
+  PRO_FILE_BYTES,
+  PRO_STORAGE_BYTES,
+} from "../src/data/images";
 import {
   permissionsFor,
   scopePermissionsFor,
@@ -72,15 +79,19 @@ import { withFramePolicy } from "./frame-policy";
 import {
   OWNER_DO_ID,
   isPlausibleEmail,
+  isRecoveryOrigin,
   isSignupOpen,
   normalizeEmail,
+  recoveryMode,
   resolveUserId,
 } from "./identity";
+import { handleImages, rasterPath } from "./images";
 import { handleMcp, mcpCorsPreflight } from "./mcp";
 import { handleMcpConnections, readMcpConsent } from "./mcp-oauth";
 import { chatgptPath, mcpPaths } from "./mcp-paths";
 import { handleMcpAuthRequest } from "./mcp-provider";
 import { acknowledgeWelcome, readMembership } from "./membership";
+import { versionText } from "./node-history";
 import { legacyNumberedNode } from "./numbered-compat";
 import { UserOutlineDO as BaseUserOutlineDO } from "./outline-do";
 import { embedSession, issueTicket, redeemTicket } from "./outline-embed";
@@ -112,6 +123,10 @@ import {
   NodesDeleteBody,
   NodesPatchBody,
   NodesPostBody,
+  RestoreVersionBody,
+  StoredActionBody,
+  StoredTextBody,
+  VersionHistoryBody,
   WeekStartPostBody,
 } from "./wire";
 
@@ -158,7 +173,8 @@ interface Env extends AuthEnv {
    *  admin restore-snapshot route reads them back. Lifecycle expiry is set on
    *  the bucket itself — see docs/runbooks/offsite-backup-r2.md. */
   BACKUPS: R2Bucket;
-  /** Per-user rate limiter for the link-title unfurl endpoint (ADR 0016). */
+  IMAGES: R2Bucket;
+  /** Per-user rate limiter for the link-title unfurl endpoint. */
   UNFURL_LIMIT: RateLimit;
   /** Account-scoped external Quick-add and key-management abuse limit. */
   CAPTURE_LIMIT: RateLimit;
@@ -224,7 +240,7 @@ function rowToNode(r: NodeRow): Node {
     bookmarkedAt: r.bookmarkedAt,
     // Legacy D1 rows predate owner-controlled locks.
     locked: false,
-    // Legacy D1 data predates mirrors (ADR 0022); the import source has no such
+    // Legacy D1 data predates mirrors; the import source has no such
     // column, so every imported node is its own source.
     mirrorOf: null,
     createdAt: r.createdAt,
@@ -232,7 +248,7 @@ function rowToNode(r: NodeRow): Node {
     // Legacy D1 rows predate provenance and were all authored by the owner in
     // the editor, so they import as human (null) — never agent-stamped.
     origin: null,
-    // Legacy D1 data predates paragraphs (ADR 0045): every imported node is a
+    // Legacy D1 data predates paragraphs: every imported node is a
     // bullet or a task, which is exactly what a null `kind` means.
     kind: null,
   };
@@ -277,7 +293,7 @@ class UnknownCollection extends Data.TaggedError("UnknownCollection")<{
  * a shape the route's Effect Schema (worker/wire.ts) rejected (e.g. an op missing
  * its `value`). Caught at the outer boundary as a 400, so a bad body never
  * reaches the DO and dereferences `undefined` deep inside the SQLite write loop
- * (which would surface as a 500 from inside storage). See docs/adr/0014.
+ * (which would surface as a 500 from inside storage).
  */
 class BadRequest extends Data.TaggedError("BadRequest")<{ reason: string }> {
   get message() {
@@ -446,12 +462,91 @@ function decodeBody<S extends Schema.Top>(
   });
 }
 
+const historyPaths = ["/api/version-history", "/api/version-history/restore"];
+
+const handleVersionHistory = Effect.fn("Worker.versionHistory")(function* (
+  request: Request,
+  url: URL,
+  env: Env,
+  account: string | undefined,
+) {
+  if (
+    !isRecoveryOrigin(url.origin, env.BETTER_AUTH_URL) ||
+    request.method !== "POST" ||
+    request.headers.has("authorization") ||
+    request.headers.get("origin") !== env.BETTER_AUTH_URL ||
+    request.headers.get("content-type")?.split(";")[0]?.trim() !==
+      "application/json"
+  )
+    return json({ error: "not found" }, 404);
+  if (!account) return json({ error: "unauthorized" }, 401);
+  if (request.headers.get("x-dotflowy-expected-account") !== account)
+    return json({ error: "account changed" }, 412);
+  if (recoveryMode(env, account) === "off")
+    return json({ error: "not found" }, 404);
+
+  const stub = env.USER_OUTLINE.get(
+    env.USER_OUTLINE.idFromName(resolveUserId(account, env)),
+  );
+  if (url.pathname === "/api/version-history/restore") {
+    const review = yield* decodeBody(request, RestoreVersionBody);
+    const seq = yield* Effect.promise(async () =>
+      stub.restoreNodeText(review, "live"),
+    );
+    if (seq === "stale") return yield* new StaleOutlineWrite();
+    if (seq === "locked") return yield* new NodeLocked();
+    if (seq === "unavailable") return json({ error: "not found" }, 404);
+    return json({ seq });
+  }
+
+  const { nodeId, cursor } = yield* decodeBody(request, VersionHistoryBody);
+  const page = yield* Effect.promise(async () =>
+    stub.nodeHistory(nodeId, cursor, "live"),
+  );
+  if (!page || page.currentText === null) {
+    if (cursor) return yield* new StaleOutlineWrite();
+    return json({ error: "not found" }, 404);
+  }
+  // Project each side separately. Never send raw node images, unrelated IDs,
+  // provenance, or the hidden text on either side of a kind change.
+  return json({
+    timeline: page.timeline,
+    seq: page.seq,
+    currentText: page.currentText,
+    revisions: page.revisions
+      // Hiding an unchanged side must not credit a kind change for the text.
+      .filter(({ before, after }) => before?.text !== after?.text)
+      .map(
+        ({
+          seq,
+          opIndex,
+          recordedAt,
+          channel,
+          typingStart,
+          before,
+          after,
+        }) => ({
+          seq,
+          opIndex,
+          recordedAt,
+          channel,
+          ...(typingStart !== null && { typingStart }),
+          before: versionText(before),
+          after: versionText(after),
+        }),
+      )
+      .filter(({ before, after }) => before !== null || after !== null),
+    nextCursor: page.nextCursor,
+  } satisfies VersionHistoryPage);
+});
+
 function handleNodes(
   request: Request,
   stub: DurableObjectStub<UserOutlineDO>,
   env: Env,
   billingUserId: string,
   scope: ScopeCan,
+  editingSession?: string,
 ): Effect.Effect<
   Response,
   | BadRequest
@@ -463,12 +558,76 @@ function handleNodes(
   return Effect.gen(function* () {
     const supportsNumbered =
       request.headers.get("x-dotflowy-numbered") === "true";
+    // Bind ordinary requests to the original session without selecting the
+    // separate recovery protocol. Neither header chooses the outline.
+    const expected = request.headers.get("x-dotflowy-expected-account");
+    if (expected !== null && expected !== billingUserId)
+      return json({ error: "account changed" }, 412);
+    const account = request.headers.get("x-dotflowy-account");
+    const timeline = request.headers.get("x-dotflowy-timeline") ?? undefined;
+    if (request.method !== "GET" && timeline !== undefined) {
+      if (expected === null) return json({ error: "account changed" }, 412);
+      if (
+        account !== null ||
+        !Schema.is(StoredTextBody.fields.timeline)(timeline)
+      )
+        return yield* new BadRequest({ reason: "invalid live timeline" });
+    }
+    if (account !== null) {
+      if (account !== billingUserId)
+        return json({ error: "account changed" }, 412);
+      const url = new URL(request.url);
+      if (
+        url.pathname !== "/api/nodes" ||
+        !isRecoveryOrigin(url.origin, env.BETTER_AUTH_URL) ||
+        request.headers.has("authorization") ||
+        ((request.headers.has("origin") ||
+          (url.protocol === "https:" && request.method !== "GET")) &&
+          request.headers.get("origin") !== env.BETTER_AUTH_URL)
+      )
+        return json({ error: "local editing paused" }, 503);
+      // Only a read may signal fallback. Queued writes must stay pending.
+      if (recoveryMode(env, billingUserId) !== "active")
+        return json(
+          { error: "local editing paused" },
+          request.method === "GET" ? 403 : 503,
+        );
+    }
     switch (request.method) {
       case "GET": {
+        if (account !== null) {
+          const since = request.headers.get("x-dotflowy-since");
+          const base = yield* Effect.promise(async () =>
+            stub.recoverySnapshot(
+              timeline,
+              since !== null && /^\d{1,15}$/.test(since)
+                ? Number(since)
+                : undefined,
+            ),
+          );
+          return json(base, 200, { "cache-control": "private, no-store" });
+        }
         const nodes = yield* Effect.promise(() => stub.getNodes());
         return json(supportsNumbered ? nodes : nodes.map(legacyNumberedNode));
       }
       case "POST": {
+        if (account !== null) {
+          const body = yield* decodeBody(request, StoredActionBody);
+          const limit =
+            body.storedAction.kind === "create" ||
+            body.storedAction.kind === "split"
+              ? nodeLimitForPlan(
+                  yield* Effect.promise(() => getPlan(billingUserId, env)),
+                )
+              : null;
+          const seq = yield* Effect.promise(async () =>
+            stub.applyStoredAction(body, limit),
+          );
+          if (seq === "stale") return yield* new StaleOutlineWrite();
+          if (seq === "locked") return yield* new NodeLocked();
+          if (seq === null) return yield* new NodeLimitExceeded();
+          return json({ seq });
+        }
         const { ops, nodes, clientId, expectedSeq, baseSeq, batchId } =
           yield* decodeBody(request, NodesPostBody);
         // Atomic-batch path: a single structural mutation arrives as a list of
@@ -495,21 +654,18 @@ function handleNodes(
                 yield* Effect.promise(() => getPlan(billingUserId, env)),
               )
             : null;
-          const seq = yield* Effect.promise(
-            () =>
-              // Cloudflare's RPC mapped type distributes a Promise over this
-              // scalar union; normalize it back to the method's actual promise.
-              // SAFETY: this is the declared return union of applyBatchGated.
-              stub.applyBatchGated(
-                ops,
-                limit,
-                clientId,
-                expectedSeq,
-                scope("outline.lock"),
-                supportsNumbered,
-                baseSeq,
-                batchId,
-              ) as Promise<number | null | "stale" | "locked" | "upgrade">,
+          const seq = yield* Effect.promise(async () =>
+            stub.liveBatch(
+              timeline,
+              ops,
+              limit,
+              clientId,
+              expectedSeq,
+              scope("outline.lock"),
+              supportsNumbered,
+              baseSeq,
+              batchId,
+            ),
           );
           if (seq === "upgrade")
             return yield* Effect.fail(new ClientUpgradeRequired());
@@ -526,16 +682,10 @@ function handleNodes(
           const limit = nodeLimitForPlan(
             yield* Effect.promise(() => getPlan(billingUserId, env)),
           );
-          const applied = yield* Effect.promise(
-            // SAFETY: the generated RPC stub type predates this method's new locked sentinel; the deployed method returns this declared union.
-            () =>
-              stub.upsertNodesGated(
-                nodes,
-                limit,
-                clientId,
-                supportsNumbered,
-              ) as Promise<boolean | "locked" | "upgrade">,
+          const applied = yield* Effect.promise(async () =>
+            stub.liveUpsert(timeline, nodes, limit, clientId, supportsNumbered),
           );
+          if (applied === "stale") return yield* new StaleOutlineWrite();
           if (applied === "upgrade")
             return yield* Effect.fail(new ClientUpgradeRequired());
           if (applied === "locked") return yield* Effect.fail(new NodeLocked());
@@ -544,20 +694,22 @@ function handleNodes(
         return json({ ok: true });
       }
       case "PATCH": {
-        const { updates, clientId, receipt } = yield* decodeBody(
-          request,
-          NodesPatchBody,
-        );
-        const seq = yield* Effect.promise(
-          // SAFETY: the generated RPC stub type predates this method's new locked sentinel; the deployed method returns this declared union.
-          () =>
-            stub.patchNodes(
-              updates,
-              clientId,
-              scope("outline.lock"),
-              supportsNumbered,
-              receipt,
-            ) as Promise<number | "locked" | "upgrade" | "stale">,
+        const body =
+          account === null
+            ? yield* decodeBody(request, NodesPatchBody)
+            : yield* decodeBody(request, StoredTextBody);
+        const seq = yield* Effect.promise(async () =>
+          "storedText" in body
+            ? stub.patchStoredText(body)
+            : stub.livePatch(
+                timeline,
+                body.updates,
+                body.clientId,
+                scope("outline.lock"),
+                supportsNumbered,
+                body.receipt,
+                editingSession,
+              ),
         );
         if (seq === "stale") return yield* Effect.fail(new StaleOutlineWrite());
         if (seq === "upgrade")
@@ -568,13 +720,10 @@ function handleNodes(
       case "DELETE": {
         const { ids, clientId } = yield* decodeBody(request, NodesDeleteBody);
         if (ids.length) {
-          const deleted = yield* Effect.promise(
-            () =>
-              // SAFETY: normalize Cloudflare RPC's distributed Promise union to the declared method result.
-              stub.deleteNodes(ids, clientId, supportsNumbered) as Promise<
-                boolean | "upgrade"
-              >,
+          const deleted = yield* Effect.promise(async () =>
+            stub.liveDelete(timeline, ids, clientId, supportsNumbered),
           );
+          if (deleted === "stale") return yield* new StaleOutlineWrite();
           if (deleted === "upgrade")
             return yield* Effect.fail(new ClientUpgradeRequired());
           if (!deleted) return yield* Effect.fail(new NodeLocked());
@@ -587,8 +736,8 @@ function handleNodes(
   });
 }
 
-/** A theme write (ADR 0082): a preset id, or a well-formed custom theme
- *  (ADR 0088). A malformed `custom:` value never reaches storage. */
+/** A theme write: a preset id, or a well-formed custom theme.
+ *  A malformed `custom:` value never reaches storage. */
 const ThemePreferenceRow = Schema.Struct({
   key: Schema.Literal("appearance:color-theme"),
   theme: Schema.Union([
@@ -689,12 +838,12 @@ function handleKv(
   });
 }
 
-/** Link title unfurl (ADR 0016): fetch a pasted URL's <title> server-side so a
+/** Link title unfurl: fetch a pasted URL's <title> server-side so a
  *  bare-url link can upgrade its label. The ONLY 400 is a missing or
  *  non-http(s) `url` param; every other "no title" reason (blocked target,
  *  non-HTML, unreachable, timeout) is a 200 `{title:null}` from unfurlTitleE.
  *  Per-user rate-limited (the fetch is an authenticated SSRF surface). Shared
- *  by the browser session and the ChatGPT frame (ADR 0101). */
+ *  by the browser session and the ChatGPT frame. */
 function handleUnfurl(
   url: URL,
   env: Env,
@@ -711,13 +860,14 @@ function handleUnfurl(
       env.UNFURL_LIMIT.limit({ key: userId }),
     );
     if (!success) return json({ error: "rate limited" }, 429);
-    const refresh = url.searchParams.get("refresh") === "1";
-    return json({ title: yield* unfurlTitleE(target, refresh) });
+    return json({ title: yield* unfurlTitleE(target) }, 200, {
+      "cache-control": "private, no-store",
+    });
   });
 }
 
 /** Rich embed lookup, only after the user opted into external embeds. Shared
- *  by the browser session and the ChatGPT frame (ADR 0101). */
+ *  by the browser session and the ChatGPT frame. */
 function handleEmbedLookup(
   request: Request,
   url: URL,
@@ -1040,6 +1190,23 @@ function handleApiRequest(
     // Better Auth owns everything under /api/auth/* (sign-up/in/out, session,
     // and — via the mcp plugin — the OAuth authorize/token/register endpoints).
     if (url.pathname.startsWith("/api/auth/")) {
+      // Another tab can switch the cookie during local cleanup. Check the
+      // session on this very request before Better Auth can change it.
+      const expected = request.headers.get("x-dotflowy-expected-account");
+      if (
+        expected !== null &&
+        (url.pathname === "/api/auth/sign-out" ||
+          url.pathname === "/api/auth/delete-user")
+      ) {
+        const session = yield* Effect.promise(() =>
+          auth.api.getSession({ headers: request.headers }),
+        );
+        if (session?.user.id !== expected)
+          return json(
+            { message: "Your account changed. Reload and try again." },
+            412,
+          );
+      }
       return yield* Effect.promise(() =>
         handleMcpAuthRequest(auth, request, env.DB),
       );
@@ -1217,7 +1384,7 @@ function handleApiRequest(
     // returns the pre-restore bookmark, so the undo path is the PITR route
     // above with that bookmark. Same identity resolution and 404-not-401 admin
     // gate as the PITR restore; the snapshot is schema-validated before it can
-    // reach the DO's SQLite (ADR 0014 — R2 content is still a trust boundary).
+    // reach the DO's SQLite (R2 content is still a trust boundary).
     if (url.pathname === "/api/admin/restore-snapshot") {
       const session = yield* Effect.promise(() =>
         auth.api.getSession({ headers: request.headers }),
@@ -1386,6 +1553,9 @@ function handleApiRequest(
     const session = yield* Effect.promise(() =>
       auth.api.getSession({ headers: request.headers }),
     );
+    if (historyPaths.includes(url.pathname)) {
+      return yield* handleVersionHistory(request, url, env, session?.user.id);
+    }
     if (
       url.pathname === "/api/admin/pro-rewards" ||
       url.pathname === "/api/admin/pro-codes" ||
@@ -1442,6 +1612,42 @@ function handleApiRequest(
     }
 
     const userId = resolveUserId(session.user.id, env);
+    if (
+      url.pathname === "/api/images" ||
+      url.pathname.startsWith("/api/images/")
+    ) {
+      const managing =
+        request.method !== "GET" ||
+        url.pathname === "/api/images" ||
+        url.pathname === "/api/images/";
+      // Only raster <img> requests can omit the initiating tab's account.
+      const expectedAccount =
+        !managing && url.pathname === "/api/images/export.zip"
+          ? url.searchParams.get("expectedAccount")
+          : request.headers.get("x-dotflowy-expected-account");
+      if (
+        (managing || !rasterPath.test(url.pathname)) &&
+        expectedAccount !== session.user.id
+      )
+        return json(
+          { error: "Account changed. Reload before managing files." },
+          412,
+          { "cache-control": "private, no-store" },
+        );
+      const stub = env.USER_OUTLINE.get(env.USER_OUTLINE.idFromName(userId));
+      const plan = managing
+        ? yield* Effect.promise(() => getPlan(session.user.id, env))
+        : "free";
+      return yield* handleImages(
+        request,
+        url,
+        stub,
+        env.IMAGES,
+        plan === "free" ? FREE_STORAGE_BYTES : PRO_STORAGE_BYTES,
+        plan === "free" ? FREE_FILE_BYTES : PRO_FILE_BYTES,
+        nodeLimitForPlan(plan),
+      );
+    }
     if (url.pathname === "/api/webmcp") {
       const headers = { "cache-control": "private, no-store" };
       if (request.method !== "POST")
@@ -1492,7 +1698,7 @@ function handleApiRequest(
       return yield* handleFeedbackRequest(request, env, session, executionCtx);
     }
 
-    // What this session may see in the app chrome (ADR 0090). A display hint
+    // What this session may see in the app chrome. A display hint
     // only: every admin route checks admin.access itself.
     if (url.pathname === "/api/account-capabilities") {
       if (request.method !== "GET")
@@ -1570,7 +1776,7 @@ function handleApiRequest(
       return json({ error: "method not allowed" }, 405);
     }
 
-    // The share target's Add to Today (ADR 0085): session-only, separate from
+    // The share target's Add to Today: session-only, separate from
     // the key-only /api/capture so neither credential authorizes the other.
     if (url.pathname === "/api/share") {
       return yield* handleShareCapture(request, env, executionCtx, {
@@ -1616,6 +1822,9 @@ function handleApiRequest(
       if (request.headers.get("Upgrade") !== "websocket") {
         return yield* Effect.fail(new UpgradeRequired());
       }
+      const expected = url.searchParams.get("expectedAccount");
+      if (expected !== null && expected !== session.user.id)
+        return json({ error: "account changed" }, 412);
       yield* maybeSeed;
       return yield* Effect.promise(() => stub.fetch(request));
     }
@@ -1630,6 +1839,9 @@ function handleApiRequest(
         env,
         session.user.id,
         scopePermissionsFor("session"),
+        recoveryMode(env, session.user.id) !== "off"
+          ? session.session.id
+          : undefined,
       );
     }
 
@@ -1772,7 +1984,7 @@ const handler = {
     // them without instantiating auth — only the data API (and the token-gated
     // `/mcp`, handled in the pipeline below) is gated.
     // Only the landing demo and the embedded outline allow framing.
-    // The manifest's share_target action posts here (ADR 0085). It never
+    // The manifest's share_target action posts here. It never
     // saves; it hands the shared fields to the /share page in its fragment.
     if (url.pathname === "/share" && request.method === "POST") {
       return withFramePolicy(await handleShareLaunch(request, env));
@@ -1875,7 +2087,21 @@ const handler = {
         return json({ error: "internal error" }, 500);
       })
       .then((response) => {
-        if (url.pathname === "/api/feedback-widget") {
+        if (
+          url.pathname === "/api/nodes" &&
+          request.headers.has("x-dotflowy-account") &&
+          !response.ok
+        ) {
+          console.warn({
+            event: "sync.refused",
+            operation: request.method === "GET" ? "read" : "delivery",
+            status: response.status,
+          });
+        }
+        if (
+          url.pathname === "/api/feedback-widget" ||
+          historyPaths.includes(url.pathname)
+        ) {
           response.headers.set("cache-control", "private, no-store");
         }
         return response;

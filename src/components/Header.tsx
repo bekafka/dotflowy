@@ -2,6 +2,7 @@ import { Fragment, lazy, Suspense, useContext, type ReactNode } from "react";
 
 import type { PluginContext } from "../plugins/types";
 
+import { offlineShell } from "../data/offline-shell";
 import { embedded } from "../data/outline-api";
 import { useIsMobile } from "../hooks/use-mobile";
 import { usePluginChrome } from "../plugins/registry";
@@ -19,7 +20,7 @@ const MobileGlassHeader = lazy(() => import("./MobileGlassHeader"));
  * the View and App menus). Below 768px the phone toolbar replaces this row.
  *
  * In a browser tab the row aligns with the outline. Installed desktop PWAs
- * can share the native title-bar row, using its safe area (ADR 0092).
+ * can share the native title-bar row, using its safe area.
  *
  * `getCtx` is OutlineEditor's PluginContext factory, threaded down so plugin
  * header slots (Seam F-header) can act on the tree/nav -- the daily "Today"
@@ -73,8 +74,8 @@ export function Header({
                 ))}
               <FindButton />
               <HeaderViewMenu actionNodeId={actionNodeId} />
-              {/* The ChatGPT frame's session reaches only the outline (ADR 0101). */}
-              {!embedded && <HeaderAppMenu />}
+              {/* Neither the frame nor the offline copy has an app session. */}
+              {!embedded && !offlineShell && <HeaderAppMenu />}
             </div>
           </div>
         </header>

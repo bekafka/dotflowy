@@ -18,6 +18,7 @@ import { Socket } from "effect/socket";
 import type { SyncDiagnostic } from "./sync-diagnostics";
 import type { ServerMessage } from "./wire-schema";
 
+import { expectedOutlineAccount } from "./offline-shell";
 import { outlineApi } from "./outline-api";
 import { logSyncDiagnostic } from "./sync-diagnostics";
 import { ServerMessageSchema } from "./wire-schema";
@@ -34,7 +35,7 @@ export type { ChangeOp, ServerMessage } from "./wire-schema";
  * and forced resync. Applying frames to the collection lives in collection.ts,
  * which holds the TanStack DB sync primitives.
  *
- * It's modelled as an Effect scoped resource (docs/adr/0013-sync-socket-as-an-effect-resource.md):
+ * It's modelled as an Effect scoped resource:
  * the WebSocket is `Socket.makeWebSocket` (scoped acquire/release — guaranteed
  * close), reconnect is a self-recursive backoff loop, and the whole thing is
  * surfaced as a `Stream<SyncEvent>` the consumer folds over. There are no
@@ -42,7 +43,7 @@ export type { ChangeOp, ServerMessage } from "./wire-schema";
  * lifecycle. The producer is pure — it has zero knowledge of the collection.
  *
  * Budget: idle hibernated sockets cost nothing and outgoing broadcasts are free,
- * so this is ~$0 over the base plan (see docs/adr/0008-sync-via-a-per-user-durable-object.md). The cost trap is
+ * so this is ~$0 over the base plan. The cost trap is
  * the legacy `ws.accept()` on the server, which we never use.
  *
  * Browser-only: collection.ts guards the `/` prerender, so this never runs
@@ -53,24 +54,21 @@ export type { ChangeOp, ServerMessage } from "./wire-schema";
 // `ChangeOp` / `ServerMessage` (and the `ServerMessageSchema` decoder below) are
 // imported from the shared wire module ./wire-schema — one leaf the client and
 // the Worker both derive from, so the socket decoder and the DO broadcaster
-// can't drift. See docs/adr/0013.
+// can't drift.
 
 /**
- * What the sync stream emits. `Message` is a decoded server frame. `InitialError`
- * is the one lifecycle signal the consumer needs: a connection dropped BEFORE
- * this client ever synced any data (offline / server down / auth lost). The
- * consumer uses it to mark ready + record the failure, so first-run bootstrap
- * won't seed over a real-but-unreachable outline. It fires at most once — only
- * before the first `Message` — and is in-band (no side callback) so the consumer
- * folds every signal over one stream.
+ * Before the first frame, InitialError prevents seeding over an unreachable
+ * outline. After that, Disconnected lets the editor keep local edits until
+ * a new handshake, even when the browser still reports network access.
  */
 export type SyncEvent =
   | { _tag: "Message"; message: ServerMessage }
+  | { _tag: "Disconnected" }
   | { _tag: "InitialError"; error: Error };
 
 /** The producer surface: a stream of events + a control effect to force resync. */
 export interface SyncStream {
-  /** Server frames + `InitialError`, in connection order. */
+  /** Server frames and connection failures in arrival order. */
   events: Stream.Stream<SyncEvent, never, Socket.WebSocketConstructor>;
   /** Force a full resync: the current connection drops and the next one ignores
    *  the cursor, so the server replies with a fresh snapshot the collection
@@ -93,14 +91,19 @@ const STABLE_AFTER = HELLO_TIMEOUT;
 class HelloTimeoutError extends Data.TaggedError("HelloTimeoutError")<{}> {}
 
 function syncUrl(): string {
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}${outlineApi}/sync`;
+  const { protocol, host } = globalThis.location ?? window.location;
+  const proto = protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${host}${outlineApi}/sync`;
+  const account = expectedOutlineAccount();
+  return account
+    ? `${url}?expectedAccount=${encodeURIComponent(account)}`
+    : url;
 }
 
 /** Decode inbound `ServerMessage`s (schema-derived exit, no throw). */
 const decodeServerMessage = Schema.decodeUnknownExit(ServerMessageSchema);
 
-/** Decode one inbound frame against the shared `ServerMessageSchema` (ADR 0013):
+/** Decode one inbound frame against the shared `ServerMessageSchema`:
  *  the last unchecked cast on inbound data is now a real validation. Two failure
  *  modes — malformed JSON or a shape the schema rejects — both drop the frame
  *  with a warn and return null.
@@ -276,6 +279,8 @@ export const createSyncStream = (
                 _tag: "InitialError",
                 error: new Error("sync socket closed before initial data"),
               });
+            } else {
+              yield* Queue.offer(out, { _tag: "Disconnected" });
             }
             const n = yield* Ref.getAndUpdate(attempt, (x) => x + 1);
             const delay = yield* backoffDelay(n);

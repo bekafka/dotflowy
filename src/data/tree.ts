@@ -15,11 +15,10 @@ export type { Node, NodeKind } from "./schema";
  * `childrenByParent` holds each parent's children as an ordered array of **ids**
  * (not Node objects); every node read goes through `byId`, the single source of
  * truth for the live row. That shape is load-bearing for the incremental
- * maintenance in `tree-store.ts` (the Phase A scaling win — ADR 0019 / PRD
+ * maintenance in `tree-store.ts` (the Phase A scaling win — PRD
  * scale-outline): a text/field keystroke leaves the id arrays untouched, so the
  * store patches one `byId` entry in O(1) instead of rebuilding the whole index.
- * A full `buildTreeIndex` is still the snapshot/fallback path and what mutations
- * rebuild against between ops.
+ * A full `buildTreeIndex` is still the snapshot/fallback path.
  */
 export interface TreeIndex {
   /** Searchable provenance only. Never expose private URLs to search readers. */
@@ -28,25 +27,25 @@ export interface TreeIndex {
   childrenByParent: Map<string, string[]>;
   byId: Map<string, Node>;
   /**
-   * Reverse mirror index (ADR 0022): a source node's id -> ids of the *mirror*
+   * Reverse mirror index: a source node's id -> ids of the *mirror*
    * nodes pointing at it (`mirrorOf === sourceId`). Built here and maintained
    * incrementally in tree-store.ts alongside `childrenByParent`.
    */
   mirrorsBySource: Map<string, string[]>;
   /** Canonical content ids covered by a direct, ancestor, or mirror-crossing
-   * lock (ADR 0067). Rebuilt only when structure, mirrors, or direct locks move. */
+   * lock. Rebuilt only when structure, mirrors, or direct locks move. */
   lockedContentIds: Set<string>;
   /**
-   * Reverse LINK index (ADR 0032): a target node's id -> ids of the nodes whose
+   * Reverse LINK index: a target node's id -> ids of the nodes whose
    * TEXT links to it (`[[targetId]]` tokens, parsed by node-links.ts). Derived,
    * never stored on the target; deduped by referring node. Built here and
    * maintained incrementally in tree-store.ts. Powers the zoomed view's
    * "{n} backlinks" chrome (unified with {@link dateMentionsByKey} on day
-   * pages — ADR 0056). Empty for a link-free outline.
+   * pages). Empty for a link-free outline.
    */
   linksByTarget: Map<string, string[]>;
   /**
-   * Reverse DATE-MENTION index (ADR 0056): a local `YYYY-MM-DD` key -> ids of
+   * Reverse DATE-MENTION index: a local `YYYY-MM-DD` key -> ids of
    * nodes whose TEXT mentions that day via `[[YYYY-MM-DD]]` tokens (parsed by
    * date-links.ts). Mentions never mint day notes. Built here and maintained
    * incrementally in tree-store.ts. Unified with {@link linksByTarget} on a
@@ -95,7 +94,7 @@ export function buildTreeIndex(nodes: Node[]): TreeIndex {
     );
   }
 
-  // Reverse mirror index (ADR 0022): bucket each mirror's id under its source.
+  // Reverse mirror index: bucket each mirror's id under its source.
   // Source order within a bucket is arbitrary (callers sort if they care).
   const mirrorsBySource = new Map<string, string[]>();
   for (const node of nodes) {
@@ -112,7 +111,7 @@ export function buildTreeIndex(nodes: Node[]): TreeIndex {
   };
   const lockedContentIds = computeLockedContentIds(partialIndex);
 
-  // Reverse link index (ADR 0032): bucket each referrer under every node its
+  // Reverse link index: bucket each referrer under every node its
   // text links to. parseNodeLinks bails on link-free text, so this pass costs
   // one `includes` per node when no links exist.
   const linksByTarget = new Map<string, string[]>();
@@ -124,7 +123,7 @@ export function buildTreeIndex(nodes: Node[]): TreeIndex {
     }
   }
 
-  // Reverse date-mention index (ADR 0056): bucket each referrer under every
+  // Reverse date-mention index: bucket each referrer under every
   // day key its text mentions. parseDateLinkKeys bails on `[[`-free text.
   const dateMentionsByKey = new Map<string, string[]>();
   for (const node of nodes) {
@@ -238,6 +237,67 @@ export function childrenOf(index: TreeIndex, parentId: string | null): Node[] {
   return out;
 }
 
+/** Replay moves against a snapshot without mutating it. Only touched parents
+ * need a forward chain; each splice then changes at most three pointers.
+ * Callers own validation, lock policy and how the final rows are persisted. */
+export function createMovePlan(index: TreeIndex) {
+  const changes = new Map<string, Node>();
+  const get = (id: string) => changes.get(id) ?? index.byId.get(id);
+  const chains = new Map<string | null, Map<string | null, string> | null>();
+
+  function followers(parent: string | null) {
+    const cached = chains.get(parent);
+    if (cached) return cached;
+    let children: Node[];
+    if (cached === null) {
+      // For broken lists, reproduce the snapshot's arrival-order tie break
+      // after each splice instead of assuming a unique successor.
+      const rows: Node[] = [];
+      for (const key of index.byId.keys()) {
+        const row = get(key)!;
+        if (row.parentId === parent) rows.push(row);
+      }
+      children = orderSiblings(rows);
+    } else children = childrenOf(index, parent);
+    const next = new Map<string | null, string>();
+    let prev: string | null = null;
+    let valid = true;
+    for (const child of children) {
+      if (child.prevSiblingId !== prev) valid = false;
+      next.set(prev, child.id);
+      prev = child.id;
+    }
+    chains.set(parent, valid ? next : null);
+    return next;
+  }
+
+  function move(id: string, parent: string | null, after: string | null) {
+    const node = get(id);
+    if (!node || id === parent || id === after) return false;
+    if (node.parentId === parent && node.prevSiblingId === after) return false;
+    const from = followers(node.parentId);
+    const to = parent === node.parentId ? from : followers(parent);
+    const oldNext = from.get(id);
+    const newNext = to.get(after);
+    from.delete(id);
+    changes.set(id, { ...node, parentId: parent, prevSiblingId: after });
+    if (oldNext !== undefined) {
+      from.set(node.prevSiblingId, oldNext);
+      changes.set(oldNext, {
+        ...get(oldNext)!,
+        prevSiblingId: node.prevSiblingId,
+      });
+    } else from.delete(node.prevSiblingId);
+    to.set(after, id);
+    if (newNext !== undefined && newNext !== id) {
+      to.set(id, newNext);
+      changes.set(newNext, { ...get(newNext)!, prevSiblingId: id });
+    }
+    return true;
+  }
+  return { get, move, changes };
+}
+
 /**
  * The mirror instances that deleting `ids` (and their subtrees) would ORPHAN: a
  * source in the deletion set whose mirror lives OUTSIDE it. Empty = safe.
@@ -246,7 +306,7 @@ export function childrenOf(index: TreeIndex, parentId: string | null): Node[] {
  * mirror whose source is being deleted but which itself survives is an orphan.
  * Deleting a source-and-all-its-mirrors together (both in the set) is safe;
  * deleting a plain mirror is always safe (a mirror is never a source). The
- * caller blocks the delete when this is non-empty (ADR 0022: promote-on-delete
+ * caller blocks the delete when this is non-empty (promote-on-delete
  * is Stage 3, so v1 protects rather than orphans). Mirror-free outline -> the
  * `mirrorsBySource` lookups all miss, so this is O(subtree) and returns [].
  */
@@ -340,25 +400,55 @@ export function planRemoveSubtrees(
       continue;
     }
     let prev: string | null = node.prevSiblingId;
-    while (prev && doomed.has(prev))
+    let remaining = doomed.size;
+    while (prev && doomed.has(prev)) {
+      // A corrupt predecessor cycle has no surviving anchor.
+      if (remaining-- === 0) {
+        prev = null;
+        break;
+      }
       prev = index.byId.get(prev)?.prevSiblingId ?? null;
+    }
     repoints.push({ id: node.id, prevSiblingId: prev });
   }
   return { deleteIds: preOrder.reverse(), repoints };
 }
 
 /**
- * Re-derive one parent's ordered child ids from the live `byId`: map ids ->
- * nodes, run the canonical sibling-chain order, map back to ids. Used by the
- * incremental tree-store to re-sort a parent whose membership or sibling order
- * changed (insert / reparent / reorder) — the only paths that touch the id
- * arrays. A 0/1-length list is already ordered.
+ * Reorder the incremental store's unique child ids. A move leaves most
+ * neighbors intact, so index contiguous runs rather than allocating a bucket
+ * for every sibling. Only accept a complete chain from the head. During a
+ * multi-write edit, fans and dangling pointers need the usual orphan rules.
  */
 export function orderChildIds(
   byId: Map<string, Node>,
   ids: string[],
 ): string[] {
   if (ids.length <= 1) return ids;
+  const runs = new Map<string | null, { start: number; end: number }>();
+  for (let start = 0; start < ids.length;) {
+    const prev = byId.get(ids[start]!)?.prevSiblingId;
+    if (prev === undefined || runs.has(prev)) break;
+    let end = start + 1;
+    while (
+      end < ids.length &&
+      byId.get(ids[end]!)?.prevSiblingId === ids[end - 1]
+    )
+      end++;
+    runs.set(prev, { start, end });
+    start = end;
+  }
+  const ordered: string[] = [];
+  let cursor: string | null = null;
+  while (runs.size) {
+    const run = runs.get(cursor);
+    if (!run) break;
+    runs.delete(cursor);
+    for (let i = run.start; i < run.end; i++) ordered.push(ids[i]!);
+    cursor = ids[run.end - 1]!;
+  }
+  if (ordered.length === ids.length) return ordered;
+
   const nodes: Node[] = [];
   for (const id of ids) {
     const node = byId.get(id);
@@ -370,7 +460,7 @@ export function orderChildIds(
 /**
  * A node and its ancestors, from the top of the outline down to (and
  * including) `rootId` itself. Used by the zoom breadcrumb (OutlineEditor)
- * and the quick-switcher's per-result breadcrumb context (ADR 0012).
+ * and the quick-switcher's per-result breadcrumb context.
  */
 export function buildTrail(index: TreeIndex, rootId: string | null): Node[] {
   if (!rootId) return [];
@@ -390,8 +480,7 @@ export function buildTrail(index: TreeIndex, rootId: string | null): Node[] {
 /**
  * The canonical content node for a mirror source: a mirror's own source, or the
  * node itself when it isn't a mirror. Flattens mirror-of-mirror so every created
- * mirror points at ONE true source -- there's never a chain to resolve (ADR
- * 0022). Pure -- reads `index` only.
+ * mirror points at ONE true source -- there's never a chain to resolve. Pure -- reads `index` only.
  */
 export function trueSourceOf(index: TreeIndex, sourceId: string): string {
   return index.byId.get(sourceId)?.mirrorOf ?? sourceId;
@@ -400,7 +489,7 @@ export function trueSourceOf(index: TreeIndex, sourceId: string): string {
 /**
  * Whether mirroring the content node `trueSourceId` under `destParentId` would
  * form a cycle: the source is the destination itself, or an ancestor of it, so
- * the mirror would window a subtree that contains the mirror (ADR 0022). Home
+ * the mirror would window a subtree that contains the mirror. Home
  * (a null parent) never cycles. The render walk caps such a cycle if one forms
  * later (a move), but creation refuses it outright. Pure -- reads `index` only.
  */

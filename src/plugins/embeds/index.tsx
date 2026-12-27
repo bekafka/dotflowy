@@ -14,6 +14,7 @@ import { EmbedIcon } from "@/lib/icons";
 import type { Node } from "../../data/schema";
 import type { PluginContext } from "../types";
 
+import { placeCaretAtEnd } from "../../components/caret-place";
 import { readSource } from "../../components/inline-code";
 import { openSettings } from "../../components/settings-nav";
 import {
@@ -28,7 +29,11 @@ import {
   type EmbedDescriptor,
 } from "../../data/embed-providers";
 import { embedUrl } from "../../data/embed-url";
-import { bareHttpUrl, encodeUrlForMarkdown } from "../../data/links";
+import {
+  bareHttpUrl,
+  encodeLinkLabel,
+  encodeUrlForMarkdown,
+} from "../../data/links";
 import { outlineApi } from "../../data/outline-api";
 import { queryClient } from "../../data/query-client";
 import { featureToggleAction } from "../feature-actions";
@@ -118,7 +123,9 @@ function changeDisplay(
   }
 
   const text =
-    display === "link" ? `[${url}](${encodeUrlForMarkdown(url)})` : url;
+    display === "link"
+      ? `[${encodeLinkLabel(url)}](${encodeUrlForMarkdown(url)})`
+      : url;
   if (node.kind === "embed") ctx.mutations.onSetKind(nodeId, null, text);
   else ctx.mutations.onTextChange(nodeId, text);
   if (display === "link") unfurlNodeLinks(nodeId, "", text, ctx, el);
@@ -219,8 +226,14 @@ function PasteChoice({
       onOpenChangeComplete={(open) => {
         if (open) first.current?.focus();
       }}
-      onOpenChange={(open) => {
-        if (!open) ctx.openOverlay(null);
+      onOpenChange={(open, { reason }) => {
+        if (open) return;
+        ctx.openOverlay(null);
+        // Returning focus alone can leave the caret before the pasted URL.
+        if (reason === "escape-key" && el.isConnected) {
+          el.focus({ preventScroll: true });
+          placeCaretAtEnd(el);
+        }
       }}
     >
       <DisplayMenuContent

@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import {
+  editLink,
   openSeededOutline,
   placeCaret,
   seedOutline,
@@ -293,15 +294,24 @@ test("paste waits for a choice and the same menu transforms every pure display",
   await page.keyboard.press("Escape");
   await expect(note(page, "plain")).toHaveText(URL);
   expect(unfurlRequests).toBe(0);
+  await expect(note(page, "plain")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Next");
+  await expect(page.locator(".outline-row .node-text")).toHaveText([
+    URL,
+    "Next",
+    "",
+    "",
+  ]);
 
   await paste("link");
   expect(unfurlRequests).toBe(0);
   await page.keyboard.press("Enter");
   await expect.poll(() => unfurlRequests).toBe(1);
   release();
-  await expect(note(page, "link")).toContainText("Late title");
 
   await paste("media");
+  await expect(note(page, "link")).toContainText("Late title");
   expect(unfurlRequests).toBe(1);
   await page.getByRole("menuitemradio", { name: "Embed" }).click();
   expect(unfurlRequests).toBe(1);
@@ -322,10 +332,8 @@ test("paste waits for a choice and the same menu transforms every pure display",
   expect(nodes.filter((n) => n.kind === "embed")).toHaveLength(1);
   expect(nodes.find((n) => n.id !== "media" && n.text === "")?.text).toBe("");
 
-  const displayButton = page
-    .locator('li[data-node-id="media"]')
-    .getByRole("button", { name: "Edit link" });
-  await displayButton.click();
+  const link = note(page, "media").getByRole("link");
+  await editLink(link);
   const editor = page.getByRole("dialog", { name: "Edit link" });
   await expect(
     editor.getByRole("button", { name: "Embed", exact: true }),
@@ -340,14 +348,14 @@ test("paste waits for a choice and the same menu transforms every pure display",
   await expect(editor).toHaveCount(0);
 
   // Link keeps the same affordance, so conversion is reversible without paste.
-  await displayButton.click();
+  await editLink(link);
   await expect(
     editor.getByRole("button", { name: "Link Title", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await editor.getByRole("button", { name: "Plain URL" }).click();
   await editor.getByRole("button", { name: "Done" }).click();
   await expect(note(page, "media")).toHaveText(URL);
-  await expect(displayButton).toBeVisible();
+  await expect(link).toBeVisible();
   const converted: ApiNode[] = await page.evaluate(() =>
     fetch("/api/nodes").then((r) => r.json()),
   );
@@ -604,15 +612,10 @@ for (const [provider, viewport] of [
   }) => {
     await page.setViewportSize(viewport);
     await mockProvider(page);
-    // A real provider frame or widget takes a moment to reload on every remount.
-    await page.route("https://www.youtube.com/embed/**", async (route) => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      await route.fallback();
-    });
     await page.route("https://platform.twitter.com/widgets.js", (route) =>
       route.fulfill({
         contentType: "application/javascript",
-        body: `window.twttr={widgets:{createTweet:async(id,element)=>{await new Promise(r=>setTimeout(r,400));const tweet=document.createElement("article");tweet.setAttribute("data-testid","official-x-widget");tweet.style.cssText="height:300px";tweet.textContent="Tweet "+id;element.append(tweet);return tweet}}};`,
+        body: `window.twttr={widgets:{createTweet:async(id,element)=>{await window.reloadWidget?.();const tweet=document.createElement("article");tweet.setAttribute("data-testid","official-x-widget");tweet.style.cssText="height:300px";tweet.textContent="Tweet "+id;element.append(tweet);return tweet}}};`,
       }),
     );
     const tail = (prefix: string, n: number, after: string | null) =>
@@ -637,51 +640,69 @@ for (const [provider, viewport] of [
     );
     await page.goto("/");
     const row = page.locator('li[data-node-id="media"]');
-    if (provider === "x")
-      await expect(page.getByTestId("official-x-widget")).toBeVisible({
-        timeout: 15000,
-      });
-    else
-      await expect(body(page).locator("iframe")).toHaveCSS("opacity", "1", {
-        timeout: 15000,
-      });
-    await expect
-      .poll(() => row.evaluate((el) => el.getBoundingClientRect().height))
-      .toBeGreaterThan(150);
-    // Let the reveal animation settle before reading the loaded height.
-    await page.waitForTimeout(300);
-    const height = await row.evaluate(
-      (el) => el.getBoundingClientRect().height,
-    );
+    const loadedHeight = async () => {
+      if (provider === "x")
+        await expect(page.getByTestId("official-x-widget")).toBeVisible({
+          timeout: 15000,
+        });
+      else
+        await expect(body(page).locator("iframe")).toHaveCSS("opacity", "1", {
+          timeout: 15000,
+        });
+      // The widget can be visible while its wrapper is still growing.
+      const reveal = body(page).locator("[data-embed-reveal]");
+      await expect
+        .poll(() =>
+          reveal.evaluate(
+            (el) =>
+              el.getBoundingClientRect().height -
+              el.firstElementChild!.getBoundingClientRect().height,
+          ),
+        )
+        .toBeCloseTo(0, 1);
+      return row.evaluate((el) => el.getBoundingClientRect().height);
+    };
+    const height = await loadedHeight();
+    expect(height).toBeGreaterThan(150);
     await page.mouse.move(viewport.width / 2, viewport.height / 2);
     await page.mouse.wheel(0, 3600);
     await expect(row).toHaveCount(0);
+    // Hold only the reload, until the placeholder has painted.
+    let release!: () => void;
+    const reload = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.exposeFunction("reloadWidget", () => reload);
+    await page.route("https://www.youtube.com/embed/**", async (route) => {
+      await reload;
+      await route.fallback();
+    });
     // Scroll back until the row remounts in the overscan above the viewport,
     // then sample its height every frame while the frame reloads.
-    const sampled = page.evaluate(
-      () =>
-        new Promise<number[]>((resolve) => {
-          const heights: number[] = [];
-          let start = 0;
-          const sample = () => {
-            const el = document.querySelector('li[data-node-id="media"]');
-            if (el) {
-              start ||= performance.now();
-              heights.push(el.getBoundingClientRect().height);
-            }
-            if (!start || performance.now() - start < 1_000)
-              requestAnimationFrame(sample);
-            else resolve(heights);
-          };
-          sample();
-        }),
-    );
+    const sampled = await page.evaluateHandle(() => {
+      const heights: number[] = [];
+      const sample = () => {
+        const el = document.querySelector('li[data-node-id="media"]');
+        if (el) heights.push(el.getBoundingClientRect().height);
+        frame = requestAnimationFrame(sample);
+      };
+      let frame = requestAnimationFrame(sample);
+      return { heights, stop: () => cancelAnimationFrame(frame) };
+    });
     await page.mouse.wheel(0, -1800);
     await expect(async () => {
       await page.mouse.wheel(0, -100);
       await expect(row).toHaveCount(1, { timeout: 100 });
     }).toPass({ intervals: [0] });
-    const heights = await sampled;
+    await expect
+      .poll(() => sampled.evaluate((s) => s.heights.length))
+      .toBeGreaterThan(1);
+    release();
+    expect(await loadedHeight()).toBeCloseTo(height, 0);
+    const heights = await sampled.evaluate((s) => {
+      s.stop();
+      return s.heights;
+    });
     for (const h of heights) expect(h).toBeCloseTo(height, 0);
   });
 }
@@ -880,10 +901,7 @@ test("Embed mirrors share the body while collapsing only their own child instanc
   await expect(body(page).locator("iframe")).toHaveCount(2);
   expect(requests()).toBe(1);
 
-  await page
-    .locator('li[data-node-id="media"]')
-    .getByRole("button", { name: "Edit link" })
-    .click();
+  await editLink(note(page, "media").getByRole("link"));
   await expect(page.getByText("Changes all 2 instances")).toBeVisible();
 });
 
@@ -968,13 +986,12 @@ for (const width of [1168, 320]) {
     });
     const row = page.locator('li[data-node-id="media"]');
     const viewport = page.locator(".outline-canvas-viewport");
-    // The pencil now trails the URL, not the row's leading edge. Bring that
-    // control into view before measuring whether interaction moves the canvas.
-    const pencil = row.getByRole("button", { name: "Edit link" });
-    await pencil.scrollIntoViewIfNeeded();
+    await note(page, "media").blur();
+    const link = note(page, "media").getByRole("link");
+    await link.scrollIntoViewIfNeeded();
     const scrollLeft = await viewport.evaluate((el) => el.scrollLeft);
     const viewportWidth = await viewport.evaluate((el) => el.clientWidth);
-    await pencil.click();
+    await editLink(link);
     const editor = page.getByRole("dialog", { name: "Edit link" });
     await expect(editor).toBeVisible();
     if (width < 768) await expect(editor).toBeVisible();
@@ -1036,7 +1053,7 @@ for (const width of [1168, 320]) {
 }
 
 for (const width of [1280, 390]) {
-  test(`pencil drafts commit together across mirrors and keep child notes at ${width}px`, async ({
+  test(`link drafts commit together across mirrors and keep child notes at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 844 });
@@ -1056,9 +1073,7 @@ for (const width of [1280, 390]) {
       },
     ]);
     await page.goto("/");
-    const pencil = note(page, "mirror").getByRole("button", {
-      name: "Edit link",
-    });
+    const link = note(page, "mirror").getByRole("link");
     const editor = page.getByRole("dialog", { name: "Edit link" });
     const settleEditor = async () => {
       if (width < 768) await expect(editor).toBeVisible();
@@ -1068,8 +1083,8 @@ for (const width of [1280, 390]) {
         // SAFETY: seedOutline owns the /api/nodes fixture's ApiNode[] contract.
         () => fetch("/api/nodes").then((r) => r.json()) as Promise<ApiNode[]>,
       );
-    await expect(pencil).toBeVisible({ timeout: 15000 });
-    await pencil.click();
+    await expect(link).toBeVisible({ timeout: 15000 });
+    await editLink(link);
     await settleEditor();
     const editedEmbedUrl = "https://vimeo.com/22439234";
     await editor.getByLabel("Link URL").fill(editedEmbedUrl);
@@ -1090,7 +1105,7 @@ for (const width of [1280, 390]) {
       text: editedEmbedUrl,
     });
     // Restore the starting resource through the same-kind edit too.
-    await pencil.click();
+    await editLink(link);
     await settleEditor();
     await editor.getByLabel("Link URL").fill(URL);
     await editor.getByRole("button", { name: "Done" }).click();
@@ -1098,8 +1113,9 @@ for (const width of [1280, 390]) {
     await page.getByRole("button", { name: "Not now" }).click();
     await expect(note(page, "note")).toHaveCount(2);
     expect(unfurls).toBe(0);
-    await pencil.focus();
+    await link.focus();
     await page.keyboard.press("Enter");
+    await page.getByRole("menuitem", { name: "Edit link" }).press("Enter");
     await expect(editor).toBeVisible();
     await settleEditor();
     await expect(editor.getByText("Changes all 2 instances")).toBeVisible();
@@ -1121,7 +1137,7 @@ for (const width of [1280, 390]) {
       text: URL,
     });
 
-    await pencil.click();
+    await editLink(link);
     await settleEditor();
     await expect(
       editor.getByRole("button", { name: "Embed", exact: true }),
@@ -1143,7 +1159,7 @@ for (const width of [1280, 390]) {
     expect(unfurls).toBe(0);
     await expect(note(page, "note")).toHaveCount(2);
 
-    await pencil.click();
+    await editLink(link);
     await settleEditor();
     const linkTile = editor.getByRole("button", {
       name: "Link Title",
@@ -1167,7 +1183,7 @@ for (const width of [1280, 390]) {
     });
     await expect(note(page, "note")).toHaveCount(2);
     expect(unfurls).toBe(0);
-    await pencil.click();
+    await editLink(link);
     await settleEditor();
     await expect(plainTile).toHaveAttribute("aria-pressed", "true");
     await editor.getByRole("button", { name: "Embed", exact: true }).click();
@@ -1228,7 +1244,7 @@ test("paragraph links convert to embeds in rows and zoomed titles", async ({
     }
     const text =
       id === "plain" ? note(page, id) : page.locator(".zoomed-title-text");
-    await text.getByRole("button", { name: "Edit link" }).click();
+    await editLink(text.getByRole("link"));
     await expect(
       editor.getByRole("button", { name: "Embed", exact: true }),
     ).toBeEnabled();
@@ -1265,7 +1281,7 @@ test("paragraph links convert to embeds in rows and zoomed titles", async ({
   await expect(note(page, "note")).toHaveCount(2);
 });
 
-test("pencil preserves surrounding prose and explains unavailable Embed", async ({
+test("editing a link preserves surrounding prose and explains unavailable Embed", async ({
   page,
 }) => {
   const prose = `Watch [My video](${URL}) with me`;
@@ -1280,7 +1296,7 @@ test("pencil preserves surrounding prose and explains unavailable Embed", async 
   ]);
   await page.goto("/");
   const editor = page.getByRole("dialog", { name: "Edit link" });
-  await note(page, "prose").getByRole("button", { name: "Edit link" }).click();
+  await editLink(note(page, "prose").getByRole("link"));
   await expect(
     editor.getByRole("button", { name: "Embed", exact: true }),
   ).toBeDisabled();
@@ -1292,16 +1308,14 @@ test("pencil preserves surrounding prose and explains unavailable Embed", async 
   await editor.getByRole("button", { name: "Plain URL" }).click();
   await editor.getByRole("button", { name: "Done" }).click();
   await expect(note(page, "prose")).toHaveText(`Watch ${URL} with me`);
-  await note(page, "prose").getByRole("button", { name: "Edit link" }).click();
+  await editLink(note(page, "prose").getByRole("link"));
   await editor.getByRole("button", { name: "Link Title", exact: true }).click();
   await editor.getByLabel("Link text").fill("Back to my title");
   await editor.getByRole("button", { name: "Done" }).click();
   await expect(note(page, "prose")).toHaveText(
     "Watch Back to my title with me",
   );
-  await note(page, "unsupported")
-    .getByRole("button", { name: "Edit link" })
-    .click();
+  await editLink(note(page, "unsupported").getByRole("link"));
   await expect(
     editor.getByRole("button", { name: "Embed", exact: true }),
   ).toBeDisabled();
@@ -1319,7 +1333,7 @@ test.describe("mobile link editor sheet", () => {
     isMobile: true,
   });
 
-  test("pencils stay beside their links without inflating line height", async ({
+  test("links offer editing without an extra button or trailing space", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 320, height: 590 });
@@ -1360,29 +1374,14 @@ test.describe("mobile link editor sheet", () => {
     await expect(note(page, "short")).toBeVisible({ timeout: 15000 });
     const prose = await note(page, "prose").boundingBox();
     for (const id of ["short", "medium", "long", "plain"]) {
-      const geometry = await note(page, id).evaluate((el) => {
-        const anchor = el.querySelector("a")!;
-        const button = el.querySelector("button")!;
-        const label = anchor.lastChild!;
-        const end = label.textContent!.length;
-        const range = document.createRange();
-        range.setStart(label, end - 1);
-        range.setEnd(label, end);
-        return {
-          text: el.getBoundingClientRect().toJSON(),
-          lastGlyph: range.getBoundingClientRect().toJSON(),
-          button: button.getBoundingClientRect().toJSON(),
-          icon: button.firstElementChild!.getBoundingClientRect().toJSON(),
-        };
-      });
-      expect(geometry.button.y).toBeLessThan(geometry.lastGlyph.bottom);
-      expect(geometry.button.bottom).toBeGreaterThan(geometry.lastGlyph.y);
-      expect(geometry.icon.x - geometry.lastGlyph.right).toBeGreaterThanOrEqual(
-        0,
+      const row = note(page, id);
+      await expect(row.getByRole("button")).toHaveCount(0);
+      await expect(row.getByRole("link")).toHaveCSS(
+        "padding-inline-end",
+        "0px",
       );
-      expect(geometry.icon.x - geometry.lastGlyph.right).toBeLessThan(12);
       if (id === "short" || id === "medium")
-        expect(geometry.text.height).toBeCloseTo(prose!.height, 0);
+        expect((await row.boundingBox())!.height).toBeCloseTo(prose!.height, 0);
     }
     // A favicon at the end of a nearly full line must move with the URL's
     // first glyph, without turning the entire URL into an unbreakable run.
@@ -1404,13 +1403,9 @@ test.describe("mobile link editor sheet", () => {
     expect(start.icon.bottom).toBeGreaterThan(start.glyph.y);
     expect(start.glyph.x - start.icon.right).toBeLessThan(6);
     expect(start.glyph.right).toBeLessThanOrEqual(start.cell.right);
-    // The vertically expanded touch area opens the sheet without contributing
-    // 44px to the text's line box or stealing horizontal space from the link.
-    const pencil = note(page, "short").getByRole("button", {
-      name: "Edit link",
-    });
-    const box = await pencil.boundingBox();
-    await page.touchscreen.tap(box!.x + box!.width / 2, box!.y - 5);
+    const link = note(page, "short").getByRole("link");
+    await link.tap();
+    await page.getByRole("menuitem", { name: "Edit link" }).tap();
     const editor = page.getByRole("dialog", { name: "Edit link" });
     await expect(editor).toBeVisible();
     await expect
@@ -1419,7 +1414,7 @@ test.describe("mobile link editor sheet", () => {
       )
       .toBe(await page.evaluate(() => innerHeight - 8));
     await editor.getByRole("button", { name: "Cancel", exact: true }).tap();
-    await expect(pencil).toBeFocused();
+    await expect(link).toBeFocused();
 
     await placeCaret(note(page, "short"), "end");
     const chip = note(page, "short").getByRole("button", { name: "Edit link" });
@@ -1439,7 +1434,7 @@ test.describe("mobile link editor sheet", () => {
     await expect(editor).toBeVisible();
   });
 
-  test("native dismissals discard the draft and restore its pencil", async ({
+  test("native dismissals discard the draft and restore focus to the link", async ({
     page,
   }) => {
     const source = `[My video](${URL})`;
@@ -1447,12 +1442,11 @@ test.describe("mobile link editor sheet", () => {
       { id: "link", parentId: null, prevSiblingId: null, text: source },
     ]);
     await page.goto("/");
-    const pencil = note(page, "link").getByRole("button", {
-      name: "Edit link",
-    });
+    const link = note(page, "link").getByRole("link");
     const editor = page.getByRole("dialog", { name: "Edit link" });
     for (const dismiss of ["Cancel", "Escape", "backdrop", "swipe"]) {
-      await pencil.tap();
+      await link.tap();
+      await page.getByRole("menuitem", { name: "Edit link" }).tap();
       await expect(editor).toBeVisible();
       await expect
         .poll(() =>
@@ -1497,7 +1491,7 @@ test.describe("mobile link editor sheet", () => {
       } else
         await editor.getByRole("button", { name: dismiss, exact: true }).tap();
       await expect(editor, dismiss).toHaveCount(0);
-      await expect(pencil).toBeFocused();
+      await expect(link).toBeFocused();
       const nodes = await page.evaluate(
         // SAFETY: seedOutline owns the /api/nodes fixture's ApiNode[] contract.
         () => fetch("/api/nodes").then((r) => r.json()) as Promise<ApiNode[]>,
@@ -1519,7 +1513,8 @@ test.describe("mobile link editor sheet", () => {
       },
     ]);
     await page.goto("/");
-    await note(page, "link").getByRole("button", { name: "Edit link" }).tap();
+    await note(page, "link").getByRole("link").tap();
+    await page.getByRole("menuitem", { name: "Edit link" }).tap();
     const editor = page.getByRole("dialog", { name: "Edit link" });
     await expect(editor).toBeVisible();
     await editor.getByLabel("Link text").fill("Keep my draft");

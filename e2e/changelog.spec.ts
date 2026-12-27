@@ -2,10 +2,15 @@ import { expect, test, type Page } from "@playwright/test";
 import { Schema } from "effect";
 import { readFileSync } from "node:fs";
 
-import { openSeededOutline, seedOutline, STANDARD_TREE } from "./fixtures";
+import {
+  findInput,
+  openSeededOutline,
+  seedOutline,
+  STANDARD_TREE,
+} from "./fixtures";
 
 /**
- * The changelog (ADR 0046): a "What’s new" dialog reached from the App menu and
+ * The changelog: a "What’s new" dialog reached from the App menu and
  * Cmd+K, with an unread signal (a dot on the avatar, plus emphasis on the
  * "What’s new" item) driven by a synced cursor.
  *
@@ -102,7 +107,9 @@ test("release notes fit narrow screens and keep older releases reachable", async
   await page.setViewportSize({ width: 314, height: 591 });
   await load(page, cursor("0.1.0"));
   await page.keyboard.press("ControlOrMeta+k");
+  await expect(findInput(page)).toBeFocused();
   await page.keyboard.type("changelog");
+  await expect(page.getByRole("option", { name: /What's new/ })).toBeVisible();
   await page.keyboard.press("Enter");
   const popup = dialog(page);
   await expect(popup).toBeVisible();

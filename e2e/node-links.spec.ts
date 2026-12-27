@@ -7,7 +7,7 @@ import {
   type SeedNode,
 } from "./fixtures";
 
-// Node links + backlinks (ADR 0032): a `[[nodeId]]` token renders as a chip
+// Node links + backlinks: a `[[nodeId]]` token renders as a chip
 // showing the TARGET's live text (Seam A widget), click zooms to the target
 // (Seam B), `[[` opens the picker (Seam H), and the zoomed view shows a quiet
 // "{n} backlinks" line opening the jump list (core chrome).
@@ -43,6 +43,45 @@ async function caretAtEnd(page: Page, id: string) {
   await placeCaret(text(page, id), "end");
 }
 
+test.describe("task links", () => {
+  test.use({
+    hasTouch: true,
+    isMobile: true,
+    viewport: { width: 390, height: 660 },
+  });
+  test("a task link toggles only its target, keeps the caret and still zooms by label", async ({
+    page,
+  }) => {
+    await seedOutline(
+      page,
+      TREE.map((node) =>
+        node.id === TARGET ? { ...node, isTask: true } : node,
+      ),
+    );
+    await openSeededOutline(page, { anchorId: TARGET });
+    const chip = chipIn(page, REF);
+    const check = chip.getByRole("checkbox", { name: "Project Phoenix" });
+    await expect(check).not.toBeChecked();
+    await caretAtEnd(page, REF);
+    const rowHeight = await text(page, REF).evaluate((el) => el.clientHeight);
+    await check.click();
+    await expect(check).toBeChecked();
+    expect(await text(page, REF).evaluate((el) => el.clientHeight)).toBe(
+      rowHeight,
+    );
+    await expect(text(page, TARGET)).toHaveAttribute("data-completed", "true");
+    await expect(text(page, REF)).toBeFocused();
+    await page.keyboard.type("!");
+    await expect(text(page, REF)).toHaveText("kickoff for Project Phoenix!");
+    await expect(chip).toHaveAttribute("data-src", `[[${TARGET}]]`);
+    await check.press("Space");
+    await expect(text(page, TARGET)).toHaveAttribute("data-completed", "false");
+    // Chromium can redirect a tap on the first letter to the nearby checkbox.
+    await chip.getByText("Project Phoenix").tap({ position: { x: 2, y: 10 } });
+    await expect(page).toHaveURL(new RegExp(TARGET));
+  });
+});
+
 test("a copied node URL pastes as a live link, follows a rename, and returns through backlinks", async ({
   page,
   context,
@@ -72,7 +111,7 @@ test("a copied node URL pastes as a live link, follows a rename, and returns thr
   await expect(page.getByRole("menu", { name: "Paste as" })).toHaveCount(0);
 
   // Rename the target: every chip updates -- the label is the target's text
-  // read live, not a snapshot (the id-in-source model, ADR 0032).
+  // read live, not a snapshot (the id-in-source model).
   await caretAtEnd(page, TARGET);
   await page.keyboard.type(" v2");
   await expect(chip).toContainText("Project Phoenix v2");
@@ -252,11 +291,18 @@ test("paste choices disable cyclic mirrors and leave child-bearing nodes inline"
   await text(page, "indirect").waitFor({ state: "visible" });
   await caretAtEnd(page, "indirect");
   await page.keyboard.press("ControlOrMeta+v");
-  await expect(
-    menu.getByRole("menuitem", { name: "Mirror node" }),
-  ).toBeDisabled();
+  const link = menu.getByRole("menuitem", { name: "Link to node" });
+  const mirror = menu.getByRole("menuitem", { name: "Mirror node" });
+  await expect(link).toBeFocused();
+  await expect(mirror).toBeDisabled();
   await expect(menu).toContainText("A mirror here would create a cycle.");
+  // Disabled menu items take keyboard focus but cannot be activated.
   await page.keyboard.press("ArrowDown");
+  await expect(mirror).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(mirror).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(link).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(menu).toHaveCount(0);
   await expect(chipIn(page, "indirect")).toBeVisible();
@@ -357,6 +403,9 @@ test("an empty zoomed title can become a mirror without navigating away", async 
   ]);
   await page.goto("/blank");
   const title = page.locator(".zoomed-title .node-text");
+  // A full navigation can cancel an optimistic edit before the fixture saves it.
+  const savedNodes = () =>
+    page.evaluate(async () => (await fetch("/api/nodes")).json());
   await expect(title).toBeVisible();
   await placeCaret(title, "end");
   const url = new URL(`/${TARGET}`, page.url()).href;
@@ -371,6 +420,9 @@ test("an empty zoomed title can become a mirror without navigating away", async 
   ).toBeVisible();
   await expect(text(page, "child")).toHaveText("Shared child");
   await expect(page).toHaveURL(/\/blank$/);
+  await expect
+    .poll(savedNodes)
+    .toContainEqual(expect.objectContaining({ id: "blank", mirrorOf: TARGET }));
   await page.goto("/blank?q=Shared");
   await title.waitFor({ state: "visible" });
   await expect(text(page, "child")).toHaveText("Shared child");
@@ -396,6 +448,12 @@ test("an empty zoomed title can become a mirror without navigating away", async 
       hasText: "Appended shared child",
     }),
   ).toBeVisible();
+  await expect.poll(savedNodes).toContainEqual(
+    expect.objectContaining({
+      parentId: TARGET,
+      text: "Appended shared child",
+    }),
+  );
   await page.goto("/");
   await expect(text(page, TARGET)).toHaveText("Project Phoenix revised");
   await expect(text(page, "blank")).toHaveText("Project Phoenix revised");
@@ -421,6 +479,9 @@ test("an empty zoomed title can become a mirror without navigating away", async 
   await move.getByPlaceholder("Move under...").fill("kickoff");
   await move.getByRole("option").filter({ hasText: "kickoff" }).click();
   await expect(move).not.toBeVisible();
+  await expect
+    .poll(savedNodes)
+    .toContainEqual(expect.objectContaining({ id: "blank", parentId: REF }));
   await page.goto("/");
   await expect(page.locator('li[data-node-id="blank"]')).toHaveAttribute(
     "data-parent-id",
@@ -438,6 +499,9 @@ test("an empty zoomed title can become a mirror without navigating away", async 
     .getByRole("option")
     .filter({ hasText: "Delete this node and its subtree" })
     .click();
+  await expect
+    .poll(savedNodes)
+    .not.toContainEqual(expect.objectContaining({ id: "blank" }));
   await page.goto("/");
   await text(page, TARGET).waitFor({ state: "visible" });
   await expect(text(page, TARGET)).toHaveText("Project Phoenix revised");

@@ -25,6 +25,7 @@ import {
 import { useTree } from "../data/useTree";
 import { searchAnnotation, usePluginChrome } from "../plugins/registry";
 import { requestFlashAfterNav } from "./flash-node";
+import { highlightSearchText } from "./highlight-search-text";
 import {
   setMoveDialogOpener,
   type MoveDialogClose,
@@ -52,7 +53,7 @@ import {
  * the move mutation -- rather than only navigating.
  *
  * Drives ONE node (`/move`) or several at once -- node multi-selection's Move
- * action passes the selected root run (ADR 0018), moved together as one atomic
+ * action passes the selected root run, moved together as one atomic
  * batch. The candidate list excludes the union of every moved node's subtree.
  *
  * The empty-query state lists **bookmarks** (same as the quick-switcher), since
@@ -84,7 +85,7 @@ const BOOKMARKS_HEADING = (
  * NO data. The data-driven dialog ({@link MoveDialogInner}, which calls
  * `useTree`) is mounted client-only -- this lives in `__root.tsx`, outside the
  * route error boundary, so its `useLiveQuery` would otherwise hard-fail the `/`
- * prerender (SPA mode, ADR 0004). Same guard as the quick-switcher.
+ * prerender (SPA mode). Same guard as the quick-switcher.
  */
 export function MoveDialog() {
   const [targets, setTargets] = useState<string[] | null>(null);
@@ -119,13 +120,13 @@ export function MoveDialog() {
       nodeIds={targets}
       mode={mode}
       focusSearch={focusSearch}
-      onOpenChange={(next, picked = false) => {
+      onOpenChange={(next, picked = false, changed = false) => {
         if (!next) {
           setTargets(null);
           setQuery("");
           const close = onClose.current;
           onClose.current = null;
-          close?.(picked);
+          close?.(picked, changed);
         }
       }}
       query={query}
@@ -147,7 +148,7 @@ function MoveDialogInner({
   /** False leaves the search box unfocused on open (no phone keyboard). */
   focusSearch: boolean;
   /** `picked` is true when a destination was chosen, not a dismissal. */
-  onOpenChange: (next: boolean, picked?: boolean) => void;
+  onOpenChange: (next: boolean, picked?: boolean, changed?: boolean) => void;
   query: string;
   setQuery: (q: string) => void;
 }) {
@@ -172,7 +173,7 @@ function MoveDialogInner({
       // Move can't drop a branch into itself, so exclude the node's own subtree.
       // Mirror can't window content that contains the mirror, so exclude the
       // SOURCE's subtree (a mirror's source, not the mirror) -- listing either
-      // would be a dead press the mutation guards anyway (ADR 0022). For a plain
+      // would be a dead press the mutation guards anyway. For a plain
       // node the two roots coincide.
       const rootId = mode === "mirror" ? trueSourceOf(index, id) : id;
       for (const sub of subtreeIds(index, rootId)) excluded.add(sub);
@@ -234,11 +235,11 @@ function MoveDialogInner({
   function mirror(targetId: string | null) {
     if (!nodeIds || nodeIds.length === 0) return;
     const ids = nodeIds;
-    onOpenChange(false, true);
     const drop = capture(index, ids[0]!, null, { label: "mirror" });
     const made = runStructural(() => {
       return mirrorManyNodes(targetId, ids);
     });
+    onOpenChange(false, true, !!made);
     // Nothing created => every source would have cycled (or vanished); the
     // captured undo point is dead, so discard it.
     if (!made) {
@@ -255,14 +256,13 @@ function MoveDialogInner({
   function move(targetId: string | null) {
     if (!nodeIds || nodeIds.length === 0) return;
     const ids = nodeIds;
-    onOpenChange(false, true);
     // Append the whole run as the destination's last children (or last top-level
-    // for Home), in ONE atomic batch (moveManyNodes keeps their relative order
-    // and rebuilds the index per move so the sibling chain stays intact).
+    // for Home), preserving their relative order in one atomic batch.
     const drop = capture(index, ids[0]!, null, { label: "move" });
     const moved = runStructural(() => {
       return moveManyNodes(targetId, ids);
     });
+    onOpenChange(false, true, !!moved);
     // A no-op move (already at the exact destination) still captured an undo
     // point; discard it so Cmd+Z doesn't look dead and redo history survives.
     if (!moved) {
@@ -403,7 +403,7 @@ function DestinationRow({
             node.completed && "text-muted-foreground line-through",
           )}
         >
-          {highlight(title, textMatchIndices(matches))}
+          {highlightSearchText(title, matches)}
           {annotation && (
             <span className="ms-1 text-muted-foreground">({annotation})</span>
           )}
@@ -416,38 +416,4 @@ function DestinationRow({
       </div>
     </CommandItem>
   );
-}
-
-/** The `text`-key match's index ranges, if any. */
-function textMatchIndices(
-  matches?: readonly FuseResultMatch[],
-): readonly [number, number][] | undefined {
-  return matches?.find((m) => m.key === "text")?.indices;
-}
-
-/**
- * Wrap the matched character ranges in <mark>. Fuse ranges are inclusive and
- * sorted; everything outside them renders plain. Mirrors node-switcher.
- */
-function highlight(
-  text: string,
-  ranges?: readonly [number, number][],
-): ReactNode {
-  if (!ranges || ranges.length === 0) return text;
-  const parts: ReactNode[] = [];
-  let last = 0;
-  ranges.forEach(([start, end]) => {
-    if (start > last) parts.push(text.slice(last, start));
-    parts.push(
-      <mark
-        key={`${start}-${end}`}
-        className="rounded-mark bg-primary/20 px-px text-foreground"
-      >
-        {text.slice(start, end + 1)}
-      </mark>,
-    );
-    last = end + 1;
-  });
-  if (last < text.length) parts.push(text.slice(last));
-  return parts;
 }

@@ -1,4 +1,4 @@
-// Quick-add: a distraction-free capture surface (ADR 0049). Core chrome mounted
+// Quick-add: a distraction-free capture surface. Core chrome mounted
 // once in `__root.tsx`, opened by the bare "q" hotkey (Todoist parity -- fired
 // only when you're not typing) / a Cmd+K action / the phone header button. It captures a
 // REAL node in one gesture and never shows you Today unless you choose to look:
@@ -6,7 +6,7 @@
 //  - The node is BORN on the first keystroke in the current destination, edited
 //    live-synced. An untouched or fully-cleared capture leaves NOTHING behind
 //    (discard-if-empty).
-//  - Enter = commit & CLOSE (ADR 0049 amendment): files the single node and
+//  - Enter = commit & CLOSE: files the single node and
 //    dismisses the overlay. If you're NOT viewing the destination (the current
 //    zoom root differs from where it landed), a sonner toast confirms it with a
 //    "Go there" action that zooms to the destination. An empty Enter just closes.
@@ -24,7 +24,7 @@
 //  - Once a capture is BORN, the node's before-text slots (Seam F -- the todos
 //    checkbox et al.) render inline in the mini-editor, mirroring ZoomedTitle, so
 //    `/todo` shows a real checkbox. Decoration only -- no structural nav leaks.
-//  - Every commit and live-move is ONE `runStructural` batch (ADR 0009).
+//  - Every commit and live-move is ONE `runStructural` batch.
 //
 // The surface is a full mini single-node editor (`MiniNodeEditor`) so #tags,
 // [[links, /paragraph, emphasis/highlight/spoiler, folding, and the caret menus
@@ -57,7 +57,11 @@ import {
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 
+import { ActionButton } from "@/components/ui/action-button";
+import { Button } from "@/components/ui/button";
+import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import {
+  AttachmentIcon,
   ChevronDownIcon,
   EnterIcon,
   HomeIcon,
@@ -95,22 +99,36 @@ import {
 } from "../data/mutations";
 import { isNodesLimitError } from "../data/nodes-client-effect";
 import { appRuntime } from "../data/runtime";
-import { notifySaveFailed } from "../data/save-failure";
+import { keepDraft, notifySaveFailed } from "../data/save-failure";
 import { runStructural, runStructuralTracked } from "../data/structural";
 import {
   buildTreeIndex,
   childrenOf,
   createId,
   createNode,
+  isNodeLocked,
   type Node,
   type TreeIndex,
 } from "../data/tree";
 import { getTreeIndex, useNode } from "../data/tree-store";
 import { getViewRootId } from "../data/view-state";
-import { hasWindow } from "../env";
 import { useCoarsePointer } from "../hooks/use-coarse-pointer";
 import { useKeyboardViewport } from "../hooks/use-keyboard-viewport";
 import { useIsMobile } from "../hooks/use-mobile";
+import {
+  Attachments,
+  ImageThumbnails,
+  imagePreviewText,
+} from "../plugins/images";
+import {
+  type ImageContext,
+  attachmentSheet,
+  pickFiles,
+  discardUploads,
+  hasBlockingUploads,
+  dragImages,
+  dropImages,
+} from "../plugins/images/upload";
 import {
   afterPaste,
   getCaptureDestination,
@@ -123,6 +141,7 @@ import {
   captureTextHistory,
   runHistoryRestoreE,
   takeTextHistory,
+  useHistoryState,
 } from "./history-restore";
 import { decorate, setSelectionOffsets, readSource } from "./inline-code";
 import { useMenus } from "./menu-engine";
@@ -164,7 +183,7 @@ interface PickTarget {
   label: string;
 }
 
-// --- The curated slash palette (ADR 0049) ----------------------------------
+// --- The curated slash palette ----------------------------------
 //
 // Text-authoring only: Select (quick-add has no outline to select in) and the structural verbs (core Move/Mirror/Delete and the
 // row verbs Move up/down, Collapse/Expand, Zoom in, daily's
@@ -207,6 +226,7 @@ export interface MiniEditorHandle {
   focus(): void;
   clear(): void;
   readText(): string;
+  syncAttachment(text: string): void;
   restore(
     text: string,
     caret?: { start: number; end: number; backward?: boolean } | null,
@@ -221,7 +241,7 @@ export interface MiniEditorHandle {
  *  while the daily claim settles -- the DOM already holds the typed char, so the
  *  keystroke never blocks).
  *
- *  DRIFT OBLIGATION (ADR 0049): this handler block deliberately MIRRORS
+ *  DRIFT OBLIGATION: this handler block deliberately MIRRORS
  *  `ZoomedTitle`'s contentEditable wiring (onInput/onPaste/onCopy/onCut/onFocus/
  *  onBlur/onKeyDown + the slash/menus engines + the caret-reveal watcher + the
  *  `*:before-text` node slots -- the THIRD render path for a node's decorations,
@@ -271,7 +291,7 @@ const MiniNodeEditor = forwardRef<
     endComposition,
   } = useInputDecoration(ref);
   const caretReveal = useCaretReveal(composingRef, syncedRef);
-  // Backspace at or inside a quote's `> ` unquotes the draft (ADR 0079).
+  // Backspace at or inside a quote's `> ` unquotes the draft.
   useQuoteMarkerBackspace(ref, onText);
   const { slotsByPosition } = usePluginChrome();
   const ownsFormatEditable = useCallback(
@@ -292,10 +312,16 @@ const MiniNodeEditor = forwardRef<
       focus: () => ref.current?.focus(),
       clear: () => {
         const el = ref.current;
-        if (el) el.textContent = "";
+        if (el) decorate(el, "", null, false);
         syncedRef.current = "";
       },
       readText: () => (ref.current ? readSource(ref.current) : ""),
+      syncAttachment: (text) => {
+        const el = ref.current;
+        if (!el) return;
+        decorate(el, text, null, document.activeElement === el);
+        syncedRef.current = text;
+      },
       restore: (text, caret) => {
         const el = ref.current;
         if (!el) return;
@@ -331,11 +357,11 @@ const MiniNodeEditor = forwardRef<
     onTextChange: onText,
   });
 
-  // Text-authoring keymap ONLY (ADR 0049): the plugin keymaps (emphasis Mod+B/I/
+  // Text-authoring keymap ONLY: the plugin keymaps (emphasis Mod+B/I/
   // U, highlight, spoiler, todos toggle) all format text or node state -- none is
   // structural nav (indent/move/zoom are core-reserved keys we never wire here).
   //
-  // Enter = commit & CLOSE; Cmd+Enter = commit & keep going (ADR 0049 amendment).
+  // Enter = commit & CLOSE; Cmd+Enter = commit & keep going.
   // Cmd+Enter is claimed OUTRIGHT here, so the mini-editor DROPS the title path's
   // two Mod+Enter behaviors: the inline-link-open special case AND todos'
   // toggle-task keymap contribution (filtered out below). Todo toggle stays
@@ -345,7 +371,14 @@ const MiniNodeEditor = forwardRef<
     [
       { hotkey: "Enter", callback: () => onCommit() },
       { hotkey: "Mod+Enter", callback: () => onCommitNext() },
-      { hotkey: "Escape", callback: () => onEscape() },
+      {
+        hotkey: "Escape",
+        callback: (event) => {
+          // Don't ask twice via the dialog's document listener on cancel.
+          event.stopPropagation();
+          onEscape();
+        },
+      },
       ...keymapSpecs
         .filter((k) => k.hotkey !== "Mod+Enter")
         .map((k) => ({
@@ -364,7 +397,7 @@ const MiniNodeEditor = forwardRef<
   // PLACEHOLDER_NODE (a fake id), whose `getCtx().mutations` would target the
   // placeholder; a slot's own onChange must never fire against it. Node-state is
   // queued as an intent until born (runNodeIntent), so `/todo` on an unborn draft
-  // sets no checkbox yet -- it appears the instant the node is real (ADR 0049).
+  // sets no checkbox yet -- it appears the instant the node is real.
   const born = node.id !== PLACEHOLDER_NODE.id;
   const beforeTextSlots: readonly SlotSpec[] = born
     ? (slotsByPosition.get("title:before-text") ?? [])
@@ -405,7 +438,7 @@ const MiniNodeEditor = forwardRef<
         onPaste={(e) => {
           const el = e.currentTarget;
           // `structural=null`: a multi-line paste joins with spaces rather than
-          // creating a subtree -- the capture stays a single node (ADR 0049;
+          // creating a subtree -- the capture stays a single node (
           // markdown-tree paste is the outline's). Post-paste work waits for
           // this draft's real, persisted ID, even if capture closes meanwhile.
           const next = pasteIntoBullet(
@@ -468,7 +501,7 @@ const MiniNodeEditor = forwardRef<
 //
 // Reuses `/move`'s target-search config + candidate builder (node-target-search.ts,
 // so the two pickers can't rank the same query differently) -- but INLINE, not a
-// modal-over-modal (ADR 0049). Picking calls `onPick` with the chosen
+// modal-over-modal. Picking calls `onPick` with the chosen
 // destination; "Top level" is the Home option.
 
 const TARGET_LIMIT = 30;
@@ -559,8 +592,7 @@ function CaptureTargetPicker({
 }
 
 /** The destination selector: a trigger button whose press opens the {@link
- *  CaptureTargetPicker} in an origin-aware popover ANCHORED to the button (ADR
- *  0049 refinement -- was an in-place swap that shoved the capture text around).
+ *  CaptureTargetPicker} in an origin-aware popover ANCHORED to the button (was an in-place swap that shoved the capture text around).
  *  Shared by the current-draft chip and each session row, so the two rank the
  *  same query identically and neither reflows the overlay when picking. Base UI's
  *  Popover scales from `--transform-origin` and knows it's a child popup of the
@@ -587,7 +619,6 @@ function DestinationButton({
 }) {
   const [open, setOpen] = useState(false);
   const mobile = useIsMobile();
-  const pending = useRef<PickTarget | null>(null);
   return (
     <Popover title="Capture destination" open={open} onOpenChange={setOpen}>
       <PopoverTrigger className={triggerClassName} title={title} {...dataProps}>
@@ -598,21 +629,16 @@ function DestinationButton({
         sideOffset={6}
         appearance="flush"
         className="w-80 max-w-[calc(100vw-2rem)] gap-0"
-        onAfterClose={() => {
-          const target = pending.current;
-          pending.current = null;
-          if (target) onPick(target);
-        }}
       >
         <CaptureTargetPicker
           index={index}
           excludeId={excludeId}
           onPick={(target) => {
-            // Let the native child sheet restore focus before the capture
-            // engine returns to the draft. Desktop's popover is unchanged.
-            if (mobile) pending.current = target;
-            setOpen(false);
-            if (!mobile) onPick(target);
+            // Release the child focus trap while iOS still accepts focus
+            // from this tap. Waiting for the exit animation hides the keyboard.
+            if (mobile) flushSync(() => setOpen(false));
+            else setOpen(false);
+            onPick(target);
           }}
           onCancel={() => setOpen(false)}
         />
@@ -637,10 +663,11 @@ function SessionCaptureRow({
   const node = useNode(id);
   // A discarded capture (undo, or a later empty-clear) drops out of the list.
   if (!node) return null;
-  const text = node.text.trim() || "Untitled";
+  const text = imagePreviewText(node.text).trim() || "Untitled";
   return (
     <li className="group flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm hover:bg-muted">
       <EnterIcon className="size-3.5 shrink-0 text-muted-foreground/60" />
+      <ImageThumbnails text={node.text} compact />
       <span className="min-w-0 flex-1 truncate">{text}</span>
       <DestinationButton
         index={index}
@@ -662,13 +689,25 @@ interface Capture {
   label: string;
 }
 
+function finishUploads(scope: string) {
+  if (hasBlockingUploads(scope)) {
+    toast("Finish uploading or remove the pending files first.");
+    return false;
+  }
+  // Only rejected files remain. Clear them before switching drafts or
+  // closing, so the discard prompt never treats them as pending work.
+  discardUploads(scope);
+  return true;
+}
+
 /** A single in-progress capture. Self-contained so committing can hand the old
  *  draft off (its born finishes against its OWN text) and start a fresh one
- *  synchronously (ADR 0049). Every field a born reads lives HERE, not in shared
+ *  synchronously. Every field a born reads lives HERE, not in shared
  *  mutable overlay state, so concurrent drafts and a slow resolve can't corrupt
  *  each other. */
 interface DraftState {
   scope: string;
+  editVersion: number;
   finished: boolean;
   lastId: string | null;
   birthHistory: ReturnType<typeof takeTextHistory> | null;
@@ -697,6 +736,7 @@ interface DraftState {
 function makeDraft(resolveParent: () => Promise<string | null>): DraftState {
   return {
     scope: createId(),
+    editVersion: 0,
     finished: false,
     lastId: null,
     birthHistory: null,
@@ -718,17 +758,20 @@ function QuickAddOverlay({
 }) {
   const { daily } = useEditorFeatures();
   const [overlay, setOverlay] = useState<ReactNode>(null);
-  // The off-page toast's "Go there" zooms to the destination (ADR 0049
-  // amendment). Quick-add is mounted in `__root.tsx`, inside the router, so the
+  // The off-page toast's "Go there" zooms to the destination.
+  // Quick-add is mounted in `__root.tsx`, inside the router, so the
   // TanStack navigate is available here just as it is to move-dialog/daily.
   const navigate = useNavigate();
-  // Position signal (ADR 0030): lift the panel above the software keyboard on a
-  // coarse pointer; a fine pointer centers it and ignores the offset.
   const coarse = useCoarsePointer();
+  const mobile = useIsMobile();
+  // Switching portals on rotation would replace the live contentEditable.
+  const [sheet] = useState(mobile || coarse);
+  const { busy } = useHistoryState();
   const { height, offsetTop } = useKeyboardViewport();
-  const keyboardOffset = hasWindow()
-    ? Math.max(0, window.innerHeight - (height + offsetTop))
-    : 0;
+  const below = Math.max(
+    0,
+    document.documentElement.clientHeight - height - offsetTop,
+  );
 
   // The destination for the CURRENT draft (resets to the default per node). The
   // default is the LAZY provider (label known now, node created only at born) --
@@ -736,17 +779,18 @@ function QuickAddOverlay({
   // live value at event time.
   const [dest, setDest] = useState<CaptureDestination>(getCaptureDestination);
   const destRef = useRef(dest);
-  destRef.current = dest;
   const defaultRef = useRef<CaptureDestination>(dest);
 
-  // The current draft (ADR 0049). Born LAZILY on the first keystroke: the typed
+  // The current draft. Born LAZILY on the first keystroke: the typed
   // char is already in the DOM (native contentEditable) and the destination
   // resolve (the daily atomic claim) is awaited OFF the keystroke path, so typing
   // never blocks. The draft owns ALL state a born reads (text/target/intents),
   // so committing starts a fresh draft immediately while the previous born
   // finishes against its OWN object.
-  const draftRef = useRef<DraftState | null>(null);
-  draftRef.current ??= makeDraft(destRef.current.resolve);
+  const [currentDraft, setCurrentDraft] = useState(() =>
+    makeDraft(dest.resolve),
+  );
+  const draftRef = useRef(currentDraft);
   useEffect(() => {
     const previous = defaultRef.current;
     const next = getCaptureDestination();
@@ -766,6 +810,8 @@ function QuickAddOverlay({
   }, [daily]);
   // `draftId` mirrors the CURRENT draft's settled id, for rendering its node.
   const [draftId, setDraftId] = useState<string | null>(null);
+  // Enable the next capture on input, even if Today is still resolving.
+  const [hasText, setHasText] = useState(false);
 
   const [captures, setCaptures] = useState<Capture[]>([]);
 
@@ -783,10 +829,11 @@ function QuickAddOverlay({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (draftRef.current) discardUploads(draftRef.current.scope);
     };
   }, []);
 
-  // Live-move a node under a new parent as ONE atomic batch (ADR 0009). Skips the
+  // Live-move a node under a new parent as ONE atomic batch. Skips the
   // undo point when nothing actually moved (re-picking the same parent), via the
   // move-dialog drop-on-no-op pattern -- SAFE here because the capture we just
   // pushed is guaranteed the stack top (relocate is atomic, nothing between).
@@ -814,6 +861,15 @@ function QuickAddOverlay({
   // created AND the cached promise is released so a later keystroke can retry.
   const startBorn = useCallback((d: DraftState): Promise<string | null> => {
     if (d.promise) return d.promise;
+    // After dismissal or Save & add another, the editor no longer holds this
+    // text. Use the account's Review screen rather than retrying a write
+    // whose acknowledgement may have been lost.
+    function recoverFinishedDraft() {
+      if (!d.finished || !d.text.trim()) return false;
+      keepDraft(d.scope, d.text);
+      notifySaveFailed(null);
+      return true;
+    }
     const prev = createChainRef.current;
     const p = (async (): Promise<string | null> => {
       await prev; // preserve create order across drafts (bug 6)
@@ -831,7 +887,7 @@ function QuickAddOverlay({
       try {
         resolved = await d.resolveParent();
       } catch (err) {
-        if (!isNodesLimitError(err)) {
+        if (!recoverFinishedDraft() && !isNodesLimitError(err)) {
           toast.error(`Couldn’t open ${destRef.current.label}`, {
             id: "quick-add-destination-failed",
             description: "Check your connection and try again.",
@@ -850,7 +906,7 @@ function QuickAddOverlay({
       // same batch as the insert -- so the node is born with its state in ONE
       // atomic op. Applying them AFTER (a separate PATCH) races the insert POST
       // on the wire: the field edit can reach the DO before the node exists there
-      // and be lost. Coalescing into one batch removes the race (ADR 0009).
+      // and be lost. Coalescing into one batch removes the race.
       const intents = d.intents;
       d.intents = [];
       const { persisted } = runStructuralTracked(() => {
@@ -874,7 +930,7 @@ function QuickAddOverlay({
       try {
         await persisted;
       } catch (error) {
-        notifySaveFailed(error);
+        if (!recoverFinishedDraft()) notifySaveFailed(error);
         d.id = null;
         return null;
       }
@@ -896,16 +952,18 @@ function QuickAddOverlay({
 
   // Born-aware text writer for the CURRENT draft: the first non-empty input kicks
   // off the lazy born; later inputs are direct field PATCHes (never structural --
-  // the keystroke path must not await an echo, ADR 0009). Always records the
+  // the keystroke path must not await an echo). Always records the
   // latest text so an in-flight born creates with everything typed so far.
   const commitText = useCallback(
-    (text: string) => {
+    (text: string, onRollback?: () => void) => {
       const d = draftRef.current!;
+      d.editVersion++;
       d.text = text;
+      setHasText(text.trim() !== "");
       if (d.id) {
         if (getTreeIndex().byId.get(d.id)?.text === text) return;
         captureTextHistory(d.id, d.scope);
-        setText(d.id, text);
+        setText(d.id, text, onRollback);
         return;
       }
       if (text.trim() === "") return;
@@ -957,21 +1015,29 @@ function QuickAddOverlay({
   }, []);
 
   const replayDraft = useCallback(
-    (kind: "undo" | "redo") =>
+    (kind: "undo" | "redo", toastGuard?: (index: TreeIndex) => boolean) =>
       Effect.gen(function* () {
         const d = draftRef.current!;
         const birth = d.promise;
         if (birth) yield* Effect.promise(() => birth);
         if (draftRef.current !== d || !mountedRef.current) return;
-        const plan = yield* runHistoryRestoreE(kind, d.id, () => {}, d.scope);
+        const plan = yield* runHistoryRestoreE(
+          kind,
+          d.id,
+          () => {},
+          d.scope,
+          toastGuard,
+        );
         if (!plan) return;
         if (draftRef.current !== d || !mountedRef.current) return;
         const restored = d.lastId ? getTreeIndex().byId.get(d.lastId) : null;
         d.id = restored?.id ?? null;
         d.text = restored?.text ?? "";
+        setHasText(d.text.trim() !== "");
         if (!d.id) d.promise = null;
         setDraftId(d.id);
-        editorRef.current?.restore(d.text, plan.location?.caret);
+        if (toastGuard) editorRef.current?.syncAttachment(d.text);
+        else editorRef.current?.restore(d.text, plan.location?.caret);
       }),
     [editorRef],
   );
@@ -983,12 +1049,20 @@ function QuickAddOverlay({
   const resetDraft = useCallback(() => {
     const destination = getCaptureDestination();
     defaultRef.current = destination;
+    destRef.current = destination;
     draftRef.current = makeDraft(destination.resolve);
+    setHasText(false);
     setDraftId(null);
     setDest(destination);
-    editorRef.current?.clear();
+    // iOS keeps predicting the previous word when only the DOM text is
+    // cleared. Focus a fresh editing host within the same tap instead.
+    if (sheet) flushSync(() => setCurrentDraft(draftRef.current));
+    else {
+      setCurrentDraft(draftRef.current);
+      editorRef.current?.clear();
+    }
     editorRef.current?.focus();
-  }, [editorRef]);
+  }, [editorRef, sheet]);
 
   // Enter = commit & next. Snapshot the current draft, RESET immediately (so a
   // fast follow-up keystroke lands in a new draft), then file the snapshot into
@@ -997,6 +1071,7 @@ function QuickAddOverlay({
   // Enter discards and starts fresh.
   const commitAndNext = useCallback(() => {
     const d = draftRef.current!;
+    if (!finishUploads(d.scope)) return;
     const text = editorRef.current?.readText() ?? "";
     d.text = text;
     const label = destRef.current.label;
@@ -1011,7 +1086,9 @@ function QuickAddOverlay({
     // optimistic insert); the session row renders text reactively via useNode.
     const file = (id: string | null) => {
       if (!id || !mountedRef.current) return;
-      setCaptures((c) => [...c, { id, label }]);
+      setCaptures((c) =>
+        sheet ? [{ id, label }, ...c] : [...c, { id, label }],
+      );
     };
     if (d.id) {
       file(d.id);
@@ -1020,7 +1097,14 @@ function QuickAddOverlay({
       d.finished = true;
       void startBorn(d).then(file);
     }
-  }, [discardDraftIfEmpty, editorRef, finishDraft, resetDraft, startBorn]);
+  }, [
+    discardDraftIfEmpty,
+    editorRef,
+    finishDraft,
+    resetDraft,
+    sheet,
+    startBorn,
+  ]);
 
   const close = useCallback(() => {
     // A non-empty draft is already committed to its destination; only an empty
@@ -1028,6 +1112,11 @@ function QuickAddOverlay({
     // (mountedRef gates the setState, not the create). The session list is
     // ephemeral -- it clears on close.
     const d = draftRef.current!;
+    if (
+      hasBlockingUploads(d.scope) &&
+      !window.confirm("Discard pending uploads? Your text will still be saved.")
+    )
+      return;
     if (!d.id && d.text.trim() !== "") void startBorn(d);
     discardDraftIfEmpty(d);
     finishDraft(d);
@@ -1035,7 +1124,7 @@ function QuickAddOverlay({
     onClose();
   }, [discardDraftIfEmpty, finishDraft, startBorn, onClose]);
 
-  // Enter = commit & CLOSE (ADR 0049 amendment). Files the SINGLE current draft,
+  // Enter = commit & CLOSE. Files the SINGLE current draft,
   // then dismisses the overlay. When the destination isn't the view you're on
   // (its parent differs from the current zoom root), a toast confirms the landing
   // with a "Go there" that zooms to it -- the toast REPLACES the session list as
@@ -1048,6 +1137,7 @@ function QuickAddOverlay({
   // NEW async path off the born, so it's exercised via the deferred-resolve seam.
   const commitAndClose = useCallback(() => {
     const d = draftRef.current!;
+    if (!finishUploads(d.scope)) return;
     const text = editorRef.current?.readText() ?? "";
     d.text = text;
     if (text.trim() !== "") {
@@ -1071,7 +1161,9 @@ function QuickAddOverlay({
           },
         });
       };
-      if (d.id) notify(d.id);
+      // An optimistic id alone doesn't confirm the capture.
+      if (d.promise) void d.promise.then(notify);
+      else if (d.id) notify(d.id);
       else void startBorn(d).then(notify);
     }
     close();
@@ -1080,18 +1172,23 @@ function QuickAddOverlay({
   // Retarget the CURRENT draft (the input's destination popover). Update BOTH the
   // resolver (for a born that hasn't resolved yet) AND `desiredParent` (for one
   // whose resolve already returned the stale parent) -- so wherever the in-flight
-  // born is, it lands under the pick (bug 3). A born draft live-moves now. Focus
-  // returns to the editor next frame, after Base UI settles the popover close.
+  // born is, it lands under the pick (bug 3). A born draft live-moves now.
   const retargetCurrent = useCallback(
     (target: PickTarget) => {
-      setDest({ label: target.label, resolve: async () => target.parentId });
+      destRef.current = {
+        label: target.label,
+        resolve: async () => target.parentId,
+      };
+      setDest(destRef.current);
       const d = draftRef.current!;
       d.resolveParent = async () => target.parentId;
       d.desiredParent = { value: target.parentId };
       if (d.id) relocate(d.id, target.parentId, d.scope);
-      requestAnimationFrame(() => editorRef.current?.focus());
+      // Safari puts a bare focus() at the start after leaving the search field.
+      if (mobile) editorRef.current?.restore(d.text);
+      else requestAnimationFrame(() => editorRef.current?.focus());
     },
-    [editorRef, relocate],
+    [editorRef, mobile, relocate],
   );
 
   // Relocate a committed session row (its own destination popover). The node is
@@ -1125,7 +1222,7 @@ function QuickAddOverlay({
       onDeleteNode: noop,
       // Structural nav is suppressed by construction here, and a capture draft
       // has no "bullet above" to join into -- the mini editor binds no Backspace
-      // at all, so nothing can reach this (the three-path trap, ADR 0049).
+      // at all, so nothing can reach this (the three-path trap).
       onJoinPrevious: noop,
       onToggleCompleted: (_id, completed) =>
         runNodeIntent((id) => toggleCompleted(id, completed)),
@@ -1145,10 +1242,57 @@ function QuickAddOverlay({
     };
   }, [commitText, runNodeIntent]);
 
-  const getCtx = useCallback(
-    (): PluginContext => ({
+  const getCtx = useCallback((): ImageContext => {
+    const draft = draftRef.current!;
+    const canUploadDraft = () => {
+      if (!mountedRef.current || draftRef.current !== draft) return false;
+      const tree = getTreeIndex();
+      if (!draft.id) {
+        const parent = draft.desiredParent?.value;
+        return !parent || !isNodeLocked(tree, parent);
+      }
+      const node = tree.byId.get(draft.id);
+      return (
+        !!node &&
+        !node.mirrorOf &&
+        node.kind !== "embed" &&
+        !isNodeLocked(tree, draft.id)
+      );
+    };
+    return {
       tree: getTreeIndex(),
       mutations: commands,
+      draftScope: draft.scope,
+      canUploadDraft,
+      undoDraft: (guard) => {
+        if (canUploadDraft())
+          appRuntime.runFork(
+            replayDraft("undo", (index) => canUploadDraft() && guard(index)),
+          );
+      },
+      editDraft: (edit, onRollback) => {
+        if (!canUploadDraft()) return false;
+        const text = draft.id
+          ? getTreeIndex().byId.get(draft.id)!.text
+          : draft.text;
+        const next = edit(text);
+        if (next === text) return false;
+        commitText(next, () => {
+          if (
+            mountedRef.current &&
+            draftRef.current === draft &&
+            draft.text === next &&
+            editorRef.current?.readText() === next
+          ) {
+            draft.text = text;
+            setHasText(text.trim() !== "");
+            editorRef.current.syncAttachment(text);
+          }
+          onRollback?.();
+        });
+        editorRef.current?.syncAttachment(draft.text);
+        return true;
+      },
       nav: { zoom: () => {}, open: () => {} },
       openOverlay: (next) => {
         setOverlay(next);
@@ -1171,14 +1315,21 @@ function QuickAddOverlay({
           ),
         );
       },
-    }),
-    [commands, editorRef],
-  );
+    };
+  }, [commands, editorRef, commitText, replayDraft]);
 
   const onAfterPaste: typeof afterPaste = (input, ctx) => {
     const draft = draftRef.current!;
+    const version = draft.editVersion;
     void (draft.promise ?? startBorn(draft)).then((id) => {
       if (!id) return;
+      // An explicit refresh can rename custom labels. Until the node exists
+      // there is no live lookup to cancel, even for an identical replacement.
+      if (
+        !input.inserted &&
+        (version !== draft.editVersion || draft.text !== input.text)
+      )
+        return;
       afterPaste(
         { ...input, nodeId: id },
         {
@@ -1209,168 +1360,228 @@ function QuickAddOverlay({
       <HomeIcon className="size-3.5 text-muted-foreground" />
     ) : null;
 
-  const captureStyle: CSSProperties & {
-    "--capture-viewport-top": string;
-    "--capture-viewport-height": string;
-    "--capture-suggestions-height": string;
-  } = {
-    "--capture-viewport-top": `${offsetTop}px`,
+  const captureStyle: CSSProperties & Record<`--${string}`, string> = {
+    "--sheet-top": `${offsetTop}px`,
+    "--sheet-below": `${below}px`,
     "--capture-viewport-height": `${height}px`,
     "--capture-suggestions-height": `${typingSuggestionsHeight(height)}px`,
   };
-  if (coarse) {
-    captureStyle.bottom = `calc(1rem + ${keyboardOffset}px)`;
-    captureStyle.marginBottom =
-      keyboardOffset === 0 ? "env(safe-area-inset-bottom)" : undefined;
+  function onOpenChange(next: boolean) {
+    if (next) return;
+    if (overlay) getCtx().openOverlay(null);
+    else close();
   }
 
-  // The shadcn Dialog owns focus-trap, Escape, backdrop, and a11y (ADR 0049 now
-  // adopts the Cmd+K command-center frame). `onOpenChange(false)` routes both the
-  // Escape and the backdrop tap through the engine's `close()` so discard-if-empty
-  // and the commit-immediately born still run. Positioned per pointer type: a
-  // fine pointer centers near the top like the command palette; a coarse pointer
-  // rides the bottom, lifted above the software keyboard by the visualViewport
-  // gap (ADR 0030), falling back to the safe-area inset when there's no keyboard.
-  return (
-    <Dialog
-      open
-      onOpenChange={(next) => {
-        if (!next) {
-          if (overlay) getCtx().openOverlay(null);
-          else close();
-        }
-      }}
+  const attach = (
+    <ActionButton
+      aria-label="Attach file"
+      className="grid size-9 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted max-md:size-11 pointer-coarse:size-11"
+      onClick={() =>
+        coarse
+          ? attachmentSheet(node.id, getCtx())
+          : pickFiles(node.id, getCtx())
+      }
     >
+      <AttachmentIcon className="size-5" />
+    </ActionButton>
+  );
+  const content = (
+    <>
+      {overlay}
+      {/* Escape guard: a caret menu (slash / # / [[) or the target picker owns
+            Escape to close ITSELF, but Base UI's Dialog listens for Escape on
+            `document` and ignores preventDefault -- so without this it would also
+            close the whole overlay. While a menu listbox is open (portaled, so it
+            survives to this bubble), stop the native event before it reaches that
+            document listener. Result: the progressive Escape -- the first
+            press closes the menu, the next closes the dialog. */}
+      <div
+        className="contents"
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && document.querySelector('[role="listbox"]'))
+            e.stopPropagation();
+        }}
+      >
+        {/* TypingSuggestions scrolls the popup itself to reveal the caret. */}
+        <div
+          className={
+            sheet
+              ? "capture-input"
+              : "min-h-0 overflow-y-auto overscroll-contain p-3"
+          }
+          onDragOver={dragImages}
+          onDrop={(e) => dropImages(e, node.id, getCtx, false)}
+        >
+          <div
+            className={
+              sheet
+                ? undefined
+                : "flex min-h-11 items-center gap-2 rounded-2xl border border-input/30 bg-input/30 px-3 py-2 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30"
+            }
+          >
+            {!sheet && <PlusIcon className="size-4 shrink-0 opacity-60" />}
+            <div className="min-w-0 flex-1">
+              <MiniNodeEditor
+                key={sheet ? currentDraft.scope : undefined}
+                ref={editorRef}
+                node={node}
+                getCtx={getCtx}
+                onText={commitText}
+                onAfterPaste={onAfterPaste}
+                onCommit={commitAndClose}
+                onCommitNext={commitAndNext}
+                onEscape={close}
+                onHistory={(kind) => {
+                  appRuntime.runFork(replayDraft(kind));
+                }}
+              />
+            </div>
+            {!sheet && attach}
+          </div>
+          <Attachments
+            key={currentDraft.scope}
+            node={node}
+            draftScope={currentDraft.scope}
+            getCtx={getCtx}
+          />
+        </div>
+
+        {captures.length > 0 && (
+          <div
+            className={
+              sheet
+                ? "capture-list min-h-0 overflow-y-auto border-t px-3"
+                : "min-h-0 flex-1 scroll-fade overflow-y-auto border-t px-1 py-1"
+            }
+            aria-live="polite"
+          >
+            <div
+              className={
+                sheet
+                  ? "sr-only"
+                  : "px-2 py-1.5 text-xs font-medium text-muted-foreground"
+              }
+            >
+              Captured this session
+            </div>
+            <ul className="flex flex-col">
+              {captures.map((c) => (
+                <SessionCaptureRow
+                  key={c.id}
+                  id={c.id}
+                  label={c.label}
+                  index={index}
+                  onRelocate={(target) => relocateRow(c.id, target)}
+                />
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <div
+          className={
+            sheet
+              ? "order-first flex shrink-0 items-center justify-between gap-2 px-3"
+              : "flex items-center justify-between gap-3 ps-4 pe-3 pb-2"
+          }
+        >
+          <DestinationButton
+            index={index}
+            excludeId={draftId}
+            onPick={retargetCurrent}
+            title={`Capture into ${dest.label}`}
+            data-quick-add-dest={dest.label}
+            triggerClassName="flex min-w-0 items-center gap-1.5 rounded-full px-2 py-1 text-sm text-muted-foreground transition-[background-color,scale] duration-100 ease-out hover:bg-muted active:scale-[0.97] max-md:min-h-11"
+          >
+            {destIcon}
+            {sheet && <span className="shrink-0">Add to</span>}
+            <span className="max-w-48 truncate font-medium text-foreground">
+              {dest.label}
+            </span>
+            <ChevronDownIcon className="size-3 shrink-0 opacity-60" />
+          </DestinationButton>
+
+          {sheet ? (
+            <Button
+              disabled={busy}
+              appearance="roomy"
+              className="h-11"
+              onClick={commitAndClose}
+            >
+              Done
+            </Button>
+          ) : (
+            <div className="flex shrink-0 items-center gap-4 text-(length:--text-caption) whitespace-nowrap text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <Kbd>Enter</Kbd>
+                save &amp; close
+              </span>
+              <span className="flex items-center gap-1.5">
+                <KbdGroup>
+                  <Kbd>⌘</Kbd>
+                  <Kbd>Enter</Kbd>
+                </KbdGroup>
+                save &amp; add more
+              </span>
+              <span className="flex items-center gap-1.5">
+                <Kbd>Esc</Kbd>
+                close
+              </span>
+            </div>
+          )}
+        </div>
+        {sheet && (
+          <div className="capture-actions flex shrink-0 items-center justify-between gap-2 px-3 pt-1 pb-2">
+            {attach}
+            <Button
+              variant="secondary"
+              disabled={busy || !hasText}
+              appearance="roomy"
+              className="h-11"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={commitAndNext}
+            >
+              <PlusIcon /> Save &amp; add another
+            </Button>
+          </div>
+        )}
+      </div>
+    </>
+  );
+  return sheet ? (
+    <Drawer open showSwipeHandle onOpenChange={onOpenChange}>
+      <DrawerContent
+        appearance="capture"
+        data-compact={height < 190 || undefined}
+        initialFocus={false}
+        style={captureStyle}
+      >
+        <DrawerTitle className="sr-only">Quick add</DrawerTitle>
+        {content}
+      </DrawerContent>
+    </Drawer>
+  ) : (
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
         showCloseButton={false}
         animate={false}
         initialFocus={false}
         aria-label="Quick add"
         appearance="capture"
-        className={coarse ? "bottom-4" : "top-1/3"}
-        style={captureStyle}
+        className="top-1/3"
       >
-        {overlay}
-        {/* Escape guard: a caret menu (slash / # / [[) or the target picker owns
-            Escape to close ITSELF, but Base UI's Dialog listens for Escape on
-            `document` and ignores preventDefault -- so without this it would also
-            close the whole overlay. While a menu listbox is open (portaled, so it
-            survives to this bubble), stop the native event before it reaches that
-            document listener. Result: the ADR-0049 progressive Escape -- the first
-            press closes the menu, the next closes the dialog. */}
-        <div
-          className="contents"
-          onKeyDown={(e) => {
-            if (
-              e.key === "Escape" &&
-              document.querySelector('[role="listbox"]')
-            )
-              e.stopPropagation();
-          }}
-        >
-          <DialogTitle className="sr-only">Quick add</DialogTitle>
-
-          {/* Input row: the command-center InputGroup vibe. Full-width -- nothing
-            shares the line, so a growing draft never fights another control for
-            space (the destination lives in the footer now). The editor is a
-            contentEditable, so the InputGroup look is replicated on a plain
-            container. */}
-          <div className="p-3">
-            <div className="flex min-h-11 items-center gap-2 rounded-2xl border border-input/30 bg-input/30 px-3 py-2 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30">
-              <PlusIcon className="size-4 shrink-0 opacity-60" />
-              <div className="min-w-0 flex-1">
-                <MiniNodeEditor
-                  ref={editorRef}
-                  node={node}
-                  getCtx={getCtx}
-                  onText={commitText}
-                  onAfterPaste={onAfterPaste}
-                  onCommit={commitAndClose}
-                  onCommitNext={commitAndNext}
-                  onEscape={close}
-                  onHistory={(kind) => {
-                    appRuntime.runFork(replayDraft(kind));
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-
-          {captures.length > 0 && (
-            <div className="min-h-0 flex-1 scroll-fade overflow-y-auto border-t px-1 py-1">
-              <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">
-                Captured this session
-              </div>
-              <ul className="flex flex-col">
-                {captures.map((c) => (
-                  <SessionCaptureRow
-                    key={c.id}
-                    id={c.id}
-                    label={c.label}
-                    index={index}
-                    onRelocate={(target) => relocateRow(c.id, target)}
-                  />
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {/* Footer: one calm line (the Todoist quick-add shape). The destination
-              sits bottom-left -- it's a property of WHERE the commit lands, so it
-              reads as part of the save action, and the anchored popover keeps the
-              capture text from shifting (ADR 0049 refinement). The keyboard legend
-              trails on the right. The legend is meaningless on a software keyboard,
-              so it's fine-pointer only (ADR 0030 discipline); the destination pill
-              stays on coarse -- it's the only retarget control on touch. */}
-          {/* `pl-4` + the pill's `px-2` lands the destination glyph on the input's
-              plus-icon column (12px padding + 12px input inset = 24px). */}
-          <div className="flex items-center justify-between gap-3 ps-4 pe-3 pb-2">
-            <DestinationButton
-              index={index}
-              excludeId={draftId}
-              onPick={retargetCurrent}
-              title={`Capture into ${dest.label}`}
-              data-quick-add-dest={dest.label}
-              triggerClassName="flex min-w-0 items-center gap-1.5 rounded-full px-2 py-1 text-sm text-muted-foreground transition-[background-color,scale] duration-100 ease-out hover:bg-muted active:scale-[0.97] max-md:min-h-11"
-            >
-              {destIcon}
-              <span className="max-w-48 truncate font-medium text-foreground">
-                {dest.label}
-              </span>
-              <ChevronDownIcon className="size-3 shrink-0 opacity-60" />
-            </DestinationButton>
-
-            {!coarse && (
-              <div className="flex shrink-0 items-center gap-4 text-(length:--text-caption) whitespace-nowrap text-muted-foreground">
-                <span className="flex items-center gap-1.5">
-                  <Kbd>Enter</Kbd>
-                  save &amp; close
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <KbdGroup>
-                    <Kbd>⌘</Kbd>
-                    <Kbd>Enter</Kbd>
-                  </KbdGroup>
-                  save &amp; add more
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <Kbd>Esc</Kbd>
-                  close
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
+        <DialogTitle className="sr-only">Quick add</DialogTitle>
+        {content}
       </DialogContent>
     </Dialog>
   );
 }
 
 /**
- * The quick-add shell (ADR 0049): registers the opener + the global bare-"q"
+ * The quick-add shell: registers the opener + the global bare-"q"
  * hotkey, and mounts the overlay when
  * open. Client-only (the overlay reads the live tree via TanStack DB, which
- * hard-fails the `/` prerender -- ADR 0004), so it renders nothing until
+ * hard-fails the `/` prerender), so it renders nothing until
  * mounted, mirroring MoveDialog/NodeSwitcher.
  */
 export function QuickAdd() {
@@ -1381,8 +1592,6 @@ export function QuickAdd() {
     () => true,
     () => false,
   );
-  const openRef = useRef(open);
-  openRef.current = open;
   const requestOpen = useCallback(() => {
     const show = () => {
       // iOS opens the keyboard only when focus stays inside the user's tap.
@@ -1423,7 +1632,7 @@ export function QuickAdd() {
       // dialog is already open (Cmd+K, a confirm dialog, or Quick-add itself).
       if (e.key !== "q" && e.key !== "Q") return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (openRef.current) return;
+      if (open) return;
       // SAFETY: document.activeElement is an Element or null, elements here are HTMLElements
       const el = document.activeElement as HTMLElement | null;
       if (el?.isContentEditable) return;
@@ -1436,7 +1645,7 @@ export function QuickAdd() {
     window.addEventListener("keydown", onKey, { capture: true });
     return () =>
       window.removeEventListener("keydown", onKey, { capture: true });
-  }, [requestOpen]);
+  }, [open, requestOpen]);
 
   if (!mounted) return null;
   return (

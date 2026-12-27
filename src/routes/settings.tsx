@@ -5,12 +5,18 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { Effect } from "effect";
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 
 import { ActionButton } from "@/components/ui/action-button";
 import {
   ArrowLeftIcon,
+  AttachmentIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
@@ -94,6 +100,7 @@ import { WebhookSetupDialog } from "../components/webhook-setup-dialog";
 import { formatBillingDate } from "../data/billing";
 import { parseCustomTheme, seedColor } from "../data/custom-theme";
 import {
+  resetTips,
   retryEditorFeatures,
   setAppearanceToggle,
   setDailyToggle,
@@ -106,20 +113,28 @@ import {
   type EditorFeature,
   type EmptyDaysMode,
 } from "../data/editor-features";
+import { changeOfflineTrust } from "../data/editor-recovery";
 import {
   checkoutError,
   startCheckout,
   useMembership,
 } from "../data/membership";
-import { useNodeCount } from "../data/node-count";
+import {
+  isOfflineTrusted,
+  isRecoverySession,
+  preparingOffline,
+  subscribeOfflineProfile,
+} from "../data/offline-shell";
 import {
   copyOutlineAsMarkdown,
   exportOutlineAsOpml,
 } from "../data/outline-actions";
+import { firstUserId } from "../data/outline-api";
 import { membershipPermissions } from "../data/permissions";
 import { FREE_NODE_LIMIT, PLAN_LABELS, type PlanName } from "../data/plans";
 import { childrenOf } from "../data/tree";
-import { getTreeIndex } from "../data/tree-store";
+import { getTreeIndex, useNodeCount, useSyncReady } from "../data/tree-store";
+import { isDemoBoot } from "../demo/backend";
 import {
   connectGoogle,
   signOutAndReload,
@@ -128,6 +143,7 @@ import {
 } from "../lib/auth-client";
 import { cn } from "../lib/utils";
 import { FocusSettings } from "../plugins/focus/settings";
+import { ImageStorage } from "../plugins/images/settings";
 
 export const Route = createFileRoute("/settings")({
   component: SettingsPage,
@@ -379,7 +395,8 @@ interface Subscriptions {
 }
 
 function UsageMeter() {
-  const { count, ready } = useNodeCount();
+  const count = useNodeCount();
+  const ready = useSyncReady();
   const pct = Math.min(100, Math.round((count / FREE_NODE_LIMIT) * 100));
   const near = pct >= 80;
   return (
@@ -599,6 +616,129 @@ function PlanBilling({ state, subs, reload, plan }: Subscriptions) {
 
 // --- Sections ----------------------------------------------------------------
 
+function OfflineAccess({ userId }: { userId: string }) {
+  const profile = useSyncExternalStore(
+    subscribeOfflineProfile,
+    () => (preparingOffline ? "enabling" : isOfflineTrusted(userId)),
+    () => false,
+  );
+  const enabled = profile === true;
+  const [manual, setStatus] = useState<
+    "ready" | "enabling" | "removing" | "cleanupFailed" | "temporaryDraft"
+  >("ready");
+  const status = profile === "enabling" ? profile : manual;
+  async function change(on: boolean) {
+    setStatus(on ? "enabling" : "removing");
+    const ok = await changeOfflineTrust(userId, on).catch(() => false);
+    if (ok === "temporaryDraft") {
+      setStatus(ok);
+      return;
+    }
+    setStatus(!ok && !on ? "cleanupFailed" : "ready");
+    if (!ok && on)
+      toast.error(
+        "Couldn’t set up offline access. Check your connection and browser storage, then try again.",
+      );
+  }
+  const title = "Available offline";
+  const busy = status === "enabling" || status === "removing";
+  // Setup can take up to 30 seconds. Name it once a spinner alone has had
+  // a moment; a quick change keeps the explanation in place.
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => setSlow(true), 2000);
+    return () => {
+      clearTimeout(timer);
+      setSlow(false);
+    };
+  }, [busy]);
+  const progress =
+    status === "removing"
+      ? "Removing the offline copy…"
+      : status === "enabling"
+        ? "Preparing your offline copy…"
+        : null;
+  const notice =
+    (busy && slow) ||
+    status === "cleanupFailed" ||
+    (status === "temporaryDraft" && enabled);
+  return (
+    <SettingRow
+      title={title}
+      description={
+        <span
+          id="offline-access-description"
+          role="status"
+          className="grid grid-cols-1 wrap-anywhere"
+        >
+          {/* Size the row from both explanations. Keep the current one in
+              view while the spinner shows a quick setup or removal. */}
+          <span
+            className={cn(
+              "col-start-1 row-start-1",
+              (notice || enabled) && "invisible",
+            )}
+          >
+            Save a copy of your outline so you can reopen it without internet.
+            Anyone using this browser profile can read it without signing in.
+          </span>
+          <span
+            className={cn(
+              "col-start-1 row-start-1",
+              (notice || !enabled) && "invisible",
+            )}
+          >
+            Anyone using this browser profile can read your outline without
+            signing in. Turning this off removes the copy and keeps unsynced
+            edits.
+          </span>
+          <span className="sr-only">{progress}</span>
+          <span className="col-start-1 row-start-1 empty:hidden">
+            {busy && slow ? (
+              <span aria-hidden>{progress}</span>
+            ) : status === "temporaryDraft" && enabled ? (
+              "A draft only exists in an open tab. Resolve that draft before turning off offline access."
+            ) : status === "cleanupFailed" ? (
+              <>
+                Couldn’t remove the offline copy.{" "}
+                <Button
+                  variant="link"
+                  size="sm"
+                  onClick={() => void change(false)}
+                >
+                  Try again
+                </Button>
+              </>
+            ) : null}
+          </span>
+        </span>
+      }
+      action={
+        <div className="flex items-center">
+          {/* Reserve the slot so progress never rewraps the explanation. */}
+          <LoaderIcon
+            aria-hidden
+            className={cn(
+              "size-4 text-muted-foreground",
+              busy ? "motion-safe:animate-spin" : "invisible",
+            )}
+          />
+          <SettingsSwitchTarget>
+            <Switch
+              aria-label={title}
+              aria-describedby="offline-access-description"
+              checked={enabled}
+              disabled={status !== "ready" && status !== "temporaryDraft"}
+              onCheckedChange={(on) => void change(on)}
+            />
+          </SettingsSwitchTarget>
+        </div>
+      }
+    />
+  );
+}
+
 function AccountSection() {
   const { data: session } = useSession();
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -610,6 +750,11 @@ function AccountSection() {
           description={session?.user.email ?? "…"}
           action={null}
         />
+        {import.meta.env.DOTFLOWY_OFFLINE_SHELL &&
+          session &&
+          isRecoverySession(session) && (
+            <OfflineAccess userId={session.user.id} />
+          )}
         <UpdateNotifications />
         <SettingRow
           title="Google sign-in"
@@ -820,6 +965,12 @@ function ConnectionsSection() {
 }
 
 function DataSection() {
+  const { data: session } = useSession();
+  const showStorage = useLocation({
+    select: (location) => location.hash === "attachment-storage",
+  });
+  // On a direct settings load AuthGate pins this session in its layout effect.
+  const account = firstUserId ?? session?.user.id;
   return (
     <Section
       title="Data"
@@ -840,6 +991,40 @@ function DataSection() {
             </Button>
           }
         />
+        {!isDemoBoot() && (
+          <>
+            <SettingRow
+              icon={<DownloadIcon />}
+              title="Export with attachments"
+              description="Download your synced outline as Markdown in a ZIP file with original files and images as saved in Dotflowy. Images may be smaller than the originals."
+              action={
+                <Button
+                  variant="outline"
+                  size="sm"
+                  nativeButton={false}
+                  render={
+                    <a
+                      href={
+                        account
+                          ? `/api/images/export.zip?expectedAccount=${encodeURIComponent(account)}`
+                          : undefined
+                      }
+                      download
+                    />
+                  }
+                >
+                  Download ZIP
+                </Button>
+              }
+            />
+            <SettingRow
+              icon={<AttachmentIcon />}
+              title="Attachment storage"
+              description="Check your usage, restore removed files and images or delete them permanently."
+              action={<ImageStorage showStorage={showStorage} />}
+            />
+          </>
+        )}
         <SettingRow
           icon={<DownloadIcon />}
           title="Export OPML"
@@ -873,8 +1058,8 @@ function DataSection() {
   );
 }
 
-/** Daily notes options (ADR 0070). Week start stays available while Daily notes
- *  is off (ADR 0068); the presentation options are disabled until it is on.
+/** Daily notes options. Week start stays available while Daily notes
+ *  is off; the presentation options are disabled until it is on.
  *  Account-wide and optimistic; a failed save rolls back and says so. */
 function useDailyOptions() {
   const preferences = useEditorFeatures();
@@ -931,6 +1116,21 @@ function DailyNotesOptions() {
         />
       </SettingsOptionRow>
       <SettingsOptionRow
+        title="Start on Today"
+        description="Open today’s note when you launch Dotflowy. If it doesn’t exist, create it."
+      >
+        <SettingsSwitchTarget>
+          <Switch
+            aria-label="Start on Today"
+            checked={preferences.startOnToday}
+            disabled={disabled}
+            onCheckedChange={(on) =>
+              save(() => setDailyToggle("startOnToday", on), "Start on Today")
+            }
+          />
+        </SettingsSwitchTarget>
+      </SettingsOptionRow>
+      <SettingsOptionRow
         title="Show week strip"
         description="Show the days of the week above each daily note."
       >
@@ -949,8 +1149,8 @@ function DailyNotesOptions() {
   );
 }
 
-/** Embeds' one option: account-wide consent to contact providers (ADR 0064,
- *  October 8 amendment). It stays switchable while Embeds is off so a
+/** Embeds' one option: account-wide consent to contact providers.
+ *  It stays switchable while Embeds is off so a
  *  revocation is always reachable. */
 function ExternalEmbedsOption() {
   const preferences = useEditorFeatures();
@@ -1154,7 +1354,7 @@ function PluginsSection() {
 }
 
 /** A theme's swatch: a preset's page and primary, or a custom theme's first
- *  and second colors (ADR 0088). */
+ *  and second colors. */
 function ThemeSwatch({ id }: { id: ColorThemeId }) {
   const seed = parseCustomTheme(id);
   let background: string;
@@ -1217,7 +1417,7 @@ function AppearanceSection() {
     <div id="appearance">
       <Section title="Appearance">
         <RowGroup>
-          {/* The color theme (ADR 0082): one row like Mode, with the choices
+          {/* The color theme: one row like Mode, with the choices
             in a menu (a sheet on narrow screens). */}
           <div className="flex flex-col gap-3 bg-card px-4 py-3">
             <div className="flex items-center justify-between gap-4">
@@ -1264,7 +1464,7 @@ function AppearanceSection() {
                     ))}
                     <ResponsiveMenuSeparator />
                     {/* One custom slot that reopens this device's last custom
-                      theme (ADR 0088). */}
+                      theme. */}
                     <ResponsiveMenuRadioItem
                       value={customTheme}
                       aria-label={`Custom, ${colorThemeLabel(customTheme)}${
@@ -1450,7 +1650,7 @@ const experimentIds = [
 
 /** Opt-in features that are still being tested. The switch is a synced
  *  discovery gate, not authorization: the server still checks the plan, and an
- *  existing connection keeps working until it is disconnected (ADR 0097). */
+ *  existing connection keeps working until it is disconnected. */
 function ExperimentsSection({ plan }: { plan: PlanName | null }) {
   const hash = useLocation({ select: (location) => location.hash });
   const { preferences, disabled, save } = useDailyOptions();
@@ -1704,8 +1904,69 @@ function ExperimentsSection({ plan }: { plan: PlanName | null }) {
   );
 }
 
+function EditorSettings() {
+  const { tips, ready, error } = useEditorFeatures();
+  const [saving, setSaving] = useState(false);
+  function save(enabled?: boolean) {
+    setSaving(true);
+    void Effect.runPromise(
+      Effect.tryPromise(() =>
+        enabled === undefined ? resetTips() : setEditorFeature("tips", enabled),
+      ).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            if (enabled === undefined) toast.success("Tips reset.");
+          }),
+        ),
+        Effect.catch(() =>
+          Effect.sync(() =>
+            toast.error("Couldn’t save contextual tips. Try again."),
+          ),
+        ),
+        Effect.ensuring(Effect.sync(() => setSaving(false))),
+      ),
+    );
+  }
+  return (
+    <div id="editor">
+      <Section title="Editor">
+        <RowGroup>
+          <SettingRow
+            title="Show contextual tips"
+            description="See occasional hints as you write. Tips disappear as you learn."
+            action={
+              <SettingsSwitchTarget>
+                <Switch
+                  aria-label="Show contextual tips"
+                  checked={tips}
+                  disabled={!ready || error || saving}
+                  onCheckedChange={save}
+                />
+              </SettingsSwitchTarget>
+            }
+          />
+          <SettingRow
+            title="Reset tips"
+            description="Forget which tips you’ve seen without changing your preference."
+            action={
+              <Button
+                variant="outline"
+                disabled={!ready || error || saving}
+                onClick={() => save()}
+              >
+                Reset tips
+              </Button>
+            }
+          />
+        </RowGroup>
+      </Section>
+    </div>
+  );
+}
+
 const sections = [
   { id: "appearance", title: "Appearance", icon: PaletteIcon },
+  { id: "editor", title: "Editor", icon: MonitorIcon },
   { id: "plugins", title: "Plugins", icon: PuzzleIcon },
   { id: "connections", title: "Connections", icon: PlugIcon },
   { id: "experiments", title: "Experiments", icon: SparklesIcon },
@@ -1817,6 +2078,7 @@ function SettingsPage() {
         </nav>
         <div className="flex min-w-0 flex-1 flex-col gap-12 [&>div]:scroll-mt-[calc(5rem+env(titlebar-area-height,0px))]">
           <AppearanceSection />
+          <EditorSettings />
           <div id="plugins">
             <PluginsSection />
           </div>

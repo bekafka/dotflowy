@@ -37,7 +37,7 @@ const TREE: SeedNode[] = [
     text: "a node from another AI app",
     origin: "Unknown app",
   },
-  // External captures (ADR 0097): sent from another app, not AI-created.
+  // External captures: sent from another app, not AI-created.
   {
     id: "stream",
     parentId: null,
@@ -62,7 +62,7 @@ const TREE: SeedNode[] = [
   },
 ];
 
-// The mark is the source app's logo (ADR 0081) in a box carrying `data-origin`
+// The mark is the source app's logo in a box carrying `data-origin`
 // (the app name) and an aria-label attribution -- the same hook styles.css keys
 // its alignment rule on.
 const mark = (page: Page, id: string) =>
@@ -228,6 +228,10 @@ test("the creator and original service chips find different notes, including a m
   const trigger = page
     .locator('li[data-node-id="mirror"]')
     .getByRole("button", { name: "Muse source actions" });
+  await expect(trigger).toHaveAccessibleDescription(/Source link available/);
+  await expect(
+    page.getByRole("button", { name: "Claude source actions" }),
+  ).not.toHaveAccessibleDescription(/Source link available/);
   await trigger.press("Enter");
   await expect(
     page.getByRole("link", { name: "Open email in Gmail" }),
@@ -330,7 +334,7 @@ test("AI app icons default on, switch to a shared sparkle, and keep attribution 
       await mark(page, id).evaluate((el) => el.getBoundingClientRect().right),
     );
   expect(slotEdges.size).toBe(1);
-  // A logo reads centered on the text's cap height (ADR 0081); centered on the
+  // A logo reads centered on the text's cap height; centered on the
   // x-height like the bullet dot, it looks low. Hold it at every reading size.
   const row = await capFit(mark(page, "ai"));
   for (const size of ["small", "default", "large"]) {
@@ -397,10 +401,12 @@ test("AI app icons default on, switch to a shared sparkle, and keep attribution 
   await expect(
     mark(page, "stream").locator('[style*="sandbar.svg"]'),
   ).toHaveCount(1);
-  for (const id of ["shortcut", "cli"])
-    await expect(
-      mark(page, id).locator("svg path").first(),
-    ).not.toHaveAttribute("d", SPARKLE_GLYPH);
+  await expect(
+    mark(page, "shortcut").locator('[style*="apple-shortcuts.svg"]'),
+  ).toBeVisible();
+  await expect(
+    mark(page, "cli").locator("svg path").first(),
+  ).not.toHaveAttribute("d", SPARKLE_GLYPH);
   await mark(page, "ai").hover();
   await expect(page.getByText(/^Created by Claude ·/)).toBeVisible();
   await page.locator('li[data-node-id="ai"] .bullet').first().click();

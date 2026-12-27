@@ -1,8 +1,13 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import { openSeededOutline, seedOutline, type SeedNode } from "./fixtures";
+import {
+  openSeededOutline,
+  seedOutline,
+  type ApiNode,
+  type SeedNode,
+} from "./fixtures";
 
-// Pointer drag-to-reorder on the windowed path (ADR 0019 + ADR 0010). The drop
+// Pointer drag-to-reorder on the windowed path. The drop
 // hit-test synthesizes row rects from the virtualizer's measurements
 // (virtualRowRect), whose `start` values are already DOCUMENT-space -- adding
 // scrollMargin on top shifted every rect (and the indicator) down by the
@@ -182,6 +187,69 @@ test.describe("touch drag", () => {
     viewport: { width: 390, height: 844 },
   });
 
+  test("a touch drop follows synced siblings during pickup and while hovering", async ({
+    page,
+  }) => {
+    const server = await seedOutline(page, flatList());
+    await openSeededOutline(page, { anchorId: "a0" });
+    const saved = (): Promise<ApiNode[]> =>
+      page.evaluate(async () => (await fetch("/api/nodes")).json());
+    const insertBefore = async (id: string, next: ApiNode) => {
+      const value = { ...next, id, text: id };
+      await server.injectExternalChange([
+        { op: "insert", value },
+        { op: "update", value: { ...next, prevSiblingId: id } },
+      ]);
+      await expect(page.locator(`li[data-node-id="${id}"]`)).toBeVisible();
+      return value;
+    };
+    const a6 = (await saved()).find((n) => n.id === "a6")!;
+    const box = (await page
+      .locator('li[data-node-id="a2"] .bullet')
+      .boundingBox())!;
+    const x = box.x + box.width / 2;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x, y: box.y + box.height / 2 }],
+    });
+    await expect(page.locator(".drag-pill")).toBeVisible();
+    const first = await insertBefore("first", a6);
+    const line = page.locator(".drag-indicator");
+    await expect(line).toBeHidden();
+    const { y } = await rowBox(page, "a6");
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x, y }],
+    });
+    await expect(line).toBeVisible();
+    expect(Math.abs((await line.boundingBox())!.y - y)).toBeLessThan(5);
+
+    // The same screen gap now falls between second and first. No more moves.
+    await insertBefore("second", first);
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+    await expect
+      .poll(() => visibleOrder(page))
+      .toEqual([
+        "a0",
+        "a1",
+        "a3",
+        "a4",
+        "a5",
+        "second",
+        "a2",
+        "first",
+        "a6",
+        "a7",
+      ]);
+    await expect
+      .poll(async () => (await saved()).find((n) => n.id === "a2"))
+      .toMatchObject({ parentId: null, prevSiblingId: "second" });
+  });
+
   test("a dot swipe scrolls without reordering, and the next dot tap zooms", async ({
     page,
   }) => {
@@ -243,6 +311,9 @@ test.describe("touch drag", () => {
   test("a held touch reorders at the indicated gap without entering the editor", async ({
     page,
   }) => {
+    await page.addInitScript(() =>
+      localStorage.setItem("dotflowy:scribble", "true"),
+    );
     await load(page);
     const box = await page
       .locator('li[data-node-id="a2"] .bullet')
@@ -259,12 +330,23 @@ test.describe("touch drag", () => {
         type: "touchStart",
         touchPoints: [{ x, y }],
       });
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      // Drift before pickup must not count toward the first drop or indent.
+      if (ending === "same-spot") {
+        await cdp.send("Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [{ x: x + 9, y }],
+        });
+      }
+      await expect(page.locator(".drag-pill")).toBeVisible();
       await cdp.send("Input.dispatchTouchEvent", {
         type: "touchMove",
-        touchPoints: [{ x, y: ending === "same-spot" ? y + 6 : target.y }],
+        touchPoints: [
+          ending === "same-spot" ? { x: x + 10, y } : { x, y: target.y },
+        ],
       });
-      await expect(page.locator(".drag-pill")).toBeVisible();
+      if (ending === "same-spot")
+        await expect(page.locator(".drag-indicator")).not.toBeVisible();
+      else await expect(page.locator(".drag-indicator")).toBeVisible();
       if (ending === "second-finger") {
         await cdp.send("Input.dispatchTouchEvent", {
           type: "touchStart",
@@ -285,18 +367,34 @@ test.describe("touch drag", () => {
       await expect
         .poll(() => visibleOrder(page))
         .toEqual(flatList().map((n) => n.id));
+      await expect(page.locator('li[data-node-id="a2"]')).not.toHaveAttribute(
+        "data-parent-id",
+      );
       await expect(page.locator(".node-text:focus")).toHaveCount(0);
     }
+    const gripX = box.x - 10;
     await cdp.send("Input.dispatchTouchEvent", {
       type: "touchStart",
-      touchPoints: [{ x, y }],
+      touchPoints: [{ x: gripX, y }],
     });
-    // Gesture duration, not a rendering wait: hold before moving the finger.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // A thumb can drift before pickup. Show the lift without waiting for
+    // another move, but don't offer a drop until the finger travels.
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x: gripX, y: y + 7 }],
+    });
+    await expect(page.locator(".drag-pill")).toHaveText("node2", {
+      timeout: 1500,
+    });
+    await expect(page.locator(".drag-pill")).toHaveCSS(
+      "font-family",
+      '"Redacted Script", "Dotflowy Scribble"',
+    );
+    await expect(page.locator(".drag-indicator")).not.toBeVisible();
     for (let step = 1; step <= 6; step++) {
       await cdp.send("Input.dispatchTouchEvent", {
         type: "touchMove",
-        touchPoints: [{ x, y: y + ((target.y - y) * step) / 6 }],
+        touchPoints: [{ x: gripX, y: y + ((target.y - y) * step) / 6 }],
       });
     }
     await expect(page.locator(".drag-indicator")).toBeVisible();

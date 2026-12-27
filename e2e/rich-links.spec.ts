@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import {
+  editLink,
   outlineRevealed,
   placeCaret,
   seedOutline,
@@ -8,17 +9,17 @@ import {
   type SeedNode,
 } from "./fixtures";
 
-// Rich links (ADR 0005): markdown `[label](url)` in node.text that folds to a
+// Rich links: markdown `[label](url)` in node.text that folds to a
 // clean <a> while the bullet is blurred and BRACKET-reveals while the caret is
 // on it -- `[label]` editable, the url folded behind a `(✎)` chip; the raw url
 // never expands into the line. These specs cover the fold/reveal swap,
-// click-to-open, the Edit Link popover, copy/cut-as-source, and the paste paths.
+// link actions, the Edit Link popover, copy/cut-as-source, and the paste paths.
 
 const text = (page: Page, id: string) =>
   page.locator(`li[data-node-id="${id}"] > .outline-row .node-text`);
 
 async function load(page: Page, tree: SeedNode[]) {
-  // Record window.open calls so we can assert click-to-open without juggling
+  // Record window.open calls so we can assert navigation without juggling
   // real popups.
   await page.addInitScript(() => {
     // SAFETY: This init script owns these observation fields on its page's window.
@@ -59,7 +60,7 @@ async function load(page: Page, tree: SeedNode[]) {
 test("provider Embed frames render isolated from their child notes", async ({
   page,
 }) => {
-  for (const [provider, url, src] of [
+  const providers = [
     [
       "youtube",
       "https://www.youtube.com/watch?v=M7lc1UVf-VE&t=90",
@@ -75,57 +76,53 @@ test("provider Embed frames render isolated from their child notes", async ({
       "https://open.spotify.com/episode/7makk4oTQel546B0PZlDM5",
       "https://open.spotify.com/embed/episode/7makk4oTQel546B0PZlDM5",
     ],
-  ]) {
-    await seedOutline(
-      page,
-      [
-        {
-          id: "media",
-          parentId: null,
-          prevSiblingId: null,
-          text: url!,
-          kind: "embed",
-        },
-        {
-          id: "note",
-          parentId: "media",
-          prevSiblingId: null,
-          text: "My notes remain separate from the provider.",
-        },
-      ],
+  ] as const;
+  const tree: SeedNode[] = [];
+  for (const [index, [provider, url, src]] of providers.entries()) {
+    tree.push(
       {
-        kv: {
-          "account-prefs": [
-            {
-              key: "external-embeds",
-              value: { key: "external-embeds", enabled: true },
-            },
-          ],
-        },
+        id: provider,
+        parentId: null,
+        prevSiblingId: providers[index - 1]?.[0] ?? null,
+        text: url,
+        kind: "embed",
+      },
+      {
+        id: `${provider}-note`,
+        parentId: provider,
+        prevSiblingId: null,
+        text: `My notes for ${provider}`,
       },
     );
-    await page.route("**/api/embeds?**", (route) =>
-      route.fulfill({
-        json: {
-          embed: { provider, src, width: 480, height: 360, title: "Provider" },
-        },
-      }),
+    const embed = { provider, src, width: 480, height: 360, title: provider };
+    await page.route(
+      (request) =>
+        request.pathname === "/api/embeds" &&
+        request.searchParams.get("url") === url,
+      (route) => route.fulfill({ json: { embed } }),
     );
-    await page.route(src!, (route) =>
+    await page.route(src, (route) =>
       route.fulfill({
         contentType: "text/html",
         body: "<html><body>Provider frame</body></html>",
       }),
     );
-    await page.goto("/");
-    const frame = page.locator('[data-node-body="media"] iframe');
+  }
+  const consent = { key: "external-embeds", enabled: true };
+  await seedOutline(page, tree, {
+    kv: { "account-prefs": [{ key: consent.key, value: consent }] },
+  });
+  await page.goto("/");
+  for (const [provider, , src] of providers) {
+    const frame = page.locator(`[data-node-body="${provider}"] iframe`);
     await expect(frame).toHaveCSS("opacity", "1", { timeout: 25000 });
-    await expect(frame).toHaveAttribute("src", src!);
+    await expect(frame).toHaveAttribute("src", src);
     expect(
       await frame.evaluate((el: HTMLIFrameElement) => el.contentDocument),
     ).toBeNull();
-    await expect(text(page, "note")).toContainText("My notes remain separate");
-    await page.unroute("**/api/embeds?**");
+    await expect(text(page, `${provider}-note`)).toHaveText(
+      `My notes for ${provider}`,
+    );
   }
 });
 
@@ -223,7 +220,7 @@ test("structural paste unfurls newly persisted nodes, but literal paste never fe
 
 test("Add Link with an empty label fetches a title", async ({ page }) => {
   await page.route("**/api/unfurl?*", (route) =>
-    route.fulfill({ json: { title: "Created article" } }),
+    route.fulfill({ json: { title: "[APP-11] Repair search" } }),
   );
   await load(page, [
     { id: "n", parentId: null, prevSiblingId: null, text: "" },
@@ -237,7 +234,7 @@ test("Add Link with an empty label fetches a title", async ({ page }) => {
   await popover.getByRole("button", { name: "Done" }).click();
   await blurActive(page);
   await expect(
-    text(page, "n").getByRole("link", { name: "Created article" }),
+    text(page, "n").getByRole("link", { name: "[APP-11] Repair search" }),
   ).toBeVisible();
 });
 
@@ -261,7 +258,7 @@ async function pasteInto(
 }
 
 // Focus a bullet WITHOUT clicking it (a click might land on a folded <a> and
-// open it). Focusing reveals the raw markdown via the onFocus handler.
+// open its menu). Focusing reveals the raw markdown via the onFocus handler.
 async function focusBullet(page: Page, id: string) {
   await text(page, id).evaluate((el: HTMLElement) => el.focus());
 }
@@ -395,9 +392,7 @@ test("a blurred bullet folds the link to a clean <a>; focusing bracket-reveals i
   await expect(anchor).toHaveText("Anthropic");
   await expect(anchor).toHaveAttribute("href", "https://anthropic.com");
 
-  // It leads with the host's favicon (Google s2/favicons), inside the anchor
-  // so a click on it still opens the link, and trails the edit pencil. Both
-  // carry no text, so the anchor's text stays the label.
+  // The favicon is inside the anchor so it offers the same actions.
   const favicon = anchor.locator("img.link-favicon");
   await expect(favicon).toHaveAttribute(
     "src",
@@ -405,11 +400,11 @@ test("a blurred bullet folds the link to a clean <a>; focusing bracket-reveals i
   );
   await expect(
     text(page, "n").getByRole("button", { name: "Edit link" }),
-  ).toHaveCount(1);
+  ).toHaveCount(0);
 
   // Focus reveals the BRACKETS around the editable label, but the url stays
   // folded behind the `(✎)` chip (its data-src is the bare url) -- it never
-  // expands into the line (ADR 0005, bracket reveal). The parens around the
+  // expands into the line (bracket reveal). The parens around the
   // chip are REAL text (the caret walks through them). The <a> is gone.
   await focusBullet(page, "n");
   await expect(text(page, "n").locator(".link-reveal .link-label")).toHaveText(
@@ -427,14 +422,24 @@ test("a blurred bullet folds the link to a clean <a>; focusing bracket-reveals i
   await expect(text(page, "n").locator("a[data-link]")).toHaveText("Anthropic");
 });
 
-test("clicking a folded link opens it in a new tab and does NOT reveal/edit", async ({
+test("a folded link waits for a choice before opening a tab", async ({
   page,
 }) => {
   await load(page, [
     { id: "n", parentId: null, prevSiblingId: null, text: LINK },
   ]);
 
-  await text(page, "n").locator("a[data-link]").click();
+  const link = text(page, "n").locator("a[data-link]");
+  await link.click();
+  const menu = page.getByRole("menu", { name: "Link actions" });
+  await expect(menu).toBeVisible();
+  expect(await opened(page)).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(link).toBeFocused();
+  await page.keyboard.press("Enter");
+  await menu.getByRole("menuitem", { name: "Open link" }).click();
+  await expect(menu).toBeHidden();
 
   // The resolved href (anchor.href) is what we open -- a bare domain
   // normalizes to a trailing slash, which is the correct target.
@@ -449,6 +454,24 @@ test("clicking a folded link opens it in a new tab and does NOT reveal/edit", as
   });
   await expect.poll(() => activeNodeId(page)).toBe("n");
   await expect(text(page, "n").locator(".link-reveal")).toBeVisible();
+});
+
+test("a plain URL offers editing without navigating and Mod-click still opens directly", async ({
+  page,
+}) => {
+  const url = "https://example.org/notes";
+  await load(page, [
+    { id: "n", parentId: null, prevSiblingId: null, text: url },
+  ]);
+  const link = text(page, "n").locator("a[data-plain-url]");
+  await link.click();
+  await page.getByRole("menuitem", { name: "Edit link" }).click();
+  const editor = page.getByRole("dialog", { name: "Edit link" });
+  await expect(editor.getByLabel("Link URL")).toHaveValue(url);
+  await editor.getByRole("button", { name: "Cancel" }).click();
+  expect(await opened(page)).toEqual([]);
+  await link.click({ modifiers: ["ControlOrMeta"] });
+  expect(await opened(page)).toEqual([url]);
 });
 
 test("a javascript: link folds without an href and never opens", async ({
@@ -467,6 +490,9 @@ test("a javascript: link folds without an href and never opens", async ({
   await expect(anchor).toHaveAttribute("data-unsafe-link", "");
   await expect(anchor).not.toHaveAttribute("href", /.*/);
   await anchor.click();
+  await expect(page.getByRole("menu", { name: "Link actions" })).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Edit link" })).toBeVisible();
+  await page.keyboard.press("Escape");
   expect(await opened(page)).toEqual([]);
 
   await focusBullet(page, "n");
@@ -703,34 +729,43 @@ test("focusing does not synchronously expand a folded link", async ({
   await page.keyboard.type("!");
   await expect.poll(() => readSource(page, "n")).toBe(LONG + "!");
 });
-test("bare URL paste folds immediately and keeps its URL when no title is returned", async ({
+test("bare URL paste folds immediately, encoding only the destination when no title is returned", async ({
   page,
 }) => {
-  await page.route(
-    (url) => url.pathname === "/api/unfurl",
-    (route) =>
-      route.fulfill({
-        contentType: "application/json",
-        body: JSON.stringify({ title: null }),
-      }),
-  );
+  const requested: string[] = [];
+  await page.route("**/api/unfurl?**", (route) => {
+    const url = new URL(route.request().url()).searchParams.get("url")!;
+    requested.push(url);
+    return route.fulfill(
+      url === "https://example.com"
+        ? { json: { title: null } }
+        : { status: 500 },
+    );
+  });
   await load(page, [
-    { id: "n", parentId: null, prevSiblingId: null, text: "" },
+    { id: "plain", parentId: null, prevSiblingId: null, text: "" },
+    { id: "parens", parentId: null, prevSiblingId: "plain", text: "" },
   ]);
 
-  await focusBullet(page, "n");
-  await pasteInto(text(page, "n"), { plain: "https://example.com" });
-
-  // Folds on the spot even while focused: the trailing space puts the caret
-  // PAST the link, so it's no longer the revealed one. No click-away needed.
-  const anchor = text(page, "n").locator("a[data-link]");
-  await expect(anchor).toHaveText("https://example.com");
-  await expect(anchor).toHaveAttribute("href", "https://example.com");
-  await expect(anchor).not.toHaveClass(/link-unfurling/);
-  // Source is the link plus the appended space.
-  await expect
-    .poll(() => readSource(page, "n"))
-    .toBe("[https://example.com](https://example.com) ");
+  for (const [id, plain, href] of [
+    ["plain", "https://example.com", "https://example.com"],
+    [
+      "parens",
+      "https://en.wikipedia.org/wiki/Foo_(bar)",
+      "https://en.wikipedia.org/wiki/Foo_%28bar%29",
+    ],
+  ] as const) {
+    await focusBullet(page, id);
+    const bullet = text(page, id);
+    await pasteInto(bullet, { plain });
+    // The trailing space puts the caret past the link. It folds without blur.
+    const anchor = bullet.locator("a[data-link]");
+    await expect(anchor).toHaveText(plain);
+    await expect(anchor).toHaveAttribute("href", href);
+    await expect.poll(() => readSource(page, id)).toBe(`[${plain}](${href}) `);
+    await expect.poll(() => requested).toContain(href);
+    await expect(anchor).not.toHaveClass(/link-unfurling/);
+  }
 });
 
 test("pasting a URL over a selection wraps the selection as the label", async ({
@@ -779,39 +814,15 @@ test("pasting a rich link (single anchor) inserts [title](url) and folds it", as
   await expect.poll(() => readSource(page, "n")).toBe(`${LINK} `);
 });
 
-test("URLs with parens are percent-encoded so the link still parses", async ({
-  page,
-}) => {
-  await load(page, [
-    { id: "n", parentId: null, prevSiblingId: null, text: "" },
-  ]);
-
-  await focusBullet(page, "n");
-  await pasteInto(text(page, "n"), {
-    plain: "https://en.wikipedia.org/wiki/Foo_(bar)",
-  });
-
-  // Folds immediately to one anchor with the encoded href.
-  const anchor = text(page, "n").locator("a[data-link]");
-  await expect(anchor).toHaveAttribute(
-    "href",
-    "https://en.wikipedia.org/wiki/Foo_%28bar%29",
-  );
-  // Source keeps the literal label, the encoded url, and the trailing space.
-  await expect
-    .poll(() => readSource(page, "n"))
-    .toBe(
-      "[https://en.wikipedia.org/wiki/Foo_(bar)](https://en.wikipedia.org/wiki/Foo_%28bar%29) ",
-    );
-});
-
-// Title unfurl (ADR 0016): after a bare-url paste, /api/unfurl is asked for the
+// Title unfurl: after a bare-url paste, /api/unfurl is asked for the
 // page title and it's swapped into the label. The verbatim-match-or-drop logic
 // is unit-tested (swapLinkLabel, links.test.ts); these two cover the live
 // fetch -> swap / fallback integration through the real plugin path.
-test("pasting a bare URL fetches its title and swaps it into the label", async ({
+test("a fetched title waits until the writer leaves the bullet", async ({
   page,
 }) => {
+  const title =
+    "A much longer page title that arrives after the writer has moved on";
   // Hold the unfurl response until we release it, so we can observe the
   // in-flight spinner state before the title lands.
   let release: () => void = () => {};
@@ -824,7 +835,7 @@ test("pasting a bare URL fetches its title and swaps it into the label", async (
       await gate;
       await route.fulfill({
         contentType: "application/json",
-        body: JSON.stringify({ title: "Anthropic" }),
+        body: JSON.stringify({ title }),
       });
     },
   );
@@ -839,17 +850,83 @@ test("pasting a bare URL fetches its title and swaps it into the label", async (
   const anchor = text(page, "n").locator("a[data-link]");
   await expect(anchor).toHaveClass(/link-unfurling/);
   await expect(anchor).toHaveText("https://anthropic.com");
+  // Typing can replace the anchor. The fetch clears its original spinner.
+  const loading = await anchor.elementHandle();
 
+  await page.keyboard.type("Discuss this tomorrow");
+  await page.keyboard.press("Control+ArrowLeft");
+  const caret = () =>
+    page.evaluate(() => {
+      const rect = getSelection()!.getRangeAt(0).getBoundingClientRect();
+      return [rect.x, rect.y];
+    });
+  const position = await caret();
   release(); // let the title come back
 
-  // The label swaps to the fetched title, the spinner clears, and the source
-  // carries the new label (+ the trailing space).
-  const swapped = text(page, "n").locator("a[data-link]");
-  await expect(swapped).toHaveText("Anthropic");
-  await expect(swapped).not.toHaveClass(/link-unfurling/);
+  await expect
+    .poll(() =>
+      loading!.evaluate((el) => el.classList.contains("link-unfurling")),
+    )
+    .toBe(false);
+  await expect(anchor).toHaveText("https://anthropic.com");
+  expect(await caret()).toEqual(position);
+  await page.keyboard.type("again ");
+  await expect(text(page, "n")).toHaveText(
+    "https://anthropic.com Discuss this again tomorrow",
+  );
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Next");
   await expect
     .poll(() => readSource(page, "n"))
-    .toBe("[Anthropic](https://anthropic.com) ");
+    .toBe(`[${title}](https://anthropic.com) Discuss this again tomorrow`);
+  await expect(anchor).toHaveText(title);
+  await expect(page.locator(".node-text:focus")).toHaveText("Next");
+});
+
+test("a late wrapping title holds the caret in the next bullet still", async ({
+  page,
+}) => {
+  const title =
+    "How to plan a community garden with your neighbors and grow vegetables through the seasons, from the first seeds to the last harvest";
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/unfurl?*", async (route) => {
+    await gate;
+    await route.fulfill({ json: { title } });
+  });
+  // A short outline has no natural scroll range to absorb the extra line.
+  await load(page, [
+    { id: "n", parentId: null, prevSiblingId: null, text: "Read " },
+  ]);
+  await outlineRevealed(page);
+  await focusBullet(page, "n");
+  await page.keyboard.press("End");
+  await pasteInto(text(page, "n"), { plain: "https://example.test" });
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Invite");
+  const line = page.locator(".node-text:focus");
+  await expect(line).toHaveText("Invite");
+  const height = () =>
+    text(page, "n").evaluate((el) => el.getBoundingClientRect().height);
+  const before = await height();
+  const caretY = () => getSelection()!.getRangeAt(0).getBoundingClientRect().y;
+  const y = await page.evaluate(caretY);
+  release();
+  await expect(text(page, "n").locator("a[data-link]")).toHaveText(title);
+  const positions = await page.evaluate(async () => {
+    const samples = [];
+    for (let i = 0; i < 20; i++) {
+      await new Promise(requestAnimationFrame);
+      samples.push(getSelection()!.getRangeAt(0).getBoundingClientRect().y);
+    }
+    return samples;
+  });
+  expect(await height()).toBeGreaterThan(before);
+  for (const position of positions)
+    expect(Math.abs(position - y)).toBeLessThanOrEqual(1);
 });
 
 test("re-pasting a link's URL refreshes its stale title without a duplicate", async ({
@@ -889,13 +966,151 @@ test("re-pasting a link's URL refreshes its stale title without a duplicate", as
   await expect
     .poll(() => readSource(page, "n"))
     .toBe(`Review [Renamed PR](${pr}) today`);
-  // The refresh asks the Worker to skip its shared title cache.
+  // Keep the explicit refresh hint for older Workers.
   expect(requested).toEqual([`?url=${encodeURIComponent(pr)}&refresh=1`]);
 });
 
 const popover = (page: Page) => page.locator("[data-link-edit-popover]");
 
-test("the pencil on a folded link opens the editor; Done rewrites label and url", async ({
+test("a replacement paste retires the old refresh even with an identical prefix", async ({
+  page,
+}) => {
+  const url = "https://one.test";
+  const link = `[Mine](${url})`;
+  const replacement = `${link} ${link} new`;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/unfurl?*", async (route) => {
+    await gate;
+    await route.fulfill({ json: { title: "Stale" } });
+  });
+  await load(page, [
+    { id: "n", parentId: null, prevSiblingId: null, text: `${link} old` },
+  ]);
+  await focusBullet(page, "n");
+  const row = text(page, "n");
+  await page.keyboard.press("End");
+  await pasteInto(row, { plain: url });
+  await expect(row.locator(".link-unfurling")).toHaveCount(1);
+  await row.evaluate((el) => window.getSelection()?.selectAllChildren(el));
+  await pasteInto(row, { plain: replacement });
+  const response = page.waitForResponse((r) =>
+    r.url().includes("/api/unfurl?"),
+  );
+  release();
+  await (await response).finished();
+  await blurActive(page);
+  await expect(row.getByRole("link", { name: "Mine" })).toHaveCount(2);
+  expect(await readSource(page, "n")).toBe(replacement);
+});
+
+test("a delayed middle title survives both outer links changing together", async ({
+  page,
+}) => {
+  const a = "https://a.test",
+    b = "https://b.test";
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/unfurl?*", async (route) => {
+    const url = new URL(route.request().url()).searchParams.get("url");
+    if (url === b) await gate;
+    await route.fulfill({ json: { title: url === a ? "[A]" : "[B]" } });
+  });
+  await load(page, [
+    { id: "n", parentId: null, prevSiblingId: null, text: "" },
+  ]);
+  await focusBullet(page, "n");
+  const row = text(page, "n");
+  await pasteInto(row, {
+    plain: `[${a}](${a}) [${b}](${b}) [${a}](${a}) today`,
+  });
+  await expect(row.locator(".link-unfurling")).toHaveCount(1);
+  await blurActive(page);
+  await expect
+    .poll(() => readSource(page, "n"))
+    .toBe(`[[A]](${a}) [${b}](${b}) [[A]](${a}) today`);
+  release();
+  await expect
+    .poll(() => readSource(page, "n"))
+    .toBe(`[[A]](${a}) [[B]](${b}) [[A]](${a}) today`);
+});
+
+test("saving one title keeps another link's deferred response", async ({
+  page,
+}) => {
+  const a = "https://a.test",
+    b = "https://b.test";
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/unfurl?*", async (route) => {
+    await gate;
+    const url = new URL(route.request().url()).searchParams.get("url");
+    await route.fulfill({
+      json: { title: url === a ? "Stale" : "[B] Public" },
+    });
+  });
+  await load(page, [
+    { id: "n", parentId: null, prevSiblingId: null, text: "" },
+  ]);
+  await focusBullet(page, "n");
+  const row = text(page, "n");
+  // Keep the caret outside both links so both folded anchors show loading.
+  await pasteInto(row, { plain: `[${a}](${a}) and [${b}](${b}) today` });
+  await expect(row.locator(".link-unfurling")).toHaveCount(2);
+  await editLink(row.locator("a[data-link]").first());
+  await popover(page).getByLabel("Link text").fill("[A] Mine");
+  release();
+  await expect(row.locator(".link-unfurling")).toHaveCount(0);
+  await popover(page).getByRole("button", { name: "Done" }).click();
+  await blurActive(page);
+  await expect
+    .poll(() => readSource(page, "n"))
+    .toBe(`[[A] Mine](${a}) and [[B] Public](${b}) today`);
+});
+
+test("a title arriving while editing cannot invalidate the manual label", async ({
+  page,
+}) => {
+  const url = "https://fixture.unfurl.test/browse/DEMO-1";
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/unfurl?*", async (route) => {
+    await gate;
+    await route.fulfill({ json: { title: "Jira" } });
+  });
+  await load(page, [
+    { id: "n", parentId: null, prevSiblingId: null, text: "" },
+  ]);
+  await focusBullet(page, "n");
+  const row = text(page, "n");
+  await pasteInto(row, { plain: url });
+  const anchor = row.locator("a[data-link]");
+  await expect(anchor).toHaveClass(/link-unfurling/);
+  await editLink(anchor);
+  await popover(page).getByLabel("Link text").fill("Fix ](search) [now]");
+  release();
+  await expect(anchor).not.toHaveClass(/link-unfurling/);
+  await popover(page).getByRole("button", { name: "Done" }).click();
+  await expect(anchor).toHaveText("Fix ](search) [now]");
+  await expect(anchor).toHaveAttribute("href", url);
+  await expect
+    .poll(() => readSource(page, "n"))
+    .toBe(`[Fix \\](search) \\[now\\]](${url}) `);
+  await editLink(anchor);
+  await expect(popover(page).getByLabel("Link text")).toHaveValue(
+    "Fix ](search) [now]",
+  );
+});
+
+test("Edit link anchors to the link; Done rewrites label and url", async ({
   page,
 }) => {
   await load(page, [
@@ -907,41 +1122,54 @@ test("the pencil on a folded link opens the editor; Done rewrites label and url"
     },
   ]);
 
-  const pencil = text(page, "n").getByRole("button", { name: "Edit link" });
+  const anchor = text(page, "n").locator("a[data-link]");
   await outlineRevealed(page);
-  const buttonBox = await pencil.boundingBox();
-  await pencil.click();
+  const linkBox = await anchor.boundingBox();
+  await editLink(anchor);
 
-  // The popover opens prefilled -- and the pencil click did NOT open the url.
   await expect(popover(page)).toBeVisible();
   await expect
     .poll(async () => {
       const box = await popover(page).boundingBox();
       return Math.round(box!.x + box!.width / 2);
     })
-    .toBe(Math.round(buttonBox!.x + buttonBox!.width / 2));
+    .toBe(Math.round(linkBox!.x + linkBox!.width / 2));
   await expect
     .poll(async () => Math.round((await popover(page).boundingBox())!.y))
-    .toBe(Math.round(buttonBox!.y + buttonBox!.height + 6));
+    .toBe(Math.round(linkBox!.y + linkBox!.height + 6));
   await expect(popover(page).getByLabel("Link text")).toHaveValue("Anthropic");
   await expect(popover(page).getByLabel("Link URL")).toHaveValue(
     "https://anthropic.com",
   );
   expect(await opened(page)).toEqual([]);
 
-  await popover(page).getByLabel("Link text").fill("Claude");
-  await popover(page).getByLabel("Link URL").fill("https://claude.ai");
+  await popover(page).getByLabel("Link text").fill("[DEMO-123] Fix login");
+  await popover(page).getByLabel("Link URL").fill("https://example.test/123");
   await popover(page).getByRole("button", { name: "Done" }).click();
 
   // Closed, and the token was rewritten in place (a field edit).
   await expect(popover(page)).toHaveCount(0);
   await expect.poll(() => activeNodeId(page)).toBe("n");
-  const anchor = text(page, "n").locator("a[data-link]");
-  await expect(anchor).toHaveText("Claude");
-  await expect(anchor).toHaveAttribute("href", "https://claude.ai");
+  await expect(anchor).toHaveText("[DEMO-123] Fix login");
+  await blurActive(page);
   await expect
-    .poll(() => readSource(page, "n"))
-    .toBe("before [Claude](https://claude.ai) after");
+    .poll(() =>
+      page.evaluate(async () => {
+        const nodes: ApiNode[] = await fetch("/api/nodes").then((r) =>
+          r.json(),
+        );
+        return nodes.find((node) => node.id === "n")?.text;
+      }),
+    )
+    .toBe("before [[DEMO-123] Fix login](https://example.test/123) after");
+  await page.reload();
+  await text(page, "n").waitFor({ state: "visible" });
+  await expect(anchor).toHaveText("[DEMO-123] Fix login");
+  await expect(anchor).toHaveAttribute("href", "https://example.test/123");
+  await editLink(anchor);
+  await expect(popover(page).getByLabel("Link text")).toHaveValue(
+    "[DEMO-123] Fix login",
+  );
 });
 
 test("Cancel leaves the link untouched", async ({ page }) => {
@@ -949,7 +1177,7 @@ test("Cancel leaves the link untouched", async ({ page }) => {
     { id: "n", parentId: null, prevSiblingId: null, text: LINK },
   ]);
 
-  await text(page, "n").getByRole("button", { name: "Edit link" }).click();
+  await editLink(text(page, "n").getByRole("link"));
   await popover(page).getByLabel("Link text").fill("changed");
   await popover(page).getByRole("button", { name: "Cancel" }).click();
 
@@ -971,11 +1199,10 @@ for (const revealed of [false, true]) {
       await placeCaret(text(page, "n"), "end");
       await page.keyboard.press("ArrowLeft");
       await expect(text(page, "n").locator(".link-url-chip")).toHaveCount(0);
+      await expect(text(page, "n").getByRole("button")).toHaveCount(0);
+      await blurActive(page);
     }
-    await text(page, "n")
-      .getByRole("button", { name: "Edit link" })
-      .nth(1)
-      .click();
+    await editLink(text(page, "n").getByRole("link").nth(1));
     await popover(page).getByLabel("Link URL").fill("https://later.example/");
     await popover(page).getByRole("button", { name: "Done" }).click();
     await expect
@@ -995,20 +1222,16 @@ for (const revealed of [false, true]) {
       await placeCaret(text(page, "n"), "end");
       await page.keyboard.press("ArrowLeft");
       await expect(text(page, "n").locator(".link-url-chip")).toBeVisible();
+      await text(page, "n").locator(".link-url-chip").click();
+    } else {
+      await editLink(text(page, "n").getByRole("link").nth(1));
     }
-    await text(page, "n")
-      .getByRole("button", { name: "Edit link" })
-      .nth(1)
-      .click();
     await popover(page).getByLabel("Link text").fill("Second");
     await popover(page).getByRole("button", { name: "Done" }).click();
     await expect
       .poll(() => readSource(page, "n"))
       .toBe(`${LINK} and [Second](https://anthropic.com)`);
-    await text(page, "n")
-      .getByRole("button", { name: "Edit link" })
-      .nth(1)
-      .click();
+    await editLink(text(page, "n").getByRole("link").nth(1));
     await popover(page).getByLabel("Link text").fill("Stale draft");
     const nodes: ApiNode[] = await page.evaluate(() =>
       fetch("/api/nodes").then((response) => response.json()),

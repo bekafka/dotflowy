@@ -15,7 +15,7 @@ const VITE = fileURLToPath(
 const BUNDLE = fileURLToPath(
   new URL("./scripts/e2e-bundle.ts", import.meta.url),
 );
-// The suite runs against a development-mode bundle (ADR 0091). `E2E_SERVER=dev`
+// The suite runs against a development-mode bundle. `E2E_SERVER=dev`
 // drives the Vite development server instead, for a spec you are iterating on
 // against source you keep editing.
 const SERVER = process.env.E2E_SERVER ?? "bundle";
@@ -67,19 +67,21 @@ export default defineConfig({
     {
       name: "quick-add-webkit",
       testMatch: "quick-add.spec.ts",
-      grep: /quick-add mobile FAB/,
+      grep: /quick-add on touch/,
+      use: { ...devices["iPhone 13"] },
+    },
+    {
+      // Playwright splits by count in project order. Keep the slower Day
+      // Stream and navigation journeys on opposite sides of the toolbar tests.
+      name: "day-stream-webkit",
+      testMatch: "day-stream.spec.ts",
+      grep: /day navigation on touch/,
       use: { ...devices["iPhone 13"] },
     },
     {
       name: "mobile-toolbar-webkit",
       testMatch: "mobile-actions-bar.spec.ts",
       grep: /mobile actions bar \(coarse pointer\)/,
-      use: { ...devices["iPhone 13"] },
-    },
-    {
-      name: "day-stream-webkit",
-      testMatch: "day-stream.spec.ts",
-      grep: /day navigation on touch/,
       use: { ...devices["iPhone 13"] },
     },
     {

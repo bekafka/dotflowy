@@ -42,9 +42,17 @@ test("a filtered mirror branch reveals its context and matching task", async ({
   await page.keyboard.press("ArrowRight");
   await expect(slide.getByRole("heading")).toHaveAccessibleName("Week");
   await page.keyboard.press("ArrowRight");
-  await expect(
-    slide.locator(".sr-only").filter({ hasText: "Launch, Incomplete task" }),
-  ).toHaveCount(1);
+  const task = slide
+    .locator(".sr-only")
+    .filter({ hasText: "Launch, Incomplete task" });
+  await expect(task).toHaveCount(1);
+  await page.keyboard.press("ArrowRight");
+  await expect(task).toHaveCount(1);
+  await page.keyboard.press("PageDown");
+  await expect(task).toHaveCount(1);
+  await page.mouse.move(240, 180);
+  await slide.getByRole("button", { name: "Finish" }).click();
+  await expect(slide).toBeHidden();
 });
 
 test("the final reveal stays in view before zooming into an earlier branch", async ({
@@ -106,7 +114,7 @@ test("source icons are opt-in for slides and stay intact in the editor", async (
   await page.keyboard.press("ArrowRight");
   await expect(slide.locator(".node-text")).toHaveCount(2);
   await expect(slide.locator(".node-link")).toHaveText("https://example.org/");
-  await expect(slide.locator(".link-edit-button")).toHaveCount(0);
+  await expect(slide.getByRole("button", { name: "Edit link" })).toHaveCount(0);
   const marks = slide.locator("[data-origin]");
   await expect(marks).toHaveCount(0);
   await page.getByRole("button", { name: "Presentation settings" }).click();

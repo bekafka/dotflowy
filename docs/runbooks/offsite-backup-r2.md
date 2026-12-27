@@ -8,8 +8,21 @@ history is unavailable, not a longer retention window.
 Ticket [#221](https://github.com/cameronapak/dotflowy/issues/221), research in
 [#155](https://github.com/cameronapak/dotflowy/issues/155).
 
+## Private images
+
+Provision `dotflowy-private-images` for the `IMAGES` binding before deployment. Keep public access disabled and do not apply an age-based expiration rule. Local Wrangler simulates this bucket. The outline snapshots and SQLite recovery contain relative Markdown references only. Neither is a second copy of the image bytes.
+
+The outline serializes image operations with backup, restore and account deletion. Image keys start with the outline DO ID. R2 contains only the uploaded version, which the browser may have optimized. `state/<DO ID>` holds the last minute of upload activity and first observed removal times outside the SQLite rollback boundary. Never rewind this ledger. The daily sweep checks current references after writing the snapshot and expires unreferenced images after 30 days. A newly uploaded file counts as live for one minute while the browser saves the reference. After a restore, open Settings → Data → Manage images to reconcile immediately. Permanently deleted images stay unavailable. ZIP exports list missing files in `unavailable-images.txt`.
+
+Preserve each object's custom metadata when moving the bucket. It binds an upload attempt to its uploaded bytes so a lost response can be retried without using storage twice. SQLite `image:` markers record references committed since the last successful ledger update, including snapshot replacements. If an image returns and disappears between sweeps, its next observed removal starts a fresh 30 days. Restoring to Home checks the stored image under the same queue as permanent deletion, then commits a normal gated insert.
+
 ## How it works
 
+- The Worker refuses the entire snapshot if it contains a permanently removed
+  node ID. Never bypass this check by replacing the database directly. For
+  enrolled outlines, `recovery-timelines/<DO id>` holds a random replay ID,
+  separate from `backups/`. Never restore it with the snapshot or apply backup
+  expiry rules to it. The Worker invalidates it before replacing the outline.
 - A **cron trigger** (`0 9 * * *` UTC, `wrangler.jsonc`) runs `runBackupSweep`
   (`worker/index.ts`): `SELECT id FROM "user"` in D1 (the authoritative id set —
   deliberately not the eventually-consistent DO enumeration API), owner mapped to
@@ -46,7 +59,7 @@ bunx wrangler r2 bucket lifecycle list dotflowy-backups
 
 Verify the enabled expiry applies to `backups/` at 30 days, the old rule is
 gone, and no rule was changed for the retired archives or recovery manifests
-outside that prefix ([ADR 0075](../adr/0075-finalize-backend-retirement.md)).
+outside that prefix.
 R2 applies expiration asynchronously based on object upload time. After it
 has processed the rule, spot-check that normal snapshots uploaded more than
 30 days ago are gone. Keep expiration in the bucket: it works even when cron
@@ -56,6 +69,14 @@ Deploy when no previous-version backup sweep is running: older Workers could
 write to R2 outside the DO's deletion guard. Confirm the scheduled trigger
 under **Settings → Triggers** and watch the first run in Workers Logs
 (`backup sweep: N/N DOs exported`).
+
+## Retired storage
+
+The [October 3 cutover](https://ampcode.com/threads/T-01a0fca6-b7b4-7578-9fb4-8743603b08de) accounted for 233 accounts (14 resolved or moved, 219 already on Classic). That authorized retiring the runtime only. Obtain separate approval before deleting retained data, audit tables, archives or recovery manifests. Keep retired objects outside the `backups/` expiry prefix.
+
+- Keep `ShardDO`, `SHARD` and the Wrangler migration tags. Only authenticated account deletion wipes this storage, using the original user ID rather than the owner alias.
+- Keep D1 migrations 0010, 0011 and 0013 byte-for-byte with their original names. Wrangler tracks applied filenames and the tables retain audit history.
+- Preserve write fences, the snapshot resume floor, cutover receipts and the historical retired-marker key. A renamed key can make recovered content look safe to overwrite. Recovery tooling in Git history requires a separate operator review before reuse.
 
 ## Listing a user's backups
 

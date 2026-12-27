@@ -3,6 +3,7 @@ import { Schema } from "effect";
 
 import { NodesPostBody } from "../worker/wire";
 import {
+  chainsAreClean,
   openSeededOutline,
   placeCaret,
   seedOutline,
@@ -50,30 +51,6 @@ async function caretAtEnd(page: Page, id: string) {
   await placeCaret(text(page, id), "end");
 }
 
-// True iff every parent's children form one clean prevSiblingId linked list (the
-// invariant a move relies on). Same shape as sibling-chain-repair.spec.ts.
-function chainsAreClean(nodes: SeedNode[]): boolean {
-  const byParent = new Map<string | null, SeedNode[]>();
-  for (const n of nodes) {
-    if (!byParent.has(n.parentId)) byParent.set(n.parentId, []);
-    byParent.get(n.parentId)!.push(n);
-  }
-  for (const kids of byParent.values()) {
-    const byPrev = new Map<string | null, SeedNode>();
-    for (const k of kids) byPrev.set(k.prevSiblingId, k);
-    const reached = new Set<string>();
-    let cur: string | null = null;
-    for (let i = 0; i < kids.length + 1; i++) {
-      const next = byPrev.get(cur);
-      if (!next || reached.has(next.id)) break;
-      reached.add(next.id);
-      cur = next.id;
-    }
-    if (reached.size !== kids.length) return false;
-  }
-  return true;
-}
-
 /** Replay captured batch writes over the seed to get the persisted node set. */
 function applyWrites(seed: SeedNode[], writes: NodesWrite[]): SeedNode[] {
   const byId = new Map<string, SeedNode>(seed.map((n) => [n.id, { ...n }]));
@@ -111,7 +88,7 @@ test("a structural edit is exactly one /api/nodes batch request (P1)", async ({
   await page.keyboard.press("Enter");
 
   // A new child appeared under alpha (the op landed) -- a focused bullet whose
-  // data-parent-id is alpha (the flat render has no nested <ul>; ADR 0019).
+  // data-parent-id is alpha (the flat render has no nested <ul>).
   await expect(
     page.locator('li[data-parent-id="alpha"] > .outline-row .node-text:focus'),
   ).toBeVisible();

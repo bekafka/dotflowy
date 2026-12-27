@@ -36,7 +36,7 @@ const rowWithText = (page: Page, t: string) =>
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // The `<li>` whose OWN `.node-text` equals `t` exactly. The rows are a flat
-// windowed list (ADR 0019) -- one `.node-text` per `<li>`, no DOM nesting -- so a
+// windowed list -- one `.node-text` per `<li>`, no DOM nesting -- so a
 // full-string regex match distinguishes a scaffold node (text "2026" / "July" /
 // "Week 29") from a day note whose full-date text merely CONTAINS "2026"/"July".
 const rowLi = (page: Page, t: string): Locator =>
@@ -46,7 +46,7 @@ const rowLi = (page: Page, t: string): Locator =>
 
 const nodeIdOf = (li: Locator) => li.getAttribute("data-node-id");
 
-// Today's scaffold chain keys, derived the same way the app does (ADR 0052): the
+// Today's scaffold chain keys, derived the same way the app does: the
 // day's ISO week (Thursday rule) owns the month + year. Computed, never hardcoded,
 // so the chain is correct whichever calendar day the suite runs on.
 function todayChain() {
@@ -67,7 +67,7 @@ async function load(page: Page, tree: SeedNode[] = STANDARD_TREE) {
 // created at runtime (a full reload would).
 //
 // The nav rides a view transition (navigateZoom). When a write-intent Today nav
-// left the page on `/<day>?focus=last` (ADR 0041), that transition can race the
+// left the page on `/<day>?focus=last`, that transition can race the
 // focus-last mount effect and swallow the first click before it commits -- so
 // under parallel load the URL stayed on the day note (a deterministic race, not
 // slowness). Retry the click until it lands: the Home button always renders and
@@ -247,7 +247,7 @@ test("Today sorts a new week before a peer week synced during claims", async ({
   expect(saved.find((n) => n.id === "peer")?.prevSiblingId).toBe(week?.id);
 });
 
-test("/today seeds an entry line and lands the caret on it (write-intent, ADR 0041)", async ({
+test("/today seeds an entry line and lands the caret on it (write-intent)", async ({
   page,
 }) => {
   await load(page);
@@ -269,6 +269,15 @@ test("/today seeds an entry line and lands the caret on it (write-intent, ADR 00
   await expect(entry).toHaveCount(1);
   await expect(entry).toBeFocused();
   await expect(entry).toHaveText("");
+  const prompt = () =>
+    entry.evaluate((el) => getComputedStyle(el, "::before").content);
+  await expect.poll(prompt).toContain("What’s on your mind today?");
+  await page.keyboard.type("Saturday picnic");
+  await expect(entry).toHaveText("Saturday picnic");
+  await expect.poll(prompt).not.toContain("What’s on your mind today?");
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  await expect.poll(prompt).toContain("What’s on your mind today?");
 });
 
 test("Today on today's empty date page creates the note and lands the caret on its entry line", async ({
@@ -282,7 +291,7 @@ test("Today on today's empty date page creates the note and lands the caret on i
     page.locator(`[data-stream-item="placeholder"][data-section="${today}"]`),
   ).toBeVisible();
 
-  // Today is still write-intent (ADR 0041): it creates and seeds the note.
+  // Today is still write-intent: it creates and seeds the note.
   await todayButton(page).click();
   await expect(page).toHaveURL(/\?focus=last$/);
   await page.keyboard.type("Plan the day");
@@ -375,24 +384,31 @@ test("an existing Daily container shows its lock on first load, before any zoom"
   await expect(container.locator(".protection-indicator")).toBeVisible();
 });
 
-test("blanking the protected Daily container restores its name and explains on blur", async ({
-  page,
-}) => {
+async function createDailyContainer(page: Page) {
   await load(page);
-
   await todayButton(page).click();
   await expect(page).toHaveURL(/\/[^/]+$/);
   await goHome(page);
 
-  // The container's id is a UUID; capture it so we can target the row even
-  // while its text is momentarily empty.
+  // Keep targeting the same row even while its text is empty.
   const containerId = await rowWithText(page, "Daily").evaluate(
     (el) => el.closest("li[data-node-id]")?.getAttribute("data-node-id") ?? "",
   );
   expect(containerId).not.toBe("");
-  const containerText = page.locator(
-    `li[data-node-id="${containerId}"] > .outline-row .node-text`,
-  );
+  const li = page.locator(`li[data-node-id="${containerId}"]`);
+  const containerRow = li.locator(":scope > .outline-row");
+  return {
+    containerId,
+    li,
+    containerRow,
+    containerText: containerRow.locator(".node-text"),
+  };
+}
+
+test("blanking the protected Daily container restores its name and explains on blur", async ({
+  page,
+}) => {
+  const { containerText } = await createDailyContainer(page);
 
   // Select the whole word and delete it through the real input path (selecting
   // the contents directly -- arrow/select-all keys are unreliable in macOS
@@ -427,22 +443,11 @@ test("Enter at the start of the protected Daily container never blanks it", asyn
   // visibly blanked until its row blurred and the heal fired. The insert-above
   // arm writes nothing to it at all. A noncollapsed selection starting at zero
   // would blank the original node instead and must respect its protection.
-  await load(page);
-
-  await todayButton(page).click();
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await goHome(page);
-
-  // The container's id is a UUID; capture it so the row can be targeted by id
-  // rather than by the text this test is asserting about.
-  const containerId = await rowWithText(page, "Daily").evaluate(
-    (el) => el.closest("li[data-node-id]")?.getAttribute("data-node-id") ?? "",
-  );
-  expect(containerId).not.toBe("");
-  const containerRow = page.locator(`li[data-node-id="${containerId}"]`);
-  const containerText = page.locator(
-    `li[data-node-id="${containerId}"] > .outline-row .node-text`,
-  );
+  const {
+    containerId,
+    li: containerRow,
+    containerText,
+  } = await createDailyContainer(page);
 
   await caretAtStart(containerText);
   await page.keyboard.press("Enter");
@@ -486,22 +491,10 @@ test("Enter at the start of the protected Daily container never blanks it", asyn
 test("the protected Daily container can't be turned into a to-do", async ({
   page,
 }) => {
-  await load(page);
-
-  await todayButton(page).click();
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await goHome(page);
-
-  const containerId = await rowWithText(page, "Daily").evaluate(
-    (el) => el.closest("li[data-node-id]")?.getAttribute("data-node-id") ?? "",
-  );
-  expect(containerId).not.toBe("");
-  const containerRow = page.locator(
-    `li[data-node-id="${containerId}"] > .outline-row`,
-  );
+  const { containerRow, containerText } = await createDailyContainer(page);
 
   // Run /todo on the container (the conversion the daily plugin forbids).
-  await containerRow.locator(".node-text").click();
+  await containerText.click();
   await page.keyboard.type(" /todo");
   await expect(page.getByRole("listbox")).toBeVisible();
   await page.getByRole("option", { name: /Turn into a To-do/i }).click();
@@ -514,20 +507,7 @@ test("the protected Daily container can't be turned into a to-do", async ({
 });
 
 test("the protected Daily container can't be completed", async ({ page }) => {
-  await load(page);
-
-  await todayButton(page).click();
-  await expect(page).toHaveURL(/\/[^/]+$/);
-  await goHome(page);
-
-  const containerId = await rowWithText(page, "Daily").evaluate(
-    (el) => el.closest("li[data-node-id]")?.getAttribute("data-node-id") ?? "",
-  );
-  expect(containerId).not.toBe("");
-  const containerRow = page.locator(
-    `li[data-node-id="${containerId}"] > .outline-row`,
-  );
-  const containerText = containerRow.locator(".node-text");
+  const { containerRow, containerText } = await createDailyContainer(page);
 
   // Mod+Enter (the completion hotkey, Seam D) on the container: completing it
   // would strike through every day note under it, so the daily plugin forbids
@@ -586,7 +566,7 @@ test("the `/` command moves a node under today's note", async ({ page }) => {
   // under the Daily container's today note (creating both on first use).
   await expect(page.getByText("Moved to Today")).toBeVisible();
   // charlie now nests under TODAY's note (itself a child of the Daily
-  // container). The flat render has no nested <li> (ADR 0019), so assert
+  // container). The flat render has no nested <li>, so assert
   // charlie's real parent is the today note -- located by its "today" badge.
   const todayId = await page
     .locator("li[data-node-id] [data-daily-today]")
@@ -826,7 +806,7 @@ test("a lost claim adopts the winner's note (no duplicate on a race)", async ({
   await todayButton(page).click();
 
   // Adopted the winner -> navigated to race-today, never a freshly minted id.
-  // The Today button is a write-intent surface (ADR 0041), so it lands with
+  // The Today button is a write-intent surface, so it lands with
   // ?focus=last -- match race-today whether or not the query trails.
   await expect(page).toHaveURL(/race-today(\?|$)/);
 
@@ -875,7 +855,7 @@ test("orphaned kv mapping materializes the node instead of zooming to a ghost", 
 
   await todayButton(page).click();
 
-  // Write-intent nav (ADR 0041) lands with ?focus=last; match either way.
+  // Write-intent nav lands with ?focus=last; match either way.
   await expect(page).toHaveURL(/ghost-today(\?|$)/);
   await expect(page.getByText("That bullet doesn’t exist")).toHaveCount(0);
   const year = String(d.getFullYear());
@@ -887,6 +867,41 @@ test("orphaned kv mapping materializes the node instead of zooming to a ghost", 
   );
   await expect(page.locator('li[data-node-id="ghost-today"]')).toHaveCount(1);
   await expect(page.locator("[data-daily-date]")).toHaveText("Today");
+});
+
+test("Start on Today applies only to a fresh plain launch", async ({
+  page,
+}) => {
+  await seedOutline(page, STANDARD_TREE);
+  await page.goto("/settings#daily");
+  const start = page.getByRole("switch", { name: "Start on Today" });
+  await expect(start).toBeEnabled({ timeout: 15000 });
+  await expect(start).not.toBeChecked();
+  await start.press("Space");
+  await expect(start).toBeChecked();
+  await expect(start).toBeEnabled();
+
+  await page.goto("/");
+  const title = page.locator("h2.zoomed-title .node-text");
+  await expect(
+    page.locator("h2.zoomed-title [data-daily-today]"),
+  ).toBeVisible();
+  const entry = page.locator("li[data-node-id] > .outline-row .node-text");
+  await expect(entry).toBeFocused();
+  await entry.fill("Keep writing");
+  await page.mouse.move(600, 300);
+  await goHome(page);
+  await expect(page.locator('li[data-node-id="alpha"]')).toBeVisible();
+  await page.reload();
+  await expect(todayButton(page)).toBeVisible();
+  await expect(page).toHaveURL(/\/$/);
+  await page.goto("/alpha");
+  await expect(title).toHaveText("Alpha");
+  await page.goto("/?q=Alpha");
+  await expect(todayButton(page)).toBeVisible();
+  await expect(page).toHaveURL(/q=Alpha/);
+  await page.goto("/");
+  await expect(entry).toHaveText(["Keep writing"]);
 });
 
 test("/today creates today's note once and returns to it on a second visit", async ({
@@ -915,7 +930,7 @@ test("/today creates today's note once and returns to it on a second visit", asy
   await expect(page.locator("[data-daily-date]")).toHaveCount(1);
 });
 
-// --- calendar hierarchy: Daily > Year > Month > Week > Day (ADR 0052) -------
+// --- calendar hierarchy: Daily > Year > Month > Week > Day -------
 
 test("visiting today materializes the full Daily > Year > Month > Week > Day chain", async ({
   page,
@@ -1030,7 +1045,7 @@ test("days sort chronologically ascending under their week (sorted insertion, no
   expect(lateIdx).toBeGreaterThan(earlyIdx);
 });
 
-test("the first daily touch migrates flat pre-hierarchy days under their weeks (one-time, ADR 0052)", async ({
+test("the first daily touch migrates flat pre-hierarchy days under their weeks (one-time)", async ({
   page,
 }) => {
   // A legacy account: every day sits FLAT, directly under the container, with
@@ -1137,8 +1152,8 @@ test("the first daily touch migrates flat pre-hierarchy days under their weeks (
     page.getByText("Organized your daily notes by week"),
   ).toBeHidden();
 
-  // The migration is ONE undo point (one capture(), one runStructural batch --
-  // ADR 0009/0052): a single Cmd+Z restores every flat day as a direct child of
+  // The migration is ONE undo point (one capture(), one runStructural batch):
+  // a single Cmd+Z restores every flat day as a direct child of
   // the container. today is pre-seeded, so the migration is the ONLY structural
   // batch on the stack and the re-entry above added none.
   const keepText = page.locator(

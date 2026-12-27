@@ -7,10 +7,6 @@ import type { El, TokenView, WidgetEl } from "../types";
 import { safeLinkHref } from "../../data/links";
 import { mdPunct } from "../token-kit";
 
-// Pull `[label](url)` apart for rendering. Mirrors the combined-regex shape, so
-// it always matches what the tokenizer fed us.
-export const LINK_PARTS = /^\[([^\]]*)\]\(([^)]*)\)$/;
-
 const LINK_CLASS = "node-link cursor-pointer";
 
 // The host of a folded link's url, for the favicon lookup -- or null if the url
@@ -28,7 +24,7 @@ function linkHost(url: string): string | null {
 // falls back to a generic glyph on a miss -- so the <img> never shows a broken-
 // image icon. Chosen over smaller services for longevity (it renders on every
 // link, forever). `sz=64` stays crisp on hi-dpi at the small render box. It
-// rides INSIDE the folded <a>, so a click on it opens the link like any other
+// rides INSIDE the folded <a>, so a click on it acts like any other
 // part of the anchor, and `loading="lazy"` keeps offscreen links cheap.
 function faviconImgEl(host: string): El {
   return {
@@ -52,28 +48,7 @@ function editIconEl(): El {
   };
 }
 
-export function editButtonEl(token?: string): El {
-  return {
-    tag: "button",
-    attrs: {
-      type: "button",
-      class: "link-edit-button",
-      "aria-label": "Edit link",
-      title: "Edit link",
-      contenteditable: "false",
-      "data-src": "",
-      "data-src-len": 0,
-      "data-link-token": token,
-    },
-    children: [editIconEl()],
-  };
-}
-
-// The wrapper is one source atom. The anchor visits the URL and the sibling
-// pencil edits it, without nesting interactive controls inside the anchor.
-// Plain URLs use the same wrapper without a favicon or metadata lookup. A url
-// outside the http/https/mailto allowlist renders as an inert, href-less
-// anchor: the label shows and the pencil still edits it, but nothing opens.
+// The anchor is one source atom. Blocked URLs can only be edited.
 export function foldedLinkEl(
   label: string,
   url: string,
@@ -85,49 +60,41 @@ export function foldedLinkEl(
   const host = plain || !href ? null : linkHost(url);
   const start = label.match(/^\s*\S/u)?.[0] ?? label;
   return {
-    tag: "span",
+    tag: "a",
     attrs: {
-      class: "link-with-editor",
+      class: LINK_CLASS,
+      "data-link": !plain,
+      "data-plain-url": plain,
       contenteditable: "false",
       "data-src": tok,
       "data-src-len": tok.length,
+      href: href ?? undefined,
+      "aria-haspopup": href ? "menu" : "dialog",
+      role: href ? undefined : "button",
+      tabindex: href ? undefined : 0,
+      target: href ? "_blank" : undefined,
+      rel: href ? "noopener noreferrer" : undefined,
+      "data-unsafe-link": !href,
+      title: href ? undefined : "Blocked link: unsupported URL scheme",
     },
-    children: [
-      {
-        tag: "a",
-        attrs: {
-          class: LINK_CLASS,
-          "data-link": !plain,
-          "data-plain-url": plain,
-          contenteditable: "false",
-          "data-src": tok,
-          "data-src-len": tok.length,
-          href: href ?? undefined,
-          target: href ? "_blank" : undefined,
-          rel: href ? "noopener noreferrer" : undefined,
-          "data-unsafe-link": !href,
-          title: href ? undefined : "Blocked link: unsupported URL scheme",
-        },
-        children:
-          host && labelElements.length > 1
-            ? [faviconImgEl(host), ...labelElements]
-            : host
-              ? [
-                  {
-                    tag: "span",
-                    attrs: { class: "link-start" },
-                    children: [faviconImgEl(host), start],
-                  },
-                  label.slice(start.length),
-                ]
-              : labelElements,
-      },
-      editButtonEl(),
-    ],
+    children: !label.trim()
+      ? [href ?? "Edit link"]
+      : host && labelElements.length > 1
+        ? [faviconImgEl(host), ...labelElements]
+        : host
+          ? [
+              {
+                tag: "span",
+                attrs: { class: "link-start" },
+                children: [faviconImgEl(host), start],
+              },
+              label.slice(start.length),
+            ]
+          : labelElements,
   };
 }
 
-// A revealed link (bracket reveal, ADR 0005): `[label]` as editable text -- the
+// A revealed link (bracket reveal): `[label]` as editable text -- the
 // brackets appear so the label edits as raw markdown -- but the URL itself
 // NEVER expands into the line. Only the bare `url` folds to one atomic chip
 // (`data-src` carries it, so readSource still reconstructs the full token and

@@ -1,7 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
 
 /**
- * Link title unfurl (ADR 0016). Given a user-supplied URL, fetch the page
+ * Link title unfurl. Given a user-supplied URL, fetch the page
  * server-side and return its title, so a pasted bare URL can have its label
  * upgraded from the raw url to the real page title. The browser can't do this
  * (CORS), hence a Worker endpoint -- but fetching an arbitrary user URL is an
@@ -10,11 +10,11 @@
  * revalidation, no credential forwarding, a timeout, a byte cap, a content-type
  * gate). The route in worker/index.ts gates it behind the session + a rate limit.
  *
- * Effect-shaped (ADR 0021): `unfurlTitleE` is the program the Worker router
+ * Effect-shaped: `unfurlTitleE` is the program the Worker router
  * yields; timeout + interruption ride Effect's AbortSignal into each hop fetch,
  * and the body reader is released via `Effect.ensuring`. The public contract is
- * still `string | null` — every "couldn't get a title" reason collapses to null
- * (ADR 0016); typed errors would buy the client nothing.
+ * still `string | null` — every "couldn't get a title" reason collapses to null;
+ * typed errors would buy the client nothing.
  *
  * The pure decisions (target guard, YouTube video identity, title sanitizer,
  * the http(s) param check) live in unfurl-core.ts so they import cleanly under
@@ -47,15 +47,6 @@ const JSON_ACCEPT = "application/json";
 const decodeYouTubeOembed = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ title: Schema.String })),
 );
-
-/** Cross-user cache key (titles are public, not user-specific). A synthetic
- *  same-shape Request keyed on the original URL, or a provider identity when
- *  the same public resource has multiple URL forms. */
-function cacheKey(url: string): Request {
-  return new Request(
-    `https://unfurl-cache.dotflowy.invalid/?u=${encodeURIComponent(url)}`,
-  );
-}
 
 /** GET the page with redirects handled manually so each hop is re-validated
  *  against the SSRF guard. Returns the final non-redirect Response, or null if a
@@ -124,11 +115,33 @@ export function readCappedTextE(res: Response): Effect.Effect<string, unknown> {
   );
 }
 
+/** Anonymous Jira issue pages can expose just the product name. */
+function isGenericIssueTitle(url: string, title: string | null): boolean {
+  if (
+    !title ||
+    !/^(?:(?:log in - )?jira|log in with atlassian account)$/i.test(title)
+  )
+    return false;
+  const { pathname, searchParams } = new URL(url);
+  return (
+    /\/(?:browse|issues)\/[a-z][a-z0-9_]*-\d+\/?$/i.test(pathname) ||
+    (/\/boards\/\d+(?:\/[^/]+)*\/?$/i.test(pathname) &&
+      /^[a-z][a-z0-9_]*-\d+$/i.test(searchParams.get("selectedIssue") ?? "")) ||
+    (/\/issues\/?$/i.test(pathname) &&
+      /^\s*(?:issue)?key\s*=\s*[a-z][a-z0-9_]*-\d+\s*$/i.test(
+        searchParams.get("jql") ?? "",
+      ))
+  );
+}
+
 /** Extract a title from HTML via HTMLRewriter: prefer og:title, then
  *  twitter:title, then the `<title>` element (og/twitter are usually the clean
  *  page-intended title; raw `<title>` is often cluttered). Adapted from
  *  tldraw/cloudflare-workers-unfurl (MIT). */
-function extractTitleE(html: string): Effect.Effect<string | null, unknown> {
+function extractTitleE(
+  url: string,
+  html: string,
+): Effect.Effect<string | null, unknown> {
   return Effect.tryPromise({
     try: async () => {
       let titleText = "";
@@ -153,7 +166,11 @@ function extractTitleE(html: string): Effect.Effect<string | null, unknown> {
         .transform(new Response(html))
         .arrayBuffer();
 
-      return ogTitle ?? twitterTitle ?? (titleText || null);
+      for (const raw of [ogTitle, twitterTitle, titleText]) {
+        const title = sanitizeServerTitle(raw);
+        if (title && !isGenericIssueTitle(url, title)) return title;
+      }
+      return null;
     },
     catch: (cause) => cause,
   });
@@ -197,7 +214,7 @@ const fetchHtmlTitleE = Effect.fnUntraced(function* (url: string) {
     }
     return null;
   }
-  return sanitizeServerTitle(yield* extractTitleE(yield* readCappedTextE(res)));
+  return yield* extractTitleE(url, yield* readCappedTextE(res));
 });
 
 /** Prefer bounded provider metadata for recognized YouTube videos, then retain
@@ -215,72 +232,23 @@ const fetchAndExtractE = Effect.fnUntraced(function* (
   return yield* fetchHtmlTitleE(url);
 });
 
-/**
- * Fetch and return a page's title, or null for any "couldn't get one" reason
- * (disallowed target, non-HTML, unreachable, timed out, no title). Successful
- * non-null results are cached cross-user for 24h; the common "same link pasted
- * again" case then skips the outbound fetch entirely. `refresh` (a re-paste of
- * an already-linked URL) skips the cache read so a renamed page's new title
- * replaces the stale one, for this caller and the cache alike. Callers still
- * own the rate limit; the target guard below still runs on every hop.
- *
- * Effect-shaped: the Worker router `yield*`s this. Timeout interrupts in-flight
- * hop fetches via the runtime AbortSignal (kv-client / links-unfurl parity).
- */
-export const unfurlTitleE = Effect.fnUntraced(function* (
-  url: string,
-  refresh = false,
-) {
+/** Keep results request-local so a slow response cannot affect later pastes. */
+export const unfurlTitleE = Effect.fnUntraced(function* (url: string) {
   if (!isAllowedUnfurlTarget(url)) return null;
-  const youtubeVideoUrl = canonicalYouTubeVideoUrl(url);
-  const titleIdentity = youtubeVideoUrl ?? url;
-
-  const cached = refresh
-    ? undefined
-    : yield* Effect.tryPromise({
-        try: () => caches.default.match(cacheKey(titleIdentity)),
-        catch: (cause) => cause,
-      }).pipe(Effect.orElseSucceed(() => undefined));
-  if (cached) {
-    const data = yield* Effect.tryPromise({
-      // SAFETY: cache entries are written only by this module as JSON.stringify({ title }).
-      try: () => cached.json() as Promise<{ title?: string | null } | null>,
-      catch: (cause) => cause,
-    }).pipe(Effect.orElseSucceed(() => null));
-    return data?.title ?? null;
-  }
-
-  const title = yield* fetchAndExtractE(url, youtubeVideoUrl).pipe(
+  return yield* fetchAndExtractE(url, canonicalYouTubeVideoUrl(url)).pipe(
     Effect.timeoutOrElse({
       duration: Duration.millis(TIMEOUT_MS),
       orElse: () => Effect.succeed<string | null>(null),
     }),
     Effect.orElseSucceed(() => null),
   );
-
-  if (title) {
-    yield* Effect.tryPromise({
-      try: () =>
-        caches.default.put(
-          cacheKey(titleIdentity),
-          new Response(JSON.stringify({ title }), {
-            headers: {
-              "content-type": "application/json",
-              "cache-control": "public, max-age=86400",
-            },
-          }),
-        ),
-      catch: (cause) => cause,
-    }).pipe(Effect.orElseSucceed(() => undefined));
-  }
-  return title;
 });
 
 /** Background authoring paths share the authenticated endpoint's quota. */
 export const rateLimitedTitleE = Effect.fn("Unfurl.rateLimitedTitle")(
-  function* (url: string, limiter: RateLimit, key: string) {
+  function* (url: string, limit: RateLimit, key: string) {
     const allowed = yield* Effect.tryPromise({
-      try: () => limiter.limit({ key }),
+      try: () => limit.limit({ key }),
       catch: (cause) => cause,
     }).pipe(Effect.orElseSucceed(() => ({ success: false })));
     return allowed.success ? yield* unfurlTitleE(url) : null;

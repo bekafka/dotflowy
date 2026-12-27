@@ -2,7 +2,7 @@
 // file must come through here (enforced by the no-restricted-imports override in
 // .oxlintrc.json, which excludes this file via `excludeFiles`).
 //
-// The curated shadcn UI surface a Lane-A plugin may use (ADR 0031). Plugins get
+// The curated shadcn UI surface a Lane-A plugin may use. Plugins get
 // ANY of these theme-wired primitives -- so a plugin's UI is on-brand in light
 // and dark by construction -- but the outline surface still can't be uglified,
 // because the anti-ugly guarantee is enforced by SPACE (the node-decoration
@@ -32,6 +32,7 @@ export * from "@/components/ui/dropdown-menu";
 export * from "@/components/ui/field";
 export * from "@/components/ui/input";
 export * from "@/components/ui/popover";
+export * from "@/components/ui/responsive-menu";
 export * from "@/components/ui/responsive-popover";
 export * from "@/components/ui/separator";
 export * from "@/components/ui/sheet";
