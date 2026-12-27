@@ -46,6 +46,9 @@ const VARS = [
   "FEEDBACK_NOTIFICATION_EMAIL",
   "FEEDBACK_REPLY_MODE",
   "RECONNECT_NOTICE_TOKEN",
+  "RECOVERY_MODE",
+  "NODE_HISTORY_USER_ID",
+  "LOCAL_TEXT_USER_ID",
 ] as const;
 
 function isFile(path: string): boolean {

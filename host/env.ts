@@ -75,15 +75,34 @@ export function createEnv(config: HostConfig): {
   // (deleteOutlineBackups), so it must point at the one directory the admin
   // restore route reads and host/health.ts counts.
   const backups = new R2BucketShim(join(config.dataDir, "backups"));
+  // Private images and attachments (upstream v4.2 / v4.6). One directory per
+  // outline object id plus a `state/` ledger, exactly as the Worker keys them.
+  mkdirSync(join(config.dataDir, "images"), { recursive: true });
+  const images = new R2BucketShim(join(config.dataDir, "images"));
+  // Recovery (node history / offline edits) stays off unless the operator
+  // opts in: it leans on storage alarms this host does not run yet.
+  const recovery = {
+    RECOVERY_MODE: config.vars.RECOVERY_MODE,
+    NODE_HISTORY_USER_ID: config.vars.NODE_HISTORY_USER_ID,
+    LOCAL_TEXT_USER_ID: config.vars.LOCAL_TEXT_USER_ID,
+    OWNER_USER_ID: config.vars.OWNER_USER_ID,
+  };
 
+  const doEnv: Record<string, unknown> = {
+    SENTRY_DSN: config.vars.SENTRY_DSN,
+    BACKUPS: backups,
+    IMAGES: images,
+    ...recovery,
+  };
   const outlineNamespace = createNamespace(
     UserOutlineDO as unknown as new (ctx: never, env: never) => unknown,
     "UserOutlineDO",
     {
-      env: { SENTRY_DSN: config.vars.SENTRY_DSN, BACKUPS: backups },
+      env: doEnv,
       dir: join(config.dataDir, "dos"),
     },
   );
+  doEnv.USER_OUTLINE = outlineNamespace;
   const shardNamespace = createNamespace(
     ShardDO as unknown as new (ctx: never, env: never) => unknown,
     "ShardDO",
@@ -106,6 +125,7 @@ export function createEnv(config: HostConfig): {
     USER_OUTLINE: outlineNamespace,
     SHARD: shardNamespace,
     BACKUPS: backups,
+    IMAGES: images,
     UNFURL_LIMIT: new RateLimitShim(30, 60),
     CAPTURE_LIMIT: new RateLimitShim(60, 60),
   };

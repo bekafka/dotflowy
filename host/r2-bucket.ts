@@ -4,12 +4,41 @@
  * Durable Object classes and therefore `cloudflare:workers`.
  */
 
-import { mkdirSync, readdirSync, statSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, relative, sep } from "node:path";
 
-/** File-backed R2: enough of the API for backups and admin snapshot restore. */
+type Meta = Record<string, string>;
+type PutValue =
+  | string
+  | ArrayBuffer
+  | ArrayBufferView
+  | Blob
+  | ReadableStream<Uint8Array>;
+
+/** File-backed R2: enough of the API for backups, admin snapshot restore and
+ *  (upstream v4.2+) private images and attachments. Custom metadata lives in a
+ *  sibling `<root>.meta` tree so `list` never reports it as an object. */
 export class R2BucketShim {
   constructor(private readonly root: string) {}
+
+  private metaFor(key: string): string {
+    return `${this.pathFor(key).replace(this.root, `${this.root}.meta`)}.json`;
+  }
+
+  private readMeta(key: string): Meta | undefined {
+    try {
+      return JSON.parse(readFileSync(this.metaFor(key), "utf8")) as Meta;
+    } catch {
+      return undefined;
+    }
+  }
 
   private pathFor(key: string): string {
     const safe = key
@@ -21,27 +50,54 @@ export class R2BucketShim {
 
   async put(
     key: string,
-    value: string | ArrayBuffer | Uint8Array,
-    _options?: unknown,
-  ): Promise<{ key: string; size: number }> {
+    value: PutValue,
+    options?: { customMetadata?: Meta },
+  ): Promise<{ key: string; size: number; customMetadata?: Meta }> {
     const file = this.pathFor(key);
     mkdirSync(join(file, ".."), { recursive: true });
     const bytes =
-      typeof value === "string" ? new TextEncoder().encode(value) : value;
+      typeof value === "string"
+        ? new TextEncoder().encode(value)
+        : value instanceof ArrayBuffer
+          ? new Uint8Array(value)
+          : ArrayBuffer.isView(value)
+            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+            : new Uint8Array(await new Response(value).arrayBuffer());
     await Bun.write(file, bytes);
-    return { key, size: bytes.byteLength ?? bytes.length };
+    const meta = this.metaFor(key);
+    if (options?.customMetadata) {
+      mkdirSync(join(meta, ".."), { recursive: true });
+      writeFileSync(meta, JSON.stringify(options.customMetadata));
+    } else rmSync(meta, { force: true });
+    return {
+      key,
+      size: bytes.byteLength,
+      customMetadata: options?.customMetadata,
+    };
   }
 
   async get(key: string): Promise<R2ObjectBodyShim | null> {
     const file = this.pathFor(key);
     if (!statSync(file, { throwIfNoEntry: false })) return null;
-    return new R2ObjectBodyShim(file, key);
+    return new R2ObjectBodyShim(file, key, this.readMeta(key));
   }
 
-  async head(key: string): Promise<{ key: string; size: number } | null> {
+  async head(key: string): Promise<{
+    key: string;
+    size: number;
+    uploaded: Date;
+    customMetadata?: Meta;
+  } | null> {
     const file = this.pathFor(key);
     const stat = statSync(file, { throwIfNoEntry: false });
-    return stat ? { key, size: stat.size } : null;
+    return stat
+      ? {
+          key,
+          size: stat.size,
+          uploaded: stat.mtime,
+          customMetadata: this.readMeta(key),
+        }
+      : null;
   }
 
   /** workerd's delete takes one key or many (worker/backup.ts
@@ -49,20 +105,37 @@ export class R2BucketShim {
   async delete(key: string | string[]): Promise<void> {
     const keys = Array.isArray(key) ? key : [key];
     await Promise.all(
-      keys.map((one) =>
-        Bun.file(this.pathFor(one))
+      keys.map((one) => {
+        rmSync(this.metaFor(one), { force: true });
+        return Bun.file(this.pathFor(one))
           .delete()
-          .catch(() => {}),
-      ),
+          .catch(() => {});
+      }),
     );
   }
 
-  async list(options?: { prefix?: string; cursor?: string }): Promise<{
-    objects: { key: string; size: number; uploaded: Date }[];
+  async list(options?: {
+    prefix?: string;
+    cursor?: string;
+    include?: string[];
+  }): Promise<{
+    objects: {
+      key: string;
+      size: number;
+      uploaded: Date;
+      customMetadata?: Meta;
+    }[];
     truncated: boolean;
+    cursor?: string;
   }> {
     const prefix = options?.prefix ?? "";
-    const objects: { key: string; size: number; uploaded: Date }[] = [];
+    const withMeta = options?.include?.includes("customMetadata") ?? false;
+    const objects: {
+      key: string;
+      size: number;
+      uploaded: Date;
+      customMetadata?: Meta;
+    }[] = [];
     const walk = (dir: string): void => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const full = join(dir, entry.name);
@@ -71,7 +144,12 @@ export class R2BucketShim {
           const key = relative(this.root, full).split(sep).join("/");
           if (!key.startsWith(prefix)) continue;
           const stat = statSync(full);
-          objects.push({ key, size: stat.size, uploaded: stat.mtime });
+          objects.push({
+            key,
+            size: stat.size,
+            uploaded: stat.mtime,
+            ...(withMeta ? { customMetadata: this.readMeta(key) } : {}),
+          });
         }
       }
     };
@@ -87,12 +165,17 @@ export class R2ObjectBodyShim {
   constructor(
     private readonly file: string,
     readonly key: string,
+    readonly customMetadata?: Meta,
   ) {
     this.uploaded = statSync(file).mtime;
   }
 
   get size(): number {
     return statSync(this.file).size;
+  }
+
+  get body(): ReadableStream<Uint8Array> {
+    return Bun.file(this.file).stream();
   }
 
   async text(): Promise<string> {

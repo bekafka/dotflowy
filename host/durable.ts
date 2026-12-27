@@ -9,7 +9,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { DurableObject, type DurableObjectId, type DurableObjectState } from "./cf-workers";
@@ -166,6 +166,7 @@ class DoStorage {
      *  the next request re-construct it (workerd discards the object on wipe;
      *  keeping ours alive would leave the DO pointing at dropped tables). */
     private readonly onWipe?: () => void,
+    private readonly kvFile?: string,
   ) {
     this.sql = {
       exec: <T>(query: string, ...bindings: unknown[]) =>
@@ -239,6 +240,7 @@ class DoStorage {
         this.db.exec(`DROP TABLE IF EXISTS "${name.replaceAll('"', '""')}"`);
       }
     });
+    if (this.kvFile) rmSync(this.kvFile, { force: true });
     this.onWipe?.();
   }
 
@@ -271,13 +273,37 @@ class DoStorage {
   }
   async deleteAlarm(): Promise<void> {}
 
-  async get<T>(_key: string): Promise<T | undefined> {
-    return undefined;
+  // Key-value storage. Upstream v4 keeps one durable flag here
+  // ("backups-erased", written right after deleteAll), so it lives in a small
+  // JSON file beside the database: it must survive the wipe that closes `db`.
+  private readKv(): Record<string, unknown> {
+    if (!this.kvFile) return {};
+    try {
+      return JSON.parse(readFileSync(this.kvFile, "utf8")) as Record<
+        string,
+        unknown
+      >;
+    } catch {
+      return {};
+    }
   }
-  async put<T>(_key: string, _value: T): Promise<void> {}
-  async delete(_key: string): Promise<boolean> {
-    return false;
+
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.readKv()[key] as T | undefined;
   }
+  async put<T>(key: string, value: T): Promise<void> {
+    if (!this.kvFile) return;
+    writeFileSync(this.kvFile, JSON.stringify({ ...this.readKv(), [key]: value }));
+  }
+  async delete(key: string): Promise<boolean> {
+    const all = this.readKv();
+    if (!this.kvFile || !(key in all)) return false;
+    delete all[key];
+    writeFileSync(this.kvFile, JSON.stringify(all));
+    return true;
+  }
+  /** workerd flushes its output gate; bun:sqlite writes are already durable. */
+  async sync(): Promise<void> {}
   async list<T>(_options?: unknown): Promise<Map<string, T>> {
     return new Map();
   }
@@ -366,7 +392,7 @@ export class DoNamespace {
       sockets.clear();
       liveSockets = 0;
       db.close();
-    });
+    }, join(dir, `${safeFileName(name)}.kv.json`));
     const id: DurableObjectId = {
       name,
       toString: () => name,
