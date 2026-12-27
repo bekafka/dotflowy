@@ -225,6 +225,12 @@ interface HelloMessage {
  *  offline past this many edits falls back to a full snapshot. */
 const CHANGELOG_KEEP = 1000;
 
+/** Hard byte ceiling for the retained changelog. Frames average ~400 B but a
+ *  paste-heavy batch reached 7.4 KB in production, so a row-count window alone
+ *  can hold megabytes on a board that is 12 KB of real content. Whichever limit
+ *  bites first wins; clients past the oldest kept seq fall back to a snapshot. */
+const CHANGELOG_MAX_BYTES = 512 * 1024;
+
 /** Delay before `ctx.abort()` fires the armed point-in-time restore. The restore
  *  is already persisted by `onNextSessionRestoreBookmark`, so this only has to
  *  outlast the RPC response leaving the DO — a botched abort still applies on the
@@ -1890,6 +1896,7 @@ export class UserOutlineDO extends DurableObject<Env> {
       "DELETE FROM changelog WHERE seq <= ?",
       finalSeq - CHANGELOG_KEEP,
     );
+    this.pruneChangelogBytes();
     if (this.historyEnabled && authoring && history) {
       const now = Date.now();
       const prior = this.typing;
@@ -1915,6 +1922,22 @@ export class UserOutlineDO extends DurableObject<Env> {
       this.typing = typing && { ...typing, seq: finalSeq, at: now, start };
     }
     return frames;
+  }
+
+  /** Selfhost: after the row-count trim, also trim by bytes. Keep the newest
+   *  frames that fit in CHANGELOG_MAX_BYTES (always at least the newest one). */
+  private pruneChangelogBytes(): void {
+    const rows = this.sql
+      .exec("SELECT seq, length(ops) AS bytes FROM changelog ORDER BY seq DESC")
+      .toArray() as { seq: number; bytes: number | null }[];
+    let total = 0;
+    for (const row of rows) {
+      total += row.bytes ?? 0;
+      if (total > CHANGELOG_MAX_BYTES) {
+        this.sql.exec("DELETE FROM changelog WHERE seq <= ?", row.seq);
+        return;
+      }
+    }
   }
 
   /**
